@@ -4,6 +4,8 @@
 #include "host_match.h"
 #include "sandbox.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -28,15 +30,33 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
 
     if (!method) method = "GET";
 
+    /* The body goes to a temporary beside save_to and is renamed over it only
+     * when complete, so a failed refresh leaves the old copy as it was. The
+     * temporary is checked too: the check resolves a symlinked save_to to its
+     * target, but the temporary lives in save_to's own directory. */
     FILE *sink = NULL;
+    char tmp[PATH_MAX] = "";
     if (save_to) {
         if (max_bytes == 0) max_bytes = JS_HTTP_SAVE_MAX_DEFAULT;
         if (max_bytes > JS_HTTP_SAVE_MAX_CEILING) max_bytes = JS_HTTP_SAVE_MAX_CEILING;
-        sink = sandbox_path_check(save_to, 1) == 0 ? fopen(save_to, "wb") : NULL;
+        int fd = -1, ok = sandbox_path_check(save_to, 1) == 0;
+        for (int i = 0; ok && fd < 0 && i < 10; i++) {
+            errno = ENAMETOOLONG;
+            if (snprintf(tmp, sizeof(tmp), "%s.%ld-%d.part", save_to,
+                         (long)getpid(), i) >= (int)sizeof(tmp) ||
+                sandbox_path_check(tmp, 1) != 0) break;
+            /* O_EXCL: never follow a planted link or reuse someone's file;
+             * 0666 & ~umask is what fopen("wb") gave the file before. */
+            fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            if (fd < 0 && errno != EEXIST) break;
+        }
+        sink = fd >= 0 ? fdopen(fd, "wb") : NULL;
         if (!sink) {
+            int e = errno;
+            if (fd >= 0) { close(fd); unlink(tmp); }
             char msg[384];
             snprintf(msg, sizeof(msg), "save_to: cannot create %.200s: %s",
-                     save_to, strerror(errno));
+                     save_to, strerror(e));
             r.error = strdup(msg);
             return r;
         }
@@ -60,13 +80,15 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
     HttpResponse resp = {0};
     int status = http_do(&opts, &resp);
 
-    /* The file is kept only for a complete 2xx body; anything else would be
-     * a partial or empty file that looks like a download. */
+    /* The file is replaced only by a complete 2xx body; anything else would
+     * be a partial or empty file that looks like a download. */
     int kept = 0;
     if (sink) {
-        int werr = (fclose(sink) != 0);
-        kept = status >= 200 && status < 300 && !resp.truncated && !werr;
-        if (!kept) unlink(save_to);
+        int werr = ferror(sink);
+        werr |= (fclose(sink) != 0);
+        kept = status >= 200 && status < 300 && !resp.truncated && !werr &&
+               rename(tmp, save_to) == 0;
+        if (!kept) unlink(tmp);
         if (status >= 200 && status < 300 && !kept) {
             char msg[160];
             if (resp.truncated)

@@ -43,9 +43,10 @@ typedef struct {
  * caller frees with js_http_result_free(). */
 /* headers: NULL, or a NULL-terminated array of "Name: Value" strings.
  * save_to: NULL, or a file to stream a 2xx body into (max_bytes caps it; 0 =
- * JS_HTTP_SAVE_MAX_DEFAULT). The file exists afterwards only when saved=1:
- * a non-2xx answer, a failed transfer and an over-cap body all remove it.
- * save_to passes the path check (sandbox_path_check) first.
+ * JS_HTTP_SAVE_MAX_DEFAULT). The body is written to a temporary beside it
+ * and renamed over it only when saved=1: a non-2xx answer, a failed transfer
+ * and an over-cap body leave whatever was at save_to untouched. save_to and
+ * the temporary both pass the path check (sandbox_path_check) first.
  * proxy_unix: NULL, or the broker's proxy socket, which every connection
  * then goes through (NE_CODE; http.h). */
 JsHttpResult js_http_fetch_exec(const char *url, const char *method,

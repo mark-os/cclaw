@@ -172,7 +172,9 @@ no `Atomics`; use the provided host bridges:
   than hand you a corrupted string. Download those with `save_to: 'name.jpg'`:
   the bytes stream straight to that file and the call returns
   `{status, path, bytes}`. `max_bytes` caps the file (default 64 MiB); a
-  non-2xx answer leaves no file and returns the error text in `body`.
+  non-2xx answer, a failed transfer or an over-cap body writes nothing — an
+  existing file of that name is left as it was — and a non-2xx answer returns
+  the error text in `body`.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
   `fs.cwd` — workspace-scoped file access.
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images}])` — a

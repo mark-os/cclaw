@@ -4,10 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include "js_http_fetch.h"
 #include "test_util.h"
@@ -29,7 +31,7 @@ static const unsigned char BIN[] = {
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01,
     0x80, 0x81, 0xFE, 0xC0, 0x00, 0xFF, 0xD9
 };
-#define BIN_CONNS 4
+#define BIN_CONNS 7
 
 static void *bin_server(void *arg) {
     int lfd = *(int *)arg;
@@ -66,6 +68,29 @@ static int file_size(const char *path) {
          : (n == (int)sizeof(BIN) ? -2 : n);
 }
 
+/* Entries in dir besides . and .. — a leftover temporary shows up here. */
+static int dir_count(const char *dir) {
+    DIR *d = opendir(dir);
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d)); )
+        n += strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0;
+    if (d) closedir(d);
+    return n;
+}
+
+static void write_old(const char *path) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs("OLD", f) >= 0 && fclose(f) == 0);
+}
+
+static int is_old(const char *path) {
+    char buf[8] = "";
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+    if (f) fclose(f);
+    return n == 3 && memcmp(buf, "OLD", 3) == 0;
+}
+
 /* http_request and binary responses, through js_eval: the string path refuses
  * them (it used to return a corrupted copy), save_to writes the exact bytes,
  * and a failed download leaves no file behind. */
@@ -82,8 +107,10 @@ static void test_binary_download(void) {
     pthread_t th;
     pthread_create(&th, NULL, bin_server, &lfd);
 
-    char out[64], code[512];
-    snprintf(out, sizeof(out), "/tmp/cclaw_test_bin_%d.jpg", (int)getpid());
+    char dir[64], out[96], code[512];
+    snprintf(dir, sizeof(dir), "/tmp/cclaw_test_bin_%d", (int)getpid());
+    snprintf(out, sizeof(out), "%s/f.jpg", dir);
+    mkdir(dir, 0700);
     int port = ntohs(a.sin_port);
 
     /* 1. no save_to: refused, and the message names the fix */
@@ -123,7 +150,33 @@ static void test_binary_download(void) {
     assert(r && strstr(r, "404 nope undefined"));
     assert(access(out, F_OK) != 0);
     free(r);
+
+    /* 5. a failed re-download keeps the copy already there (it used to be
+     * truncated, then unlinked) and leaves no temporary beside it */
+    const char *fail[] = { "/missing', {save_to:'%s'}",
+                           "/img', {save_to:'%s', max_bytes: 4}" };
+    for (size_t i = 0; i < 2; i++) {
+        write_old(out);
+        char call[96];
+        snprintf(call, sizeof(call), fail[i], out);
+        snprintf(code, sizeof(code),
+            "{\"code\":\"var r = http_request('http://127.0.0.1:%d%s);"
+            " r.status + ' ' + r.path\"}", port, call);
+        r = test_js_eval_run_json(code);
+        assert(r && strstr(r, "undefined"));
+        assert(is_old(out) && dir_count(dir) == 1);
+        free(r);
+    }
+
+    /* 6. a complete download replaces it, again with nothing left over */
+    snprintf(code, sizeof(code),
+        "{\"code\":\"http_request('http://127.0.0.1:%d/img', {save_to:'%s'}).bytes\"}",
+        port, out);
+    r = test_js_eval_run_json(code);
+    assert(r && file_size(out) == (int)sizeof(BIN) && dir_count(dir) == 1);
+    free(r);
     unlink(out);
+    rmdir(dir);
 
     pthread_join(th, NULL);
     close(lfd);

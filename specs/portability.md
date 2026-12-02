@@ -76,7 +76,7 @@ So, per shipped sandbox:
 | user namespaces | every runner in the namespace | every runner in the namespace | every runner in the namespace | no boundary |
 | Landlock + seccomp + interception (5.19+), no user namespaces | refused, naming `basic-firewalled` | every runner: Landlock files; shell egress forced by interception | every runner: Landlock files; shell egress intercepted, host services open | no boundary |
 | Landlock + seccomp, no user namespaces | refused, naming `basic` | file tools and JS; shell refused | every runner: Landlock files; shell egress advisory | no boundary |
-| none of these | refused, naming `none` | file tools and JS; shell refused | file tools and JS; shell refused | no boundary |
+| none of these (Landlock without seccomp counts as none) | refused, naming `none` | file tools and JS; shell refused | file tools and JS; shell refused | no boundary |
 
 Expected: AL2023 and Debian 12 (6.1) ABI 2 with namespaces and
 interception; Ubuntu 24.04 (6.8) ABI 4, namespaces denied by AppArmor, so
@@ -109,8 +109,8 @@ What is already in good shape:
 - **Host with user namespaces**: everything in [security.md](security.md) and
   [sandbox.md](sandbox.md) holds; `standard`, `offline` and `basic`
   run every runner in a namespaced child.
-- **Host without them, with Landlock** (Docker, Ubuntu's AppArmor
-  restriction): `basic` keeps the shell's files with Landlock and file and JS
+- **Host without them, with Landlock and seccomp** (Docker, Ubuntu's
+  AppArmor restriction): `basic` keeps the shell's files with Landlock and file and JS
   policy in cclaw's code with Landlock beneath it; the shell's network is
   forced through the proxy by connect() interception on 5.19+ (where the
   host allows `pidfd_getfd`), else advisory.

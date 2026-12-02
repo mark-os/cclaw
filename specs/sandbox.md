@@ -41,7 +41,7 @@ row is refused, not read as a default.
 | | enforcer | what it is |
 |---|---|---|
 | files | `FE_MOUNTNS` | the user + mount namespace sandbox (`sandbox_enter`) |
-| | `FE_LANDLOCK` | a Landlock ruleset (kernel 5.13+); for file and js the path check stays on beneath it |
+| | `FE_LANDLOCK` | a Landlock ruleset (kernel 5.13+) and a seccomp filter beside it (below); for file and js the path check stays on beneath it |
 | | `FE_CODE` | the path check in cclaw's own file tools and js globals |
 | | `FE_NONE` | nothing (`open`) |
 | network | `NE_NETNS` | an empty network namespace — the one the mount namespace brings, or a user + network namespace alone (`sandbox_enter_net`); the proxy socket is the only way out |
@@ -69,6 +69,12 @@ Strongest first, per level:
 | `confined` | MOUNTNS, else LANDLOCK (+ path check), else CODE | MOUNTNS, else LANDLOCK (+ path check), else CODE | MOUNTNS, else LANDLOCK, else refuse |
 | `open` | NONE | NONE | NONE |
 
+LANDLOCK needs both the `LANDLOCK` and the `SECCOMP` capability: the child
+installs the seccomp filter that goes with it and exits 126 without one, so a
+host with Landlock and no seccomp filter (a kernel built without it, an
+architecture `sandbox_seccomp` does not know) is planned as one without
+Landlock.
+
 | network (no mount namespace) | file | js | shell |
 |---|---|---|---|
 | `none` | NONE | CODE (http_request refuses) | NETNS, else SECCOMP, else refuse |
@@ -88,15 +94,15 @@ What this means for the shipped rows:
 
 - On a host with user namespaces, `standard`, `offline` and `basic` all run in
   the namespace sandbox, and `none` runs with no boundary.
-- On a host without them but with Landlock (kernel 5.13+; Docker, Ubuntu's
-  AppArmor restriction), `standard` and `offline` are refused for every
-  runner and `basic` runs every runner: Landlock for files (with the path
+- On a host without them but with Landlock (kernel 5.13+) and seccomp
+  (Docker, Ubuntu's AppArmor restriction), `standard` and `offline` are
+  refused for every runner and `basic` runs every runner: Landlock for files (with the path
   check under file and js), the proxy forced in code for js, and for the
   shell connect() interception (kernel 5.19+), else the proxy variables.
   `basic-firewalled` runs the shell only with interception.
-- On a host with neither, `basic` runs file tools and js (path check, proxy
-  forced in code) and **refuses the shell**, which needs a kernel enforcer
-  for `confined`.
+- On a host with neither (Landlock without seccomp counts as neither),
+  `basic` runs file tools and js (path check, proxy forced in code) and
+  **refuses the shell**, which needs a kernel enforcer for `confined`.
 
 **Offline without namespaces.** `confined` + `none` on a host with Landlock
 and seccomp is Landlock plus a filter refusing every socket: the observer
@@ -219,7 +225,9 @@ needed to build.
 
 **Also under Landlock**, there being no PID namespace: a seccomp filter
 refusing `ptrace`, `process_vm_readv`, `process_vm_writev` and `pidfd_getfd`
-(Landlock's scoping is the first line; this is the belt) and io_uring.
+(Landlock's scoping is the first line; this is the belt) and io_uring. It
+is part of the enforcer: the planner offers `FE_LANDLOCK` only where seccomp
+is present, and the child refuses to run without it.
 
 **What it does not promise, next to the mount namespace:**
 

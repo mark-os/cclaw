@@ -68,7 +68,14 @@ static void test_plan_table(void) {
         { "basic",    0, 0, EXEC_JS,    0,    OK(FE_CODE, NE_CODE) },
         { "basic",    0, 0, EXEC_SHELL, BARE, NO("Landlock") },
         { "basic",    0, 0, EXEC_SHELL, 0,    NO("Landlock") },
-        { "basic",    0, 0, EXEC_SHELL, SANDBOX_CAP_LANDLOCK, NO("advisory") },
+        { "basic",    0, 0, EXEC_SHELL, SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP, NO("advisory") },
+        /* Landlock comes with a seccomp filter refusing ptrace, which the
+         * child cannot install without seccomp: there Landlock is not an
+         * enforcer, so file and js fall to the path check and the shell is
+         * refused (it used to be planned, then die with exit 126). */
+        { "basic",    0, 0, EXEC_SHELL, BARE | SANDBOX_CAP_LANDLOCK, NO("seccomp") },
+        { "basic",    0, 0, EXEC_FILE,  BARE | SANDBOX_CAP_LANDLOCK, OK(FE_CODE, NE_NONE) },
+        { "basic",    0, 0, EXEC_JS,    BARE | SANDBOX_CAP_LANDLOCK, OK(FE_CODE, NE_CODE) },
         /* The observer row without namespaces: Landlock + seccomp; neither
          * alone keeps it for the shell. */
         { NULL, FILES_CONFINED, NET_NONE, EXEC_SHELL, LL,   OK(FE_LANDLOCK, NE_SECCOMP) },

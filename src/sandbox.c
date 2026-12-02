@@ -130,6 +130,10 @@ static const char *plan_levels(const SandboxLevels *lv, ExecRunner r,
     memset(p, 0, sizeof(*p));
     p->lv = *lv;
     int ns = (caps & SANDBOX_CAP_MOUNTNS) != 0;
+    /* The child pairs Landlock with a seccomp filter refusing ptrace (there
+     * is no PID namespace) and exits 126 without it, so Landlock alone is
+     * no enforcer. */
+    int ll = (caps & SANDBOX_CAP_LANDLOCK) && (caps & SANDBOX_CAP_SECCOMP);
     switch (lv->files) {
     case FILES_PRIVATE:
         if (!ns) return "files 'private' needs unprivileged user namespaces";
@@ -138,10 +142,14 @@ static const char *plan_levels(const SandboxLevels *lv, ExecRunner r,
     case FILES_CONFINED:
         /* For file and js, FE_LANDLOCK keeps the path check on too. */
         if (ns) p->fe = FE_MOUNTNS;
-        else if (caps & SANDBOX_CAP_LANDLOCK) p->fe = FE_LANDLOCK;
+        else if (ll) p->fe = FE_LANDLOCK;
         else if (r != EXEC_SHELL) p->fe = FE_CODE;
+        else if (caps & SANDBOX_CAP_LANDLOCK)
+            return "files 'confined' for the shell needs unprivileged user namespaces,"
+                   " or Landlock with seccomp: this host has Landlock but no seccomp"
+                   " filter, which Landlock needs beside it to refuse ptrace";
         else return "files 'confined' for the shell needs unprivileged user namespaces"
-                    " or Landlock (kernel 5.13+)";
+                    " or Landlock (kernel 5.13+) with seccomp";
         break;
     case FILES_OPEN:
         p->fe = FE_NONE;

@@ -168,7 +168,7 @@ no `Atomics`; use the provided host bridges:
   body to markdown for readability — it is a rendering aid, not a security
   boundary (network results are wrapped as untrusted content when sent to the
   model regardless).
-  `timeout` is seconds, default 30, capped at 180 — the fetch blocks the whole
+  `timeout` is seconds, default 30, capped at 600 — the fetch blocks the whole
   tool child, so the cap is what stops a slow endpoint becoming a hang. Raise
   it only for calls that are legitimately slow (an LLM-backed search that
   grounds a query can take a minute from a small box), not as a blanket retry.

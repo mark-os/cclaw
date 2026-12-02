@@ -251,12 +251,6 @@ void stalled_drain(void) {
  * backgroundable) live in the ToolRecipe, declared at each tool's
  * registration site — the dispatcher reads te->recipe. */
 
-/* A caller-supplied `timeout`, clamped to what we're willing to hold a turn
- * open for. Absent/garbage falls back to the tool's default. */
-static int tool_call_timeout(const char *args, int def) {
-    return tool_timeout_clamp(tool_args_int(proc_db(), args, "timeout", def), def);
-}
-
 /* Shared result-ingestion tail — the one path every completed tool result
  * takes into a session (blocking-vs-background step 3): CLI progress arrow,
  * UTF-8 sanitize, truncate/spill, entry write (+ optional network-hosts tag),
@@ -1508,7 +1502,8 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
                 if (raw <= 0) raw = 600;
                 cmd_timeout = raw > ceil ? (int)ceil : raw;
             } else {
-                cmd_timeout = tool_call_timeout(tc->arguments, sc->timeout);
+                cmd_timeout = tool_call_timeout(proc_db(), tc->arguments,
+                                                NULL, sc->timeout);
             }
 
             /* Parent-side secret interpolation (daemon holds the key) */
@@ -1603,9 +1598,11 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
                 "error: js tool request resolution failed", NULL);
 
         /* Same caller-settable timeout as shell_exec: a `timeout` key in the
-         * call's arguments, js_eval's or an extension tool's (web_fetch
-         * declares one), else the default. */
-        int js_timeout = tool_call_timeout(tc->arguments, JSEVAL_DEFAULT_TIMEOUT);
+         * call's arguments, else the default the tool's schema declares
+         * (web_fetch: 60), else js_eval's. */
+        int js_timeout = tool_call_timeout(proc_db(), tc->arguments,
+                                           te->parameters_json,
+                                           JSEVAL_DEFAULT_TIMEOUT);
 
         if (!proc_is_daemon())
             cli_print_tool_call(tc->name, tc->arguments);

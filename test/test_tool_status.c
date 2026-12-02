@@ -14,6 +14,7 @@
 #include "secret_capture.h"
 #include "db.h"
 #include "secret.h"
+#include "templates.h"
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>
@@ -133,6 +134,47 @@ static void test_timeout_clamp(void) {
     assert(tool_timeout_clamp(TOOL_TIMEOUT_MAX_SEC, 60) == TOOL_TIMEOUT_MAX_SEC);
 }
 
+/* The parent's deadline for a call: an explicit argument wins, else the
+ * default the tool's schema declares, else the runner's. web_fetch declares
+ * 60; the parent used to hold it to js_eval's 120. */
+static void test_call_timeout_schema_default(void) {
+    sqlite3 *db;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    const char *s60 = "{\"properties\":{\"timeout\":{\"type\":\"integer\",\"default\":60}}}";
+    static const struct { const char *schema, *args; int want; } cases[] = {
+        { "{\"properties\":{\"timeout\":{\"type\":\"integer\",\"default\":60}}}",
+          "{}", 60 },
+        { "{\"properties\":{\"timeout\":{\"type\":\"integer\"}}}", "{}", 120 },
+        { NULL, "{}", 120 },
+        { "{\"properties\":{\"timeout\":{\"default\":\"60\"}}}", "{}", 120 },
+        { "{\"properties\":{\"timeout\":{\"default\":0}}}", "{}", 120 },
+        { "{\"properties\":{\"timeout\":{\"default\":-3}}}", "{}", 120 },
+        { "{\"properties\":{\"timeout\":{\"default\":9999}}}", "{}",
+          TOOL_TIMEOUT_MAX_SEC },
+        { "not json", "{}", 120 },
+        { NULL, "{\"timeout\":300}", 300 },
+        { NULL, "{\"timeout\":5000}", TOOL_TIMEOUT_MAX_SEC },
+        { NULL, "{\"timeout\":0}", 120 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++)
+        assert(tool_call_timeout(db, cases[i].args, cases[i].schema, 120)
+               == cases[i].want);
+    /* An explicit argument wins over the schema's default, both ways. */
+    assert(tool_call_timeout(db, "{\"timeout\":300}", s60, 120) == 300);
+    assert(tool_call_timeout(db, "{\"timeout\":5}", s60, 120) == 5);
+    assert(tool_call_timeout(db, "{\"timeout\":\"x\"}", s60, 120) == 60);
+    /* The shipped web_fetch manifest's schema is what reaches dispatch. */
+    sqlite3_stmt *st;
+    assert(sqlite3_prepare_v2(db, "SELECT json_extract(?1,"
+        "'$.tools[0].parameters')", -1, &st, NULL) == SQLITE_OK);
+    sqlite3_bind_text(st, 1, TPL_EXT_WEB_FETCH_EXTENSION_JSON, -1, SQLITE_STATIC);
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    assert(tool_call_timeout(db, "{}", (const char *)sqlite3_column_text(st, 0),
+                             JSEVAL_DEFAULT_TIMEOUT) == 60);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+}
+
 /* A raised timeout reaches the broker: a 3s sleep under a 1s budget times out,
  * the same command under a 5s budget does not. */
 static void test_timeout_honored(void) {
@@ -191,6 +233,7 @@ int main(void) {
     RUN(test_capture_skips_on_status);
     RUN(test_js_timeout_schema);
     RUN(test_timeout_clamp);
+    RUN(test_call_timeout_schema_default);
     RUN(test_timeout_honored);
     RUN(test_sigkill_attribution);
     RUN(test_no_attribution_on_clean_exit);

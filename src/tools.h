@@ -23,6 +23,12 @@
  * tool's default, anything above the ceiling is clamped to it. */
 int tool_timeout_clamp(int requested, int def);
 
+/* The timeout a call runs under: its `timeout` argument, else the default the
+ * tool's schema declares (properties.timeout.default), else def — each read
+ * through tool_timeout_clamp, so the parent holds a tool to the number it
+ * advertises. schema may be NULL. */
+int tool_call_timeout(sqlite3 *db, const char *args, const char *schema, int def);
+
 /* Tool handler function. Returns heap-allocated result string (never NULL).
  *
  * Failure is signalled EXPLICITLY through *is_error, set at the failure site

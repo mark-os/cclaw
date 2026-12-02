@@ -49,6 +49,10 @@ stores only definitions and paths.
 }
 ```
 
+A tool handler runs under the call's `timeout` argument (seconds, capped at
+600); without one, under the schema's `properties.timeout.default` if the
+tool declares it (`"timeout": {"type": "integer", "default": 60}`), else 120.
+
 All handler paths are bundle-relative; no `..`, no absolute paths. `config[]`
 keys register as `<name>.<key>` in the config registry. `agents[]` entries use
 the agent-definition schema (see the creating-agents skill); an entry whose name

@@ -19,6 +19,7 @@
           },
           "timeout": {
             "type": "integer",
+            "default": 60,
             "description": "Timeout in seconds (default 60, max 600)"
           },
           "save_secret": {

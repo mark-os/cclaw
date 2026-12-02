@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tools.h"
 #include "tool_js.h"
+#include "tool_args.h"
 #include "extension_manifest.h"
 #include "log.h"
 #include "sqlite3.h"
@@ -25,6 +26,12 @@ char *tool_errf(const char *fmt, ...) {
 int tool_timeout_clamp(int requested, int def) {
     int t = requested > 0 ? requested : def;
     return t > TOOL_TIMEOUT_MAX_SEC ? TOOL_TIMEOUT_MAX_SEC : t;
+}
+
+int tool_call_timeout(sqlite3 *db, const char *args, const char *schema, int def) {
+    def = tool_timeout_clamp(
+        tool_args_int(db, schema, "properties.timeout.default", def), def);
+    return tool_timeout_clamp(tool_args_int(db, args, "timeout", def), def);
 }
 
 char *tool_fail(int *is_error, const char *fmt, ...) {

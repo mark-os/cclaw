@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "secret_interp.h"   /* ShellSecret */
 
-/* Fire-and-forget tool threads (EXEC_THREAD vehicle).
+/* Fire-and-forget tool threads (EXEC_THREAD runner).
  *
  * Separate from the LLM worker pool (llm_worker.c): that pool *reuses* threads
  * to amortize the curl/TLS handshake to the provider. DB-only tools get no such

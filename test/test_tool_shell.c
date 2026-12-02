@@ -112,7 +112,7 @@ static void test_register(void) {
     assert(rc == 0);
     ToolEntry *e = tools_lookup(&reg, "shell_exec");
     assert(e != NULL);
-    assert(e->recipe.vehicle == EXEC_SHELL);
+    assert(e->recipe.runner == EXEC_SHELL);
     tools_free(&reg);
 }
 
@@ -157,7 +157,7 @@ static void test_env_hardened(void) {
  * is inert, and asserting the binary is hidden was only ever a side effect of
  * the old PATH=/bin:/usr/bin (T131) rather than a mechanism of its own.
  *
- * What containment actually rests on is that the real state is out of reach —
+ * What the sandbox actually rests on is that the real state is out of reach —
  * so assert that directly. The host's ~/.cclaw is not among the bind-mounted
  * dirs, CCLAW_DB_PATH is scrubbed, and HOME points at the workspace, so a
  * nested cclaw resolves its DB *inside* the sandbox and finds nothing. */

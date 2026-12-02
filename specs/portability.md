@@ -30,8 +30,8 @@ Two ways to get a binary, both supported on purpose:
 |---|---|---|---|
 | 1 | **Core** | Agent loop, SQLite, config and self-reconfiguration, LLM requests | Kernel, filesystem, a CA bundle for HTTPS |
 | 2 | **Mediated tools** | File tools, JavaScript (`js_eval`, extension tools such as `web_fetch`) | Nothing: cclaw's own code is the only thing acting, so cclaw's own code can enforce the policy |
-| 3 | **Containment** | A boundary imposed from outside on code cclaw cannot inspect | A backend: Linux namespaces today; a platform sandbox (Android app sandbox) or none elsewhere |
-| 4 | **Shell** | Arbitrary programs (`shell_exec`) | Layer 3, or the operator's explicit opt-out (containment `none`) |
+| 3 | **Sandbox** | A boundary imposed from outside on code cclaw cannot inspect | A backend: Linux namespaces/Landlock/seccomp today; a platform sandbox (Android app sandbox) or none elsewhere |
+| 4 | **Shell** | Arbitrary programs (`shell_exec`) | Layer 3, or the operator's explicit opt-out (sandbox `none`) |
 | 5 | **Daemon** | Channels, cron, webhooks, multi-agent | `fork`/`exec` of the cclaw binary itself, signals |
 
 Layers 1 and 2 are the bare-minimum useful offering: an agent that can read
@@ -40,15 +40,15 @@ reconfigure itself — whether or not it has a shell.
 
 Layers 2 and 4 differ in how policy can be enforced. **Mediation** is
 enforcement inside cclaw, possible wherever cclaw's code is the actor.
-**Containment** (the axis of that name in [trust.md](trust.md)) is enforcement
-from outside, required wherever it is not. The shell needs containment because any
+**Sandboxing** (the axis in [trust.md](trust.md)) is enforcement
+from outside, required wherever it is not. The shell needs a kernel sandbox because any
 command can do anything. File access, HTTP and QuickJS do not, because every
 file open and every connection is a line of cclaw's C.
 
 ## As built (2026-11-24, step 4b)
 
-Each level of an agent's containment is kept by the strongest enforcer the
-host has ([containment.md](containment.md)); what no enforcer can keep is
+Each level of an agent's sandbox is kept by the strongest enforcer the
+host has ([sandbox.md](sandbox.md)); what no enforcer can keep is
 refused at dispatch. The capability layers a Linux host may have, each probed
 by fork-and-try:
 
@@ -69,13 +69,13 @@ What each policy gets:
 | Host allowlist, `web_fetch` and JS `http_request` | Network namespace; the only route out is the broker's proxy | curl dials the proxy's unix socket itself (`NE_CODE`): the same `proxy_decide()`, metadata and private-address blocks, SNI check, narrowing and contacted-host log | same |
 | Host allowlist, shell | Network namespace + `net_shim`; with interception every TCP `connect()` too, names through a DNS stub | `firewalled`, and `advisory`: with interception every TCP `connect()` goes through the proxy, no UDP (`firewalled`: also no host loopback, no unix socket outside the agent's directories, no `listen()`; `advisory`: those stay); without it `advisory` is the shim and the proxy variables, `firewalled` refused; `none`: seccomp, no sockets | `advisory` as left; `firewalled`/`none`: refused |
 
-So, per shipped containment:
+So, per shipped sandbox:
 
 | Host | `standard` / `offline` | `basic-firewalled` | `basic` | `none` |
 |---|---|---|---|---|
-| user namespaces | every vehicle in the namespace | every vehicle in the namespace | every vehicle in the namespace | no boundary |
-| Landlock + seccomp + interception (5.19+), no user namespaces | refused, naming `basic-firewalled` | every vehicle: Landlock files; shell egress forced by interception | as `basic-firewalled` | no boundary |
-| Landlock + seccomp, no user namespaces | refused, naming `basic` | file tools and JS; shell refused | every vehicle: Landlock files; shell egress advisory | no boundary |
+| user namespaces | every runner in the namespace | every runner in the namespace | every runner in the namespace | no boundary |
+| Landlock + seccomp + interception (5.19+), no user namespaces | refused, naming `basic-firewalled` | every runner: Landlock files; shell egress forced by interception | every runner: Landlock files; shell egress intercepted, host services open | no boundary |
+| Landlock + seccomp, no user namespaces | refused, naming `basic` | file tools and JS; shell refused | every runner: Landlock files; shell egress advisory | no boundary |
 | none of these | refused, naming `none` | file tools and JS; shell refused | file tools and JS; shell refused | no boundary |
 
 Expected: AL2023 and Debian 12 (6.1) ABI 2 with namespaces and
@@ -86,18 +86,19 @@ versions, allows Landlock and a nested seccomp filter, so `basic` with
 advisory egress; `--cap-add SYS_PTRACE` adds interception — check `cclaw
 --doctor`).
 
-`--doctor` `[layers]` prints, per agent, each vehicle's enforcers or refusal.
+`--doctor` `[layers]` prints, per agent, each runner's enforcers or refusal.
 
 What is already in good shape:
 
-- **The containment mechanism is one file.** `src/contain.h` is the backend
-  interface (name, capabilities, hint, enter, egress); `contain_linux.c`
-  implements it with namespaces and `contain_none.c` with nothing (no
-  capabilities: `basic`'s file and js tools and `none` run). `sandbox.c` holds
-  the planner, the path check and child setup. What remains Linux-specific
-  outside it is `prctl(PR_SET_PDEATHSIG)` in `run_tool.c` and `channel.c`, and
-  reading `/proc/self/exe`.
-- **Old kernels.** Outside `contain_linux.c` the only post-3.x syscalls are
+- **The sandbox backend is cleanly isolated.** `src/sandbox.h` is the one
+  interface (policy, planner, path check, child setup, backend hooks);
+  `sandbox.c` holds the portable core, `sandbox_linux.c` +
+  `sandbox_linux_notif.c` implement the Linux backend, and `sandbox_none.c`
+  implements the no-op backend (no capabilities: `basic`'s file and js tools
+  and `none` run). What remains Linux-specific outside it is
+  `prctl(PR_SET_PDEATHSIG)` in `run_tool.c` and `channel.c`, and reading
+  `/proc/self/exe`.
+- **Old kernels.** Outside `sandbox_linux.c` the only post-3.x syscalls are
   `getrandom` and `close_range`, and both fall back.
 - **One egress decision.** `proxy_decide()` in `proxy.c` is the single
   implementation ([egress-filter.md](egress-filter.md)); mediation reuses it
@@ -106,8 +107,8 @@ What is already in good shape:
 ## Boundaries, by what the host offers
 
 - **Host with user namespaces**: everything in [security.md](security.md) and
-  [containment.md](containment.md) holds; `standard`, `offline` and `basic`
-  run every vehicle in a namespaced child.
+  [sandbox.md](sandbox.md) holds; `standard`, `offline` and `basic`
+  run every runner in a namespaced child.
 - **Host without them, with Landlock** (Docker, Ubuntu's AppArmor
   restriction): `basic` keeps the shell's files with Landlock and file and JS
   policy in cclaw's code with Landlock beneath it; the shell's network is
@@ -119,14 +120,14 @@ What is already in good shape:
   host, and agents are not isolated from each other. The device is the
   boundary.
 
-A containment never slides from one to the other: a level the host cannot
+A sandbox never slides from one to the other: a level the host cannot
 keep is refused, not weakened.
 
 ## Work, in order
 
-Done: the capability probe (`contain_caps`), `--doctor` `[layers]`,
-containment as a backend (`CONTAIN=linux|none`), the startup warning naming a
-containment the host can keep (with the backend's hint — on Linux whichever of
+Done: the capability probe (`sandbox_caps`), `--doctor` `[layers]`,
+sandbox as a backend (`SANDBOX=linux|none`), the startup warning naming a
+sandbox the host can keep (with the backend's hint — on Linux whichever of
 the AppArmor restriction, `unprivileged_userns_clone` or `max_user_namespaces`
 is set against it), and mediation without a namespace (`basic`).
 
@@ -136,7 +137,7 @@ mount namespace. Step 5: connect() interception (`NE_NOTIF`, and transparent
 in the namespace).
 
 1. **Platform backends.** A build for a platform with its own sandbox
-   (Android) starts from `contain_none.c`.
+   (Android) starts from `sandbox_none.c`.
 
 ## Decided
 

@@ -5,7 +5,7 @@
 #include "channel.h"
 #include "config.h"
 #include "config_registry.h"
-#include "contain.h"
+#include "sandbox.h"
 #include "context.h"
 #include "db.h"
 #include "http.h"
@@ -383,14 +383,14 @@ static void layer_core(sqlite3 *db, const Config *cfg) {
     else print_ok("core", "database, config and a provider key");
 }
 
-/* Layers 2 and 4, per agent: the containment it names, its levels, and for
- * each child vehicle the enforcers this host gives it — or the refusal. */
+/* Layers 2 and 4, per agent: the sandbox it names, its levels, and for
+ * each child runner the enforcers this host gives it — or the refusal. */
 static void layer_tools(sqlite3 *db, unsigned caps) {
-    static const struct { ExecVehicle v; const char *name; } vs[] = {
+    static const struct { ExecRunner r; const char *name; } rs[] = {
         { EXEC_FILE, "file" }, { EXEC_JS, "js" }, { EXEC_SHELL, "shell" } };
     sqlite3_stmt *st;
     if (!db || sqlite3_prepare_v2(db,
-            "SELECT name, COALESCE(containment,'standard') FROM agents ORDER BY name;",
+            "SELECT name, COALESCE(sandbox,'standard') FROM agents ORDER BY name;",
             -1, &st, NULL) != SQLITE_OK) {
         printf("  tools: no agents yet (database not initialised)\n");
         return;
@@ -398,12 +398,12 @@ static void layer_tools(sqlite3 *db, unsigned caps) {
     int refused = 0, rows = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char *name = (const char *)sqlite3_column_text(st, 0);
-        Containment c = {0};
-        containment_load(db, (const char *)sqlite3_column_text(st, 1), &c);
+        Sandbox c = {0};
+        sandbox_load(db, (const char *)sqlite3_column_text(st, 1), &c);
         char d[320];
         rows++;
         if (!c.known) {
-            snprintf(d, sizeof(d), "%s (%s) — no such containment: every tool"
+            snprintf(d, sizeof(d), "%s (%s) — no such sandbox: every tool"
                      " call that forks is refused", name, c.name);
             print_fail("tools", d);
             refused = 1;
@@ -414,25 +414,25 @@ static void layer_tools(sqlite3 *db, unsigned caps) {
                  c.lv.nproc, c.lv.cpu_sec);
         if (c.lv.files == FILES_OPEN && c.lv.net == NET_DIRECT) {
             print_warn("tools", d);
-            printf("       uncontained: acts as this user, with no file, secret or"
+            printf("       unsandboxed: acts as this user, with no file, secret or"
                    " network boundary\n");
         } else {
             print_ok("tools", d);
         }
         for (size_t i = 0; i < 3; i++) {
-            ContainPlan p;
+            SandboxPlan p;
             char why[640];
-            if (contain_plan(&c, vs[i].v, caps, &p, why, sizeof(why)) != 0) {
-                printf("       %-5s REFUSED — %s\n", vs[i].name,
+            if (sandbox_plan(&c, rs[i].r, caps, &p, why, sizeof(why)) != 0) {
+                printf("       %-5s REFUSED — %s\n", rs[i].name,
                        strncmp(why, "error: ", 7) == 0 ? why + 7 : why);
                 refused = 1;
                 continue;
             }
             /* The namespace keeps advisory as firewalled: no route out but the
              * proxy, which is stronger than advisory promises. */
-            printf("       %-5s files: %s%s; network: %s%s%s\n", vs[i].name,
+            printf("       %-5s files: %s%s; network: %s%s%s\n", rs[i].name,
                    files_enforcer_name(p.fe),
-                   p.fe == FE_LANDLOCK && vs[i].v != EXEC_SHELL
+                   p.fe == FE_LANDLOCK && rs[i].r != EXEC_SHELL
                        ? " and the path check in cclaw's code" : "",
                    net_enforcer_name(p.ne),
                    p.transparent ? ", connect() tunnelled through the proxy" : "",
@@ -444,8 +444,8 @@ static void layer_tools(sqlite3 *db, unsigned caps) {
     if (!rows) printf("  tools: no agents yet\n");
     if (refused)
         printf("       a refused tool's calls return the reason instead of running;\n"
-               "       a shipped containment this host keeps for every tool: '%s'\n",
-               contain_suggest(caps) ? contain_suggest(caps) : "none");
+               "       a shipped sandbox this host keeps for every tool: '%s'\n",
+               sandbox_suggest(caps) ? sandbox_suggest(caps) : "none");
 }
 
 static void check_layers(sqlite3 *db, const Config *cfg) {
@@ -453,21 +453,21 @@ static void check_layers(sqlite3 *db, const Config *cfg) {
     layer_core(db, cfg);
 
     char why[160], d[320], ll[32] = "no";
-    unsigned caps = contain_caps(why, sizeof(why));
-    if (caps & CONTAIN_CAP_LANDLOCK) snprintf(ll, sizeof(ll), "ABI %d", contain_landlock_abi());
+    unsigned caps = sandbox_caps(why, sizeof(why));
+    if (caps & SANDBOX_CAP_LANDLOCK) snprintf(ll, sizeof(ll), "ABI %d", sandbox_landlock_abi());
     snprintf(d, sizeof(d), "%s — user+mount namespaces %s, network namespace %s,"
              " Landlock %s, seccomp %s, connect() interception %s%s%s",
-             contain_backend(), (caps & CONTAIN_CAP_MOUNTNS) ? "yes" : "no",
-             (caps & CONTAIN_CAP_NETNS) ? "yes" : "no", ll,
-             (caps & CONTAIN_CAP_SECCOMP) ? "yes" : "no",
-             (caps & CONTAIN_CAP_NOTIF) ? "yes" : "no",
+             sandbox_backend(), (caps & SANDBOX_CAP_MOUNTNS) ? "yes" : "no",
+             (caps & SANDBOX_CAP_NETNS) ? "yes" : "no", ll,
+             (caps & SANDBOX_CAP_SECCOMP) ? "yes" : "no",
+             (caps & SANDBOX_CAP_NOTIF) ? "yes" : "no",
              why[0] ? "; " : "", why);
-    if (caps & CONTAIN_CAP_MOUNTNS) {
-        print_ok("containment", d);
+    if (caps & SANDBOX_CAP_MOUNTNS) {
+        print_ok("sandbox", d);
     } else {
-        print_warn("containment", d);
+        print_warn("sandbox", d);
         char hint[320];
-        contain_hint(hint, sizeof(hint));
+        sandbox_hint(hint, sizeof(hint));
         if (hint[0]) printf("       %s\n", hint);
     }
     layer_tools(db, caps);

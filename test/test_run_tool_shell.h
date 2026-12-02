@@ -36,7 +36,7 @@ typedef struct {
     const char *db_path;        /* cclaw.db: key + ciphertext masked in the ns */
     const char *tmp_dir;        /* host dir bound as /tmp (NULL = tiny root tmpfs) */
     int timeout;
-    ContainPlan plan;           /* default TEST_PLAN_STANDARD */
+    SandboxPlan plan;           /* default TEST_PLAN_STANDARD */
     const char *spill_path;     /* oversized output goes here (NULL = none) */
     const char **host_rules;
     size_t host_count;
@@ -134,7 +134,7 @@ static inline char *run_tool_req_full(const RunToolReq *req, char **out_hosts,
 static inline char *run_tool_shell_full(const ShellToolReq *r, char **out_hosts,
                                         int *out_status) {
     RunToolReq req = {
-        .vehicle = EXEC_SHELL,
+        .runner = EXEC_SHELL,
         .tool_name = "shell_exec",
         .plan = r->plan,
         .spill_path = r->spill_path,

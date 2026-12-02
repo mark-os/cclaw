@@ -223,14 +223,14 @@ CREATE TABLE IF NOT EXISTS extensions (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- ═══ Containments (specs/containment.md) ═══
--- How an agent's tool children are contained: a level per axis and the
--- limits. An agent names one (agents.containment, looked up by name, so a
+-- ═══ Sandboxes (specs/sandbox.md) ═══
+-- How an agent's tool children are sandboxed: a level per axis and the
+-- limits. An agent names one (agents.sandbox, looked up by name, so a
 -- name with no row refuses that agent's tool calls). The shipped rows
 -- (standard, offline, basic-firewalled, basic, none) are re-seeded at every start from
--- CONTAIN_SHIPPED in src/sandbox.c; rows an operator adds are left alone.
+-- SANDBOX_SHIPPED in src/sandbox.c; rows an operator adds are left alone.
 -- Operator-only: no agent-facing verb writes this table.
-CREATE TABLE IF NOT EXISTS containments (
+CREATE TABLE IF NOT EXISTS sandboxes (
   name     TEXT PRIMARY KEY,
   files    TEXT NOT NULL CHECK (files   IN ('private','confined','open')),
   network  TEXT NOT NULL CHECK (network IN ('none','firewalled','advisory','direct')),
@@ -253,8 +253,8 @@ CREATE TABLE IF NOT EXISTS agents (
   max_output_tokens INTEGER,                  -- cap on tokens per reply; NULL = the model's
   shell_timeout INTEGER DEFAULT 30,           -- seconds a shell_exec call may run
   shell_path TEXT,               -- interpreter for shell_exec's -c; NULL = /bin/sh
-  containment TEXT DEFAULT 'standard',        -- how tool calls are contained: a containments
-                                              -- row by name (specs/containment.md)
+  sandbox TEXT DEFAULT 'standard',            -- how tool calls are sandboxed: a sandboxes
+                                              -- row by name (specs/sandbox.md)
   created_by TEXT REFERENCES agents(name) ON UPDATE CASCADE,
                                  -- creating agent (update_agent authorization); NULL = operator
   hold_until INTEGER,            -- quiesce lease (cclaw rename-agent): while in the

@@ -191,7 +191,7 @@ static char *splice_images(JSContext *ctx, JSValueConst opts,
         const char *path = JS_ToCString(ctx, pv);
         JS_FreeValue(ctx, pv);
         size_t flen = 0;
-        char *raw = path && contain_path_check(path, 0) == 0
+        char *raw = path && sandbox_path_check(path, 0) == 0
                   ? util_read_file(path, &flen) : NULL;
         const char *mime = raw ? image_mime((const unsigned char *)raw, flen) : NULL;
         total += flen;

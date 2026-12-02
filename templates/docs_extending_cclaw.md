@@ -45,7 +45,7 @@ stores only definitions and paths.
   "config":  [ { "key": "api_base", "default": "https://…", "description": "…",
                  "secret": false, "required": false } ],
   "channel": { "type": "…", "handler": "channel.qjs" },
-  "agents":  [ { "name": "Scout", "containment": "offline", "…": "…" } ]
+  "agents":  [ { "name": "Scout", "sandbox": "offline", "…": "…" } ]
 }
 ```
 

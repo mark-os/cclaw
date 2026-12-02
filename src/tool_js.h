@@ -6,7 +6,7 @@
 #define JSEVAL_DEFAULT_TIMEOUT 120
 
 /* The js_eval tool and extension tools — JS evaluation in the sandboxed
- * engine (the EXEC_JS vehicle). */
+ * engine (the EXEC_JS runner). */
 
 #include "tools.h"
 #include "sandbox.h"
@@ -22,7 +22,7 @@ typedef struct {
     size_t allowed_hosts_count;
 } JsHostCtx;
 
-/* Context for js_eval (EXEC_JS) — carries the containment, mirroring the
+/* Context for js_eval (EXEC_JS) — carries the sandbox, mirroring the
  * shell's. js runs in the same fork+execve --run-tool broker; its
  * http_request curl reaches the per-hop decide() proxy via HTTP_PROXY. Egress is
  * the proxy's job (allowed_hosts feed proxy_bind), not a pre-flight. */
@@ -32,7 +32,7 @@ typedef struct {
     const char *workspace;
     const char *cwd_path;
     const char *db_path;         /* for the shared extension-store mount */
-    Containment sb;              /* the agent's containment + grant paths */
+    Sandbox sb;                  /* the agent's sandbox + grant paths */
 } JsEvalCtx;
 
 /* Register js_eval tool into registry. */
@@ -51,7 +51,7 @@ int js_tool_register_ext(ToolRegistry *reg, const char *name,
                          const char *policy_json);
 
 /* Resolve a js tool entry (js_eval OR an extension tool) into its
- * containment and — for extension tools — the handler .qjs path the child runs
+ * sandbox and — for extension tools — the handler .qjs path the child runs
  * (*out_path=NULL for js_eval). Both outputs borrow the entry's storage. */
 int js_tool_resolve_request(const ToolEntry *te, JsEvalCtx **out_ctx,
                             const char **out_path);

@@ -28,7 +28,7 @@ static char *sql_text(sqlite3 *db, const char *sql, const char *a1,
 /* ── extension_promote ──────────────────────────────────────────────── */
 
 /* Enumerate a validated bundle's declared contents for the approval prompt:
- * "adds N tools, M hooks, ..." plus agent names/containments. Heap; caller frees. */
+ * "adds N tools, M hooks, ..." plus agent names/sandboxes. Heap; caller frees. */
 static char *extension_manifest_enumerate(sqlite3 *db, const char *bundle_dir) {
     char mpath[2*PATH_MAX];
     snprintf(mpath, sizeof(mpath), "%s/extension.json", bundle_dir);
@@ -60,7 +60,7 @@ static char *extension_manifest_enumerate(sqlite3 *db, const char *bundle_dir) {
         " || json_array_length(COALESCE(json_extract(?1,'$.agents'),'[]')) || ' agents'"
         " || COALESCE((SELECT ' (' || group_concat("
         "      json_extract(value,'$.name') || ':' ||"
-        "      COALESCE(json_extract(value,'$.containment'),'standard'), ', ') || ')'"
+        "      COALESCE(json_extract(value,'$.sandbox'),'standard'), ', ') || ')'"
         "    FROM json_each(json_extract(?1,'$.agents'))), '')"
         " || CASE WHEN json_extract(?1,'$.channel') IS NOT NULL"
         "         THEN ', 1 channel' ELSE '' END"
@@ -484,12 +484,12 @@ int tool_extension_register(ToolRegistry *reg, ToolExtensionCtx *ctx) {
         "extension — the original stays untouched.",
         FORK_PARAMS, tool_extension_fork_handler, ctx);
     /* Inline tools: apply in-process via ctx->db. */
-    tools_set_recipe(reg, "extension_promote", (ToolRecipe){.vehicle = EXEC_INLINE,
+    tools_set_recipe(reg, "extension_promote", (ToolRecipe){.runner = EXEC_INLINE,
                                                             .null_kind = NULL_PARK});
-    tools_set_recipe(reg, "extension_publish", (ToolRecipe){.vehicle = EXEC_INLINE});
-    tools_set_recipe(reg, "extension_attach",  (ToolRecipe){.vehicle = EXEC_INLINE});
-    tools_set_recipe(reg, "extension_list",    (ToolRecipe){.vehicle = EXEC_INLINE,
+    tools_set_recipe(reg, "extension_publish", (ToolRecipe){.runner = EXEC_INLINE});
+    tools_set_recipe(reg, "extension_attach",  (ToolRecipe){.runner = EXEC_INLINE});
+    tools_set_recipe(reg, "extension_list",    (ToolRecipe){.runner = EXEC_INLINE,
                                                             .droppable = 1});
-    tools_set_recipe(reg, "extension_fork",    (ToolRecipe){.vehicle = EXEC_INLINE});
+    tools_set_recipe(reg, "extension_fork",    (ToolRecipe){.runner = EXEC_INLINE});
     return rc;
 }

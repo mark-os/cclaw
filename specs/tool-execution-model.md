@@ -1,10 +1,10 @@
-# Tool Execution Model — Unified `--run-tool` Entry, Vehicle Dispatch, Shared Network Broker
+# Tool Execution Model — Unified `--run-tool` Entry, Runner Dispatch, Shared Network Broker
 
 Status: **as built.** The structure every sandboxed tool child (the file,
-shell and js vehicles) runs on: one re-exec'd `--run-tool` entry point, a
-vehicle descriptor, and one shared helper for the two that reach the network. The boundary itself is the
-containment backend ([portability.md](portability.md), layer 3;
-[containment.md](containment.md)); this note covers the processes
+shell and js runners) runs on: one re-exec'd `--run-tool` entry point, a
+runner descriptor, and one shared helper for the two that reach the network. The boundary itself is the
+sandbox backend ([portability.md](portability.md), layer 3;
+[sandbox.md](sandbox.md)); this note covers the processes
 around it. All phases in §9 are done.
 
 ---
@@ -26,7 +26,7 @@ fork-only child.
 `execve` is the only operation that discards inherited locks — it throws away
 the whole address space and builds a fresh one. Therefore **every process that
 runs real (allocating) logic after forking from the daemon must exec first.**
-Every child vehicle now does.
+Every child runner now does.
 
 ---
 
@@ -35,7 +35,7 @@ Every child vehicle now does.
 Count execs forced by a real boundary — clean lock state, or a different
 program:
 
-| Vehicle | exec #1 (sterilize) | inner fork | inner exec (foreign program) | Total |
+| Runner | exec #1 (sterilize) | inner fork | inner exec (foreign program) | Total |
 |---------|---------------------|------------|------------------------------|-------|
 | file    | yes → `--run-tool`  | none       | none                         | **1** |
 | js      | yes → `--run-tool`  | yes (fork) | none — child runs OUR qjs    | **1** |
@@ -44,7 +44,7 @@ program:
 Key consequences:
 
 - **One exec from the daemon, into one entry point (`--run-tool`), for every
-  child vehicle.** That single exec sterilizes inherited locks. There is **no
+  child runner.** That single exec sterilizes inherited locks. There is **no
   separate `--broker` or `--web-fetch` mode** — the "broker" is a *role the
   `--run-tool` process plays for shell and js*, a code branch, NOT a process image. Becoming
   the broker costs **zero** extra execs.
@@ -52,7 +52,7 @@ Key consequences:
   first-party C (QuickJS, whose `http_request` is our curl) and fork from the already-sterile `--run-tool` process
   (single-threaded, clean locks), so the child fork is the safe
   single-threaded-fork case. No exec needed to run our own functions.
-- **shell is the ONLY vehicle with a second exec**, and only because `/bin/sh` is a
+- **shell is the ONLY runner with a second exec**, and only because `/bin/sh` is a
   foreign program. That exec is irreducible and lives in exactly one place.
   The interpreter is configurable (`agents.shell_path` / `CCLAW_SHELL_PATH`,
   see docs/configs.md) but defaults to `/bin/sh`; either way it's still one
@@ -68,7 +68,7 @@ daemon poll loop
        run_tool_main():
          run_tool_verify_clean()                ← shared: no key, fd-set=={0,1,2,3}, no DB
          read + parse request blob from fd 3
-         desc = vehicle_descriptor(blob.vehicle) ← {skip_pid_ns, needs_proxy, inner_exec, run_fn}
+         desc = runner_descriptor(blob.runner) ← {skip_pid_ns, needs_proxy, inner_exec, run_fn}
          if !desc.needs_proxy:               // FILE
              setup_ns(desc.skip_pid_ns)      // no_net, scoped mount set
              result = desc.run_fn(blob)      // in-process, this image
@@ -88,11 +88,11 @@ what makes "no key, no DB" true by construction; `run_tool_verify_clean` then pr
 
 ## 4. The shared network helper (the de-dup)
 
-The two network vehicles (js, shell) differ on only a few small axes;
+The two network runners (js, shell) differ on only a few small axes;
 everything else is shared in one helper (`serve_network_child`):
 
 ```
-serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
+serve_network_child(const RunnerDescriptor *desc, RunToolParsed *q,
                     unsigned char *body, size_t body_len):
     proxy_bind(&proxy, agent_dir, q->host_rules, q->deny_rules)
         // bind while single-threaded, BEFORE the fork below;
@@ -115,7 +115,7 @@ serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
     return result
 ```
 
-Per-vehicle inputs to the helper:
+Per-runner inputs to the helper:
 
 | Axis        | file            | js                           | shell                        |
 |-------------|-----------------|------------------------------|------------------------------|
@@ -126,28 +126,28 @@ Per-vehicle inputs to the helper:
 | /proc       | absent          | absent                       | present (PID ns backs it)    |
 | proxy reach | n/a             | net_shim + HTTP_PROXY (qjs http_request uses curl) | net_shim + HTTP_PROXY; `connect` mode for ssh (untrusted subprocess tree) |
 
-`web_fetch` is not a vehicle: it is the shipped `web-fetch` extension, a JS
+`web_fetch` is not a runner: it is the shipped `web-fetch` extension, a JS
 tool (`extensions/web-fetch/fetch.qjs`) whose `http_request` and
 `HTML.toMarkdown` run in the js child like any extension tool's.
 
 Invariant restated: **/proc present IFF PID namespace present.** Every
-network vehicle gets the proxy socket bind-mounted at one fixed in-boundary path,
+network runner gets the proxy socket bind-mounted at one fixed in-boundary path,
 plus `net_shim` listening on loopback; the proxy variables point at the shim.
 Only the shell, which runs foreign subprocess trees, also gets the
 `connect` helper for ssh.
 
-Adding a future network vehicle = a new `(skip_pid_ns, run_fn)` pair plugged into
+Adding a future network runner = a new `(skip_pid_ns, run_fn)` pair plugged into
 the table. No new process mode, no new exec, no new drain/proxy code.
 
 ---
 
-## 5. Vehicle descriptor (single source of truth)
+## 5. Runner descriptor (single source of truth)
 
-A tool's recipe names one `ExecVehicle` (`src/tools.h`): `EXEC_INLINE`,
-`EXEC_THREAD`, or one of the three child vehicles `EXEC_FILE`, `EXEC_SHELL`,
-`EXEC_JS` (`vehicle_is_child()`). The same value is the first byte of the
-request blob. Decode `blob.vehicle` ONCE in `run_tool_main` into a small
-struct; pass it down. Do not scatter `if vehicle == EXEC_SHELL` across call
+A tool's recipe names one `ExecRunner` (`src/tools.h`): `EXEC_INLINE`,
+`EXEC_THREAD`, or one of the three child runners `EXEC_FILE`, `EXEC_SHELL`,
+`EXEC_JS` (`runner_is_child()`). The same value is the first byte of the
+request blob. Decode `blob.runner` ONCE in `run_tool_main` into a small
+struct; pass it down. Do not scatter `if runner == EXEC_SHELL` across call
 sites.
 
 ```c
@@ -158,15 +158,15 @@ typedef struct {
     int   needs_proxy;   /* 1 = bind/serve proxy + inner fork (shell/js) */
     int   inner_exec;    /* 1 = run_fn execs a foreign program (shell) */
     RunFn run_fn;        /* leaf result producer; NULL iff inner_exec */
-} VehicleDescriptor;
+} RunnerDescriptor;
 ```
 
-`vehicle_descriptor(vehicle)` is a compile-time table mapping the three child
-vehicles to their axes; any other byte (an in-process vehicle, or garbage) is
+`runner_descriptor(runner)` is a compile-time table mapping the three child
+runners to their axes; any other byte (an in-process runner, or garbage) is
 refused. "What makes js different from shell" lives in this one table:
 
 ```c
-static const VehicleDescriptor table[] = {
+static const RunnerDescriptor table[] = {
     [EXEC_FILE]  = { .skip_pid_ns = 1, .needs_proxy = 0, .inner_exec = 0, .run_fn = tool_file_child_run },
     [EXEC_SHELL] = { .skip_pid_ns = 0, .needs_proxy = 1, .inner_exec = 1, .run_fn = NULL },
     [EXEC_JS]    = { .skip_pid_ns = 1, .needs_proxy = 1, .inner_exec = 0, .run_fn = tool_js_child_run },
@@ -184,13 +184,13 @@ exceeds the cap). **Not JSON**: both ends are the same binary, so the format is
 a fixed-order sequence of primitives — `u32` (4-byte LE) and `str` (`u32`
 length + raw bytes, length 0 = NULL). No escaping, no key scan; secret values
 cross as raw bytes with no escape/unescape round-trip. The body opens with a
-vehicle byte (the `ExecVehicle` value of `EXEC_FILE`, `EXEC_SHELL` or
-`EXEC_JS`); `run_tool.c` is the canonical field order. Fields by vehicle
+runner byte (the `ExecRunner` value of `EXEC_FILE`, `EXEC_SHELL` or
+`EXEC_JS`); `run_tool.c` is the canonical field order. Fields by runner
 (additive over file):
 
-- all: `vehicle`, `tool_name`, the plan — files and network levels, `nproc`,
+- all: `runner`, `tool_name`, the plan — files and network levels, `nproc`,
   `cpu_sec`, and the files and network enforcer the parent chose
-  ([containment.md](containment.md)); an out-of-range value is a malformed
+  ([sandbox.md](sandbox.md)); an out-of-range value is a malformed
   request
 - file: `workspace`, `read_paths[]`, `write_paths[]`, `cwd_path` (only under
   files `open`), `tmp_dir`, `db_path`
@@ -234,7 +234,7 @@ travelling with the body so the parent never reads the result text to decide
 whether the tool failed (see
 [error-handling.md](error-handling.md#tool-failure-is-an-explicit-status)). It
 is *not* the exit code: exit status stays lifecycle-only. `meta_len` is 0 for
-the file vehicle and every error path — an unframed write would be misparsed
+the file runner and every error path — an unframed write would be misparsed
 by the parent's drain loop, which reassembles this header across reads.
 
 ---
@@ -292,7 +292,7 @@ and no DB. Only the proxy config + request blob cross fd 3.
 3. ✅ **Add js as the third network pair** (2026-06).
    `tool_js_child_run` (QuickJS eval, `http_request` via curl + HTTP_PROXY) on
    the same `serve_network_child` path. Dispatch in `src/dispatch.c` for both
-   `js_eval` and JS-defined extension tools routes through the js vehicle.
+   `js_eval` and JS-defined extension tools routes through the js runner.
 4. The file tools were already on the exec'd path; they share
    `run_tool_verify_clean` and the descriptor dispatch (no separate code path).
 5. ✅ **Fold web into js** (2026-11). `web_fetch` became the shipped

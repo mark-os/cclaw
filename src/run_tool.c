@@ -5,7 +5,6 @@
 #include "tool_js.h"
 #include "proxy.h"
 #include "sandbox.h"
-#include "contain.h"
 #include "db.h"
 #include "log.h"
 
@@ -28,8 +27,8 @@
 
 #define FD_REQUEST RUNTOOL_FD_REQUEST
 
-#define CONTAIN_FAILED_MSG \
-    "error: the containment this call was planned with could not be applied " \
+#define SANDBOX_FAILED_MSG \
+    "error: the sandbox this call was planned with could not be applied " \
     "on this host, so the tool refused to run (fail-closed). This is an " \
     "environment problem, not something you can fix — report it to the " \
     "operator; retrying will not help"
@@ -37,15 +36,15 @@
 /* ── Flat binary wire format ────────────────────────────────────────────
  * Both ends are the same binary, so the request is not JSON: there is no
  * escaping, no key/value scan, no schema flexibility to pay for. Fields are
- * written and read in ONE fixed superset order; the vehicle byte drives
- * dispatch, not layout (write-all-always: a vehicle's unused fields are
+ * written and read in ONE fixed superset order; the runner byte drives
+ * dispatch, not layout (write-all-always: a runner's unused fields are
  * NULL/0/empty).
  *
  * Primitives: u32 = 4-byte little-endian. str = u32 length + that many raw
  * bytes (length 0 means NULL/absent). Secret values cross this boundary as
  * raw bytes — no escape/unescape round-trip touches the plaintext.
  *
- * Frame: 4-byte LE body-length prefix, then a vehicle byte (the ExecVehicle
+ * Frame: 4-byte LE body-length prefix, then a runner byte (the ExecRunner
  * value), then the body. */
 
 /* ── Writer (parent side) ── */
@@ -89,7 +88,7 @@ char *run_tool_serialize_request(const RunToolReq *req, size_t *out_len) {
     if (!blob) return NULL;
     Wbuf b = { .p = blob, .cap = RUNTOOL_REQUEST_MAX, .len = 4 };
 
-    w_u8(&b, (unsigned char)req->vehicle);
+    w_u8(&b, (unsigned char)req->runner);
     w_str(&b, req->tool_name);
     w_u32(&b, (uint32_t)req->plan.lv.files);
     w_u32(&b, (uint32_t)req->plan.lv.net);
@@ -136,14 +135,14 @@ char *run_tool_serialize_request(const RunToolReq *req, size_t *out_len) {
     return (char *)blob;
 }
 
-int run_tool_req_init(RunToolReq *req, ExecVehicle vehicle, const char *tool_name,
-                      const Containment *sb,
+int run_tool_req_init(RunToolReq *req, ExecRunner runner, const char *tool_name,
+                      const Sandbox *sb,
                       const char *workspace, const char *cwd_path,
                       const char *db_path, char *why, size_t why_cap) {
     memset(req, 0, sizeof(*req));
-    if (contain_plan(sb, vehicle, contain_caps(NULL, 0), &req->plan, why, why_cap) != 0)
+    if (sandbox_plan(sb, runner, sandbox_caps(NULL, 0), &req->plan, why, why_cap) != 0)
         return -1;
-    req->vehicle = vehicle;
+    req->runner = runner;
     req->tool_name = tool_name;
     req->db_path = db_path;
     req->workspace = workspace;
@@ -200,7 +199,7 @@ static char **r_str_array(Rbuf *r, size_t *count) {
  * mirrors RunToolReq's wire order. */
 static int parse_request(Rbuf *r, RunToolParsed *q) {
     memset(q, 0, sizeof(*q));
-    q->vehicle = (ExecVehicle)r_u8(r);
+    q->runner = (ExecRunner)r_u8(r);
     q->tool_name = r_str(r);
     uint32_t files = r_u32(r), net = r_u32(r);
     q->plan.lv.nproc   = (int)r_u32(r);
@@ -344,7 +343,7 @@ static int write_all(int fd, const void *buf, size_t n) {
  * It is not the process's exit code: exit status keeps its lifecycle meaning
  * (sandbox refusal, crash, signal) and says nothing about tool success.
  *
- * meta_len=0 (NULL hosts) for the file vehicle and every error path — an
+ * meta_len=0 (NULL hosts) for the file runner and every error path — an
  * unframed write would be misparsed by the parent's drain loop. */
 static int write_framed(int fd, int status, const char *hosts_json,
                         const char *result) {
@@ -407,33 +406,33 @@ static void build_sandbox_cfg(const RunToolParsed *q, int skip_pid_ns,
 /* ── Child leaf run_fns ─────────────────────────────────────────────────
  * Each leaf is owned by its tool's own file (tool_file.c / tool_js.c) — the
  * broker holds only these pointers and zero per-tool
- * knowledge. In-process vehicles compute a result string. Shell is inner_exec
+ * knowledge. In-process runners compute a result string. Shell is inner_exec
  * (run_fn == NULL) — the sandbox child calls tool_shell_child_exec directly. */
 typedef char *(*RunFn)(const RunToolParsed *q, int *is_error);
 
-/* ── Vehicle descriptor (single source of truth) ─────────────────────────
- * Decode the vehicle byte ONCE into this; pass it down. "What makes js differ
+/* ── Runner descriptor (single source of truth) ──────────────────────────
+ * Decode the runner byte ONCE into this; pass it down. "What makes js differ
  * from shell" lives here, not scattered across call sites. */
 typedef struct {
     int   skip_pid_ns;   /* 1 = no CLONE_NEWPID (file/js); 0 = PID ns (shell) */
     int   needs_proxy;   /* 1 = bind/serve proxy + inner fork (shell/js) */
     int   inner_exec;    /* 1 = run_fn execs a foreign program (shell) */
     RunFn run_fn;        /* leaf result producer; NULL iff inner_exec */
-} VehicleDescriptor;
+} RunnerDescriptor;
 
-/* NULL for anything but the three child vehicles: EXEC_INLINE/EXEC_THREAD
+/* NULL for anything but the three child runners: EXEC_INLINE/EXEC_THREAD
  * slots are unpopulated, and a byte past the table is refused. */
-static const VehicleDescriptor *vehicle_descriptor(int vehicle) {
-    static const VehicleDescriptor table[] = {
+static const RunnerDescriptor *runner_descriptor(int runner) {
+    static const RunnerDescriptor table[] = {
         [EXEC_FILE]  = { .skip_pid_ns = 1, .needs_proxy = 0, .inner_exec = 0, .run_fn = tool_file_child_run },
         [EXEC_SHELL] = { .skip_pid_ns = 0, .needs_proxy = 1, .inner_exec = 1, .run_fn = NULL },
         [EXEC_JS]    = { .skip_pid_ns = 1, .needs_proxy = 1, .inner_exec = 0, .run_fn = tool_js_child_run },
     };
-    if (vehicle < 0 || vehicle >= (int)(sizeof(table) / sizeof(table[0])))
+    if (runner < 0 || runner >= (int)(sizeof(table) / sizeof(table[0])))
         return NULL;
-    if (!vehicle_is_child((ExecVehicle)vehicle))
+    if (!runner_is_child((ExecRunner)runner))
         return NULL;
-    return &table[vehicle];
+    return &table[runner];
 }
 
 /* ── Runtime enforcement gate ───────────────────────────────────────────
@@ -447,44 +446,44 @@ static void run_tool_verify_clean(void) {
         die("error: run-tool: secret key present, refusing");
 }
 
-/* ── Network vehicles: broker + sandbox child ────────────────────────────
+/* ── Network runners: broker + sandbox child ─────────────────────────────
  * proxy_bind (single-threaded, before fork) → fork → child (sandbox + run_fn
  * or inner exec) → proxy_serve → drain → waitpid/kill → proxy_stop. The
  * bind-before-fork-before-serve ordering is load-bearing. The broker IS this
- * --run-tool process. A proxy is interposed IFF the vehicle needs gated egress. */
+ * --run-tool process. A proxy is interposed IFF the runner needs gated egress. */
 
 #define NET_MAX_OUTPUT (256 * 1024)
 
 /* The pid==0 body of serve_network_child's fork: wire stdout/stderr to the
  * pipe, apply the sandbox, then exec (shell) or run the js leaf in-process. */
 __attribute__((noreturn))
-static void sandbox_child_main(const VehicleDescriptor *desc, RunToolParsed *q,
+static void sandbox_child_main(const RunnerDescriptor *desc, RunToolParsed *q,
                                const char *psock, int pipefd[2], int notif_sock) {
     setpgid(0, 0);
     /* Die if the broker dies (daemon SIGKILLs on backstop deadline):
      * the broker can no longer kill our group, so tie our lifetime to it.
-     * contain_enter re-arms this on the inner PID-ns init. */
+     * sandbox_enter re-arms this on the inner PID-ns init. */
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     close(pipefd[0]);
     dup2(pipefd[1], STDOUT_FILENO);
     dup2(pipefd[1], STDERR_FILENO);
     close(pipefd[1]);
 
-    /* Every plan goes through the setup — containment `none` too, for HOME,
+    /* Every plan goes through the setup — sandbox `none` too, for HOME,
      * PATH and the row's limits. */
     SandboxConfig cfg;
     SandboxMountReq *extra = NULL;
     size_t n_extra = 0;
     build_sandbox_cfg(q, desc->skip_pid_ns, psock, notif_sock, &cfg, &extra, &n_extra);
     if (sandbox_child_setup(&cfg) != 0) {
-        fprintf(stderr, "%s\n", CONTAIN_FAILED_MSG);
+        fprintf(stderr, "%s\n", SANDBOX_FAILED_MSG);
         _exit(126);
     }
 
     if (desc->inner_exec)
         tool_shell_child_exec(q);  /* execs /bin/sh, or _exit(127); never returns */
 
-    /* In-process vehicle (js): compute result, write to stdout (the pipe).
+    /* In-process runner (js): compute result, write to stdout (the pipe).
      * The tool's status rides back to the BROKER (our immediate parent, still
      * inside the sandbox boundary) as this inner child's exit code — the only
      * channel that stays out of the byte stream stdout and stderr share. The
@@ -703,7 +702,7 @@ static const char *signal_attribution(const RunToolParsed *q, int status) {
 /* Wrap the drained output for the fd-3 frame. Takes ownership of `output`
  * (NUL-terminated at out_len); returns the malloc'd result. *is_error carries
  * the tool's explicit outcome out to the response frame. */
-static char *format_child_result(const VehicleDescriptor *desc, char *output,
+static char *format_child_result(const RunnerDescriptor *desc, char *output,
                                  size_t out_len, int timed_out, int status,
                                  int timeout, const RunToolParsed *q,
                                  int *is_error) {
@@ -727,7 +726,7 @@ static char *format_child_result(const VehicleDescriptor *desc, char *output,
         }
         free(output);
     } else {
-        /* In-process vehicle: the child already produced the final result, and
+        /* In-process runner: the child already produced the final result, and
          * signalled its own status through its exit code (sandbox_child_main).
          * A signalled death is a failure too — nobody asked for it. */
         if (WIFEXITED(status) && WEXITSTATUS(status) != 0) *is_error = 1;
@@ -757,7 +756,7 @@ static char *format_child_result(const VehicleDescriptor *desc, char *output,
     return result;
 }
 
-static void serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
+static void serve_network_child(const RunnerDescriptor *desc, RunToolParsed *q,
                                 unsigned char *body, size_t body_len) {
     if (q->timeout <= 0) q->timeout = 60;
 
@@ -787,7 +786,7 @@ static void serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
     const char *psock = proxy_active ? proxy_sock_path(&proxy) : NULL;
 
     /* NE_NOTIF or transparent: the child sends its filter's listener back on
-     * this pair, and a thread here answers its connects (contain.h). */
+     * this pair, and a thread here answers its connects (sandbox.h). */
     int nsp[2] = { 0, 0 };
     if (desc->inner_exec && (q->plan.ne == NE_NOTIF || q->plan.transparent) &&
         socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, nsp) != 0) {
@@ -809,7 +808,7 @@ static void serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
     /* ── BROKER (parent of sandbox child) ── */
     setpgid(pid, pid);
     close(pipefd[1]);
-    ContainSup *sup = NULL;
+    SandboxSup *sup = NULL;
     if (nsp[0]) {
         close(nsp[1]);
         /* Where a unix socket may be: the agent's own directories, its path
@@ -823,7 +822,7 @@ static void serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
             for (size_t i = 0; i < q->read_count; i++) roots[nr++] = q->read_paths[i];
             for (size_t i = 0; i < q->write_count; i++) roots[nr++] = q->write_paths[i];
         }
-        sup = contain_supervise(nsp[0], &q->plan, roots, nr);
+        sup = sandbox_supervise(nsp[0], &q->plan, roots, nr);
         free(roots);
     }
 
@@ -854,7 +853,7 @@ static void serve_network_child(const VehicleDescriptor *desc, RunToolParsed *q,
     int timed_out = drain_child(pid, pipefd[0], q->timeout, output, &out_len,
                                 &total_len, q->spill_path, &drain_spilled, &status);
 
-    contain_supervise_end(sup);
+    sandbox_supervise_end(sup);
 
     /* Capture the contacted-hosts tag before proxy_stop frees the list. */
     char *hosts_json = proxy_active ? proxy_hosts_json(&proxy) : NULL;
@@ -992,25 +991,25 @@ int run_tool_main(void) {
     if (load_fd_params(&q) != 0)
         die("error: could not read the request's file-carried argument");
 
-    const VehicleDescriptor *desc = vehicle_descriptor(q.vehicle);
-    if (!desc) die("error: unsupported vehicle");
+    const RunnerDescriptor *desc = runner_descriptor(q.runner);
+    if (!desc) die("error: unsupported runner");
 
     if (desc->needs_proxy) {
         serve_network_child(desc, &q, body, body_len);  /* _exit, never returns */
     }
 
-    /* The file vehicle (no network): sandbox THIS process, run the handler in-process. */
+    /* The file runner (no network): sandbox THIS process, run the handler in-process. */
     if (!q.workspace) die("error: missing workspace");
 
-    /* No proxy: the file vehicle opens no socket. Under FE_CODE the file
+    /* No proxy: the file runner opens no socket. Under FE_CODE the file
      * tools' own path check is the boundary; under files 'open' they reach
-     * whatever the user can (specs/containment.md). */
+     * whatever the user can (specs/sandbox.md). */
     SandboxConfig cfg;
     SandboxMountReq *extra = NULL;
     size_t n_extra = 0;
     build_sandbox_cfg(&q, desc->skip_pid_ns, NULL, 0, &cfg, &extra, &n_extra);
     if (sandbox_child_setup(&cfg) != 0)
-        die(CONTAIN_FAILED_MSG);
+        die(SANDBOX_FAILED_MSG);
 
     int is_error = 0;
     char *result = desc->run_fn(&q, &is_error);

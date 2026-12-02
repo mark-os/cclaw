@@ -144,7 +144,7 @@ static char *file_read_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     else
         snprintf(fullpath, sizeof(fullpath), "%s/%s", workspace, req_path);
 
-    FILE *f = contain_path_check(fullpath, 0) == 0 ? fopen(fullpath, "rb") : NULL;
+    FILE *f = sandbox_path_check(fullpath, 0) == 0 ? fopen(fullpath, "rb") : NULL;
     if (!f) {
         char *hint = path_grant_hint(ctx, fullpath, 0, 0);
         return tool_fail_hint(is_error, hint, "error: cannot open file");
@@ -165,7 +165,7 @@ int tool_file_read_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           FILE_READ_PARAMS_JSON, tool_sandboxed_stub,
                           (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_read", (ToolRecipe){.vehicle = EXEC_FILE,
+        tools_set_recipe(reg, "file_read", (ToolRecipe){.runner = EXEC_FILE,
                                                   .droppable = 1});
     return rc;
 }
@@ -202,7 +202,7 @@ static char *file_write_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_er
     else
         snprintf(fullpath, sizeof(fullpath), "%s/%s", workspace, req_path);
 
-    if (contain_path_check(fullpath, 1) != 0)
+    if (sandbox_path_check(fullpath, 1) != 0)
         return tool_fail_hint(is_error, path_grant_hint(ctx, fullpath, 1, 1),
                               "error: cannot open file for writing");
 
@@ -247,7 +247,7 @@ int tool_file_write_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           FILE_WRITE_PARAMS_JSON, tool_sandboxed_stub,
                           (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_write", (ToolRecipe){.vehicle = EXEC_FILE});
+        tools_set_recipe(reg, "file_write", (ToolRecipe){.runner = EXEC_FILE});
     return rc;
 }
 
@@ -284,7 +284,7 @@ static char *file_list_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     else
         snprintf(resolved, sizeof(resolved), "%s/%s", workspace, req_path);
 
-    DIR *d = contain_path_check(resolved, 0) == 0 ? opendir(resolved) : NULL;
+    DIR *d = sandbox_path_check(resolved, 0) == 0 ? opendir(resolved) : NULL;
     if (!d) {
         char *hint = path_grant_hint(ctx, resolved, 0, 0);
         return tool_fail_hint(is_error, hint, "error: not a directory or cannot open");
@@ -343,7 +343,7 @@ int tool_file_list_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           "Use this to see what files exist.",
                           FILE_LIST_PARAMS_JSON, tool_sandboxed_stub, (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_list", (ToolRecipe){.vehicle = EXEC_FILE,
+        tools_set_recipe(reg, "file_list", (ToolRecipe){.runner = EXEC_FILE,
                                                   .droppable = 1});
     return rc;
 }
@@ -394,7 +394,7 @@ typedef struct {
 
 static void find_walk(const char *absdir, const char *reldir, int depth, FindAcc *a) {
     if (depth > FIND_MAX_DEPTH || a->count >= a->limit) return;
-    DIR *d = contain_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
+    DIR *d = sandbox_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
     if (!d) return;
 
     struct dirent *ent;
@@ -474,7 +474,7 @@ int tool_file_find_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           "(e.g. 'src/**/*.spec.ts'). Skips .git and node_modules.",
                           FIND_PARAMS_JSON, tool_sandboxed_stub, (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_find", (ToolRecipe){.vehicle = EXEC_FILE,
+        tools_set_recipe(reg, "file_find", (ToolRecipe){.runner = EXEC_FILE,
                                                   .droppable = 1});
     return rc;
 }
@@ -542,7 +542,7 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     if (req_path[0] == '/') snprintf(fullpath, sizeof(fullpath), "%s", req_path);
     else snprintf(fullpath, sizeof(fullpath), "%s/%s", ctx->workspace, req_path);
 
-    FILE *f = contain_path_check(fullpath, 1) == 0 ? fopen(fullpath, "rb") : NULL;
+    FILE *f = sandbox_path_check(fullpath, 1) == 0 ? fopen(fullpath, "rb") : NULL;
     if (!f) {
         char *hint = path_grant_hint(ctx, fullpath, 1, 0);
         return tool_fail_hint(is_error, hint, "error: cannot open file");
@@ -631,7 +631,7 @@ int tool_file_edit_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           "overlap. Use file_write to create a file or replace it entirely.",
                           FILE_EDIT_PARAMS_JSON, tool_sandboxed_stub, (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_edit", (ToolRecipe){.vehicle = EXEC_FILE});
+        tools_set_recipe(reg, "file_edit", (ToolRecipe){.runner = EXEC_FILE});
     return rc;
 }
 
@@ -663,7 +663,7 @@ static void grep_file(const char *abspath, const char *relpath, GrepAcc *a) {
     if (stat(abspath, &st) != 0 || !S_ISREG(st.st_mode)) return;
     if (st.st_size > GREP_MAX_FILE_SIZE || st.st_size == 0) return;
 
-    FILE *f = contain_path_check(abspath, 0) == 0 ? fopen(abspath, "rb") : NULL;
+    FILE *f = sandbox_path_check(abspath, 0) == 0 ? fopen(abspath, "rb") : NULL;
     if (!f) return;
 
     char probe[512];
@@ -693,7 +693,7 @@ static void grep_file(const char *abspath, const char *relpath, GrepAcc *a) {
 
 static void grep_walk(const char *absdir, const char *reldir, int depth, GrepAcc *a) {
     if (depth > FIND_MAX_DEPTH || a->count >= a->limit) return;
-    DIR *d = contain_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
+    DIR *d = sandbox_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
     if (!d) return;
 
     struct dirent *ent;
@@ -772,7 +772,7 @@ int tool_file_grep_register(ToolRegistry *reg, FileReadCtx *ctx) {
                           "under the given directory. Skips binary files, .git, and node_modules.",
                           GREP_PARAMS_JSON, tool_sandboxed_stub, (void *)ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "file_grep", (ToolRecipe){.vehicle = EXEC_FILE,
+        tools_set_recipe(reg, "file_grep", (ToolRecipe){.runner = EXEC_FILE,
                                                   .droppable = 1});
     return rc;
 }

@@ -351,7 +351,7 @@ static void test_validate_manifests(void) {
         {HOOK("\"timeout\":1.5"), -1, "\"timeout\""},
         {HOOK("\"timeout\":\"60\""), -1, "\"timeout\""},
         /* `input`: each option alone and together; max_bytes stops at the
-         * most the hook vehicle carries. */
+         * most the hook runner carries. */
         {HOOK("\"input\":{\"history\":\"none\"}"), 0, NULL},
         {HOOK("\"input\":{\"history\":\"all\"}"), 0, NULL},
         {HOOK("\"input\":{\"history\":1}"), 0, NULL},
@@ -412,10 +412,10 @@ static void test_validate_manifests(void) {
          * "1 config key" summary. */
         {EGRESS("api.example.com, *"), -1, "egress_hosts"},
         {EGRESS("gateway.discord.gg,.discord.gg"), 0, NULL},
-        /* agents[]: PascalCase name, known containment, prompt file present */
+        /* agents[]: PascalCase name, known sandbox, prompt file present */
         {B("\"agents\":[{\"name\":\"lower\"}]"), -1, "PascalCase"},
-        {B("\"agents\":[{\"name\":\"Ok\",\"containment\":\"ultra\"}]"), -1, "containment"},
-        {B("\"agents\":[{\"name\":\"Ok\",\"containment\":\"restricted\"}]"), -1, "containment"},
+        {B("\"agents\":[{\"name\":\"Ok\",\"sandbox\":\"ultra\"}]"), -1, "sandbox"},
+        {B("\"agents\":[{\"name\":\"Ok\",\"sandbox\":\"restricted\"}]"), -1, "sandbox"},
         {B("\"agents\":[{\"name\":\"Ok\",\"system_prompt_file\":\"ghost.md\"}]"), -1, "system_prompt_file"},
     };
 #undef B
@@ -849,7 +849,7 @@ static void test_manifest_agents(void) {
     write_file(BUNDLE "/extension.json",
         "{ \"name\": \"nws\","
         "  \"agents\": [ { \"name\": \"WxScout\", \"description\": \"weather agent\","
-        "    \"containment\": \"offline\","
+        "    \"sandbox\": \"offline\","
         "    \"system_prompt_file\": \"scout.md\","
         "    \"grants\": { \"tools\": [\"web_fetch\"] } } ] }");
     int rc = extension_install(db, BUNDLE, "Owner", 0, &err);
@@ -857,7 +857,7 @@ static void test_manifest_agents(void) {
     assert(rc == 0);
     char *v = test_qs(db, "SELECT system_prompt FROM agents WHERE name='WxScout'");
     assert(v && strstr(v, "You scout the weather")); free(v);
-    v = test_qs(db, "SELECT containment FROM agents WHERE name='WxScout'");
+    v = test_qs(db, "SELECT sandbox FROM agents WHERE name='WxScout'");
     assert(v && strcmp(v, "offline") == 0); free(v);
     assert(test_qi(db, "SELECT COUNT(*) FROM grants WHERE agent_name='WxScout'"
                     " AND kind='tool' AND value='web_fetch'") == 1);

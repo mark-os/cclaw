@@ -1,14 +1,14 @@
-# Containment — levels, enforcers, shipped rows (as built)
+# Sandbox — levels, enforcers, shipped rows (as built)
 
-A containment says how an agent's tool children are contained. It carries no
+A sandbox says how an agent's tool children are isolated. It carries no
 authority: which tools an agent may call and which hosts it may reach are
-`grants`, never the containment. Complements [security.md](security.md),
+`grants`, never the sandbox. Complements [security.md](security.md),
 [egress-filter.md](egress-filter.md) (the proxy's host rules) and
 [portability.md](portability.md) (what each kind of host can enforce).
 
 ## The model
 
-A containment is a row of the `containments` table, and `agents.containment`
+A sandbox is a row of the `sandboxes` table, and `agents.sandbox`
 names one (looked up by name; the column default is `standard`):
 
 | column | values | meaning |
@@ -17,7 +17,7 @@ names one (looked up by name; the column default is `standard`):
 | `network` | `none` > `firewalled` > `advisory` > `direct` | where its packets go |
 | `nproc`, `cpu_sec` | integer, `0` = no cap | `RLIMIT_NPROC`, `RLIMIT_CPU` |
 
-Shipped rows, restored to these values at every start (`CONTAIN_SHIPPED`,
+Shipped rows, restored to these values at every start (`SANDBOX_SHIPPED`,
 `src/sandbox.c`, written by `db_ensure_schema`). An operator may add rows (SQL
 or the explorer); those are left alone. No agent-facing verb writes the table.
 
@@ -30,21 +30,21 @@ or the explorer); those are left alone. No agent-facing verb writes the table.
 | `none` | open | direct | 0 | 0 |
 
 **A level is a promise.** For each call the parent picks the strongest
-enforcer this host has for each level, for the vehicle at hand; if no enforcer
+enforcer this host has for each level, for the runner at hand; if no enforcer
 can keep a level, the call is refused before anything forks, and the tool
-result says which containment, which level, what the host lacks and a shipped
-containment it can keep. A level is never silently weakened, and a name with no
+result says which sandbox, which level, what the host lacks and a shipped
+sandbox it can keep. A level is never silently weakened, and a name with no
 row is refused, not read as a default.
 
 ### Enforcers
 
 | | enforcer | what it is |
 |---|---|---|
-| files | `FE_MOUNTNS` | the user + mount namespace sandbox (`contain_enter`) |
+| files | `FE_MOUNTNS` | the user + mount namespace sandbox (`sandbox_enter`) |
 | | `FE_LANDLOCK` | a Landlock ruleset (kernel 5.13+); for file and js the path check stays on beneath it |
 | | `FE_CODE` | the path check in cclaw's own file tools and js globals |
 | | `FE_NONE` | nothing (`open`) |
-| network | `NE_NETNS` | an empty network namespace — the one the mount namespace brings, or a user + network namespace alone (`contain_enter_net`); the proxy socket is the only way out |
+| network | `NE_NETNS` | an empty network namespace — the one the mount namespace brings, or a user + network namespace alone (`sandbox_enter_net`); the proxy socket is the only way out |
 | | `NE_SECCOMP` | a seccomp filter that refuses `socket()` for every family (network `none` only) |
 | | `NE_NOTIF` | a seccomp filter that hands every `connect()` to a supervisor thread in the broker, which tunnels it through the proxy; no UDP or raw sockets (the shell, no network namespace; [below](#connect-interception)) |
 | | `NE_CODE` | js's curl dials the egress proxy's socket itself |
@@ -57,8 +57,8 @@ as a convenience — the namespace keeps the level either way.
 
 ### The planner
 
-`contain_plan()` (`src/sandbox.c`) is one pure function: (row, vehicle,
-`contain_caps()`) → plan or refusal. `run_tool_req_init` calls it for every
+`sandbox_plan()` (`src/sandbox.c`) is one pure function: (row, runner,
+`sandbox_caps()`) → plan or refusal. `run_tool_req_init` calls it for every
 child call; `--doctor` and the startup warning call it per agent.
 
 Strongest first, per level:
@@ -79,7 +79,7 @@ Strongest first, per level:
 With the mount namespace the network enforcer is always `NETNS`: there the
 proxy is the only route out, which keeps `none` and `firewalled` and keeps
 `advisory` more strongly than it promises (`--doctor` says so). `direct` cannot
-be combined with the mount namespace and is refused. The file vehicle opens no
+be combined with the mount namespace and is refused. The file runner opens no
 socket — it is cclaw's own file code — so no network level needs an enforcer
 there. js is cclaw's code too, and QuickJS exposes no socket primitive (no
 `os`/`std` modules): its one way out is `http_request`.
@@ -90,7 +90,7 @@ What this means for the shipped rows:
   the namespace sandbox, and `none` runs with no boundary.
 - On a host without them but with Landlock (kernel 5.13+; Docker, Ubuntu's
   AppArmor restriction), `standard` and `offline` are refused for every
-  vehicle and `basic` runs every vehicle: Landlock for files (with the path
+  runner and `basic` runs every runner: Landlock for files (with the path
   check under file and js), the proxy forced in code for js, and for the
   shell connect() interception (kernel 5.19+), else the proxy variables.
   `basic-firewalled` runs the shell only with interception.
@@ -106,7 +106,7 @@ observer agents, and a shipped row would sit in every suggestion. An
 operator who wants it adds it:
 
 ```sql
-INSERT INTO containments (name, files, network, nproc, cpu_sec)
+INSERT INTO sandboxes (name, files, network, nproc, cpu_sec)
 VALUES ('basic-offline', 'confined', 'none', 64, 120);
 ```
 
@@ -116,15 +116,15 @@ The plan rides the `--run-tool` wire (levels, limits, enforcers). The child
 applies exactly it (`sandbox_child_setup`) and exits 126 if any step fails; it
 never picks a weaker enforcer.
 
-`contain_caps()` (`src/contain.h`) is probed once per process by fork-and-try
+`sandbox_caps()` (`src/sandbox.h`) is probed once per process by fork-and-try
 — `MOUNTNS` 0x1 (unshare user, mount, IPC, PID and network namespaces, map the
 user, make the mount tree private: the first step that needs a capability,
 which is what Ubuntu's AppArmor restriction denies), `NETNS` 0x2 (a user and
 network namespace with `lo` up), `SHIM` 0x4 (the backend can serve the
 loopback proxy; always on Linux), `LANDLOCK` 0x8 (a child enforces a ruleset
-through `contain_landlock` and then sees `/dev/null` open and `/` refused),
+through `sandbox_landlock` and then sees `/dev/null` open and `/` refused),
 `SECCOMP` 0x10 (a child installs the `socket()` filter through
-`contain_seccomp` and then sees a socketpair made and `socket()` refused),
+`sandbox_seccomp` and then sees a socketpair made and `socket()` refused),
 `NOTIF` 0x20 (a child installs the connect filter with
 `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`, and the parent takes the child's
 listener with `pidfd_getfd` and reads the child's memory with
@@ -133,12 +133,12 @@ listener with `pidfd_getfd` and reads the child's memory with
 them directly, the old multiplexer is refused whole instead) —
 cached in memory, never persisted. Each probe checks both directions, so a
 kernel that accepts the call but enforces nothing is reported as lacking it
-(`test_contain.c` runs the probe under a filter that answers as a kernel
-without either, and it reports neither). `CCLAW_CONTAIN_CAPS_MASK`, a test and
+(`test_sandbox_caps.c` runs the probe under a filter that answers as a kernel
+without either, and it reports neither). `CCLAW_SANDBOX_CAPS_MASK`, a test and
 diagnostic knob read only there, is ANDed in: it can only take capabilities
 away (`0x1c` is a host with Landlock and seccomp and no user namespaces,
 `0x3c` the same with connect() interception).
-`make CONTAIN=none` reports none.
+`make SANDBOX=none` reports none.
 
 ## Under every plan
 
@@ -163,7 +163,7 @@ the network is `none`; a shell child gets the `CCLAW_SECRET_*` values its
 command references.
 
 **`no_new_privs`** is set on every child except files `open` with network
-`direct` (containment `none`), which keeps the operator's own reach, `sudo`
+`direct` (sandbox `none`), which keeps the operator's own reach, `sudo`
 included.
 
 **No row sets `RLIMIT_AS`**: it caps address space, which every modern runtime
@@ -192,7 +192,7 @@ Everything else does not exist. Any of these failing refuses the call.
 
 `FE_LANDLOCK` restricts the child, and everything it execs, to the same roots
 the path check and the mount planner use (`confine_landlock`,
-`contain_landlock`), applied last in child setup, after `no_new_privs` and
+`sandbox_landlock`), applied last in child setup, after `no_new_privs` and
 once the loopback shim is forked off:
 
 | path | rights |
@@ -218,8 +218,8 @@ used: they filter by port only. Structs, constants and the syscall numbers
 needed to build.
 
 **Also under Landlock**, there being no PID namespace: a seccomp filter
-refusing `ptrace`, `process_vm_readv` and `process_vm_writev` (Landlock's
-scoping is the first line; this is the belt) and io_uring.
+refusing `ptrace`, `process_vm_readv`, `process_vm_writev` and `pidfd_getfd`
+(Landlock's scoping is the first line; this is the belt) and io_uring.
 
 **What it does not promise, next to the mount namespace:**
 
@@ -240,6 +240,9 @@ scoping is the first line; this is the belt) and io_uring.
 - A hard link to the key placed in the workspace by someone outside the child
   is readable (the mount namespace masks by path too). The child cannot make
   one: a link needs the source's directory in a rule.
+- Rules are additive (union): unlike the mount namespace and the path check,
+  a narrower `read_path` grant inside an already-writable directory does not
+  shadow it read-only.
 
 For file and js, the path check runs first and Landlock closes its
 symlink-swap race. One difference is visible: the path check allows the
@@ -248,7 +251,7 @@ system directories, `/dev` included, so under `FE_CODE` a file in the host's
 
 ## files `confined` without a namespace or Landlock: the path check
 
-`FE_CODE` (`contain_path_check`) runs before every open, stat, list or write in
+`FE_CODE` (`sandbox_path_check`) runs before every open, stat, list or write in
 the file tools, js `fs.*`, `http_request`'s `save_to`, `LLM()`'s `images` and a
 js `filename`. It allows what the mount namespace would bind: workspace and
 scratch rw, grants with their ro/rw (the deepest matching grant decides), the
@@ -266,7 +269,7 @@ it (`FE_LANDLOCK`).
 ## network without the mount namespace
 
 **`NE_NETNS` alone** (files `open`, or `confined` by Landlock, on a host with
-user namespaces): `contain_enter_net` unshares a user and a network namespace,
+user namespaces): `sandbox_enter_net` unshares a user and a network namespace,
 maps the user to itself and brings `lo` up; the files stay the host's. The
 shim reaches the proxy socket at its real path in the agent folder, and the
 ssh connect helper is written to the scratch dir. A program that ignores the
@@ -276,7 +279,9 @@ PID namespace (it would need its own `/proc`, which needs the mount namespace).
 **`NE_SECCOMP`** (the shell under network `none` with no network namespace):
 `socket()` fails with `EACCES` for every family — inet, inet6, netlink and
 unix, so a pathname socket on the host (`docker.sock`) is closed too —
-`socketpair()` still works (it reaches nothing), io_uring is `ENOSYS` (its
+`socketpair()` still works (it reaches nothing), `ptrace`, `process_vm_*` and
+`pidfd_getfd` are `EPERM` (so a traced process outside the filter cannot open
+sockets for the caller), io_uring is `ENOSYS` (its
 operations would bypass a syscall filter), and on i386 the `socketcall`
 multiplexer's socket call is refused the same way (on 32-bit ARM the whole
 multiplexer, which EABI programs do not use). The filter's first
@@ -291,7 +296,7 @@ variables. That is what advisory says.
 
 ## connect() interception
 
-`src/contain_linux_notif.c`. The shell child's seccomp filter returns
+`src/sandbox_linux_notif.c`. The shell child's seccomp filter returns
 `SECCOMP_RET_USER_NOTIF` for `connect()` and the child sends the listener (and
 the DNS stub's socket, and the shim's port) to the broker over a socketpair
 made before the fork. A thread in the broker — outside every namespace,
@@ -327,8 +332,9 @@ when the host has it). The filter also decides, on register arguments only:
 `socket()` for inet and inet6 only as a TCP stream (UDP, raw, SCTP, MPTCP:
 `EACCES`), unix and netlink as asked, every other family `EACCES`;
 `sendto`/`sendmsg`/`sendmmsg` with `MSG_FASTOPEN` `EPERM` (it connects
-without `connect()`); ptrace and `process_vm_*` `EPERM` (a traced process
-outside the filter would connect for the caller); io_uring `ENOSYS`. The
+without `connect()`); `ptrace`, `process_vm_*` and `pidfd_getfd` `EPERM` (a
+traced process outside the filter or a stolen listener descriptor would bypass
+the filter); io_uring `ENOSYS`. The
 supervisor connects loopback destinations and netlink directly, and unix
 pathname sockets with a relative path resolved against the caller's working
 directory; an abstract unix address only under files `open` (Landlock's
@@ -371,12 +377,12 @@ without the stub.
 
 A refusal at dispatch is the normal outcome on a host that cannot keep a
 level; a child that cannot apply its plan exits 126. Neither degrades.
-`--no-containment` sets `CCLAW_CONTAINMENT=none` for a CLI run; `cclaw
---doctor` `[layers]` prints, per agent, the containment, its levels and each
-vehicle's enforcers or refusal, and the startup warning names a shipped
-containment the host can keep.
+`--no-sandbox` sets `CCLAW_SANDBOX=none` for a CLI run; `cclaw
+--doctor` `[layers]` prints, per agent, the sandbox, its levels and each
+runner's enforcers or refusal, and the startup warning names a shipped
+sandbox the host can keep.
 
-`create_agent` and `update_agent` refuse a containment with no row, and one
+`create_agent` and `update_agent` refuse a sandbox with no row, and one
 looser than the caller's in any single column (files, network, nproc, cpu_sec;
 a limit of 0 is the loosest).
 
@@ -390,20 +396,20 @@ self-inspection is `db_query`, which runs in the trusted parent.
 - **Authority** = `grants`. Withholding `shell_exec` is the strongest lockdown;
   an empty host-grant set is deny-all egress at the proxy.
 - **Escalation** = `approvals`.
-- The containment must never gate a capability.
+- The sandbox must never gate a capability.
 
 ## Tests
 
-`test/test_containment.c` (the planner, every refusal rule),
-`test/test_contain_code.c` (with capabilities masked, through the real
+`test/test_sandbox.c` (the planner, every refusal rule),
+`test/test_sandbox_code.c` (with capabilities masked, through the real
 `--run-tool` child: `basic` by the path check and by Landlock for every
-vehicle, the shell under `confined` + `none` with no sockets, a network
+runner, the shell under `confined` + `none` with no sockets, a network
 namespace without a mount namespace, js through the proxy, refusals;
 interception: a proxy-unaware program by name in the namespace,
 `basic-firewalled` without namespaces in both directions and the host's
 own services closed to it (open to `basic`), a sockaddr
 rewritten during the call, the DNS stub's malformed packets),
-`test/test_contain.c` (the probe in both directions, the mask), the namespace
+`test/test_sandbox_caps.c` (the probe in both directions, the mask), the namespace
 suites (`test_shell_namespace.c`,
 `test_run_tool_escape.c`, `test_sandbox_mounts.c`, `test_sandbox_key_mask.c`,
 `test_integration_shell_proxy*.c`), and the per-column cap in

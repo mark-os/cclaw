@@ -1,4 +1,4 @@
-# Tool execution model — vehicles × delivery × concurrency
+# Tool execution model — runners × delivery × concurrency
 
 The one model behind every tool call, sub-agent, and background job. Design
 history and rationale: `plan/projects/blocking-vs-background-tools.md`
@@ -21,7 +21,7 @@ Every tool call has:
 selects delivery; it is parallel-safe); `shell_exec` is the first process
 tool with selectable delivery (`background: true`).
 
-## Execution vehicles (`ToolRecipe.vehicle`, tools.h)
+## Execution runners (`ToolRecipe.runner`, tools.h)
 
 | Vehicle | Runs on | Tools | Notes |
 |---|---|---|---|
@@ -30,7 +30,7 @@ tool with selectable delivery (`background: true`).
 | `EXEC_FILE`, `EXEC_SHELL`, `EXEC_JS` | fork+exec `--run-tool` child (`CHILD_MAX` 48) | file tools / shell_exec / js_eval and JS extension tools | result socket (a socketpair on fd 3) drained by the poll loop; reap completes the call |
 
 Two kinds of `--run-tool` child have no tool call in front of them and share
-the js vehicle (`script_child_spawn`, dispatch.c): a scheduled script
+the js runner (`script_child_spawn`, dispatch.c): a scheduled script
 (`CHILD_CRON_SCRIPT`) and an extension's hook script (`CHILD_HOOK`,
 [hooks.md](hooks.md)). They take a `CHILD_MAX` slot but no
 `session_max_concurrent` slot. An awaited hook holds its session in state
@@ -47,7 +47,7 @@ the safe defaults by construction.
 | Trait | Default | Meaning |
 |---|---|---|
 | `parallel_safe` | 0 (serial) | models emit ordered calls — shell especially — expecting sequential side effects; only independent self-contained delegations (launch_agent) opt in |
-| `needs_interp` | 0 | `{{SECRET:X}}` resolved to real values at exec time (shell_exec, js_eval; every JS extension tool gets it from its vehicle) |
+| `needs_interp` | 0 | `{{SECRET:X}}` resolved to real values at exec time (shell_exec, js_eval; every JS extension tool gets it from its runner) |
 | `backgroundable` | 0 | accepts `background: true` (shell_exec, launch_agent) |
 | `null_kind` | `NULL_NONE` | EXEC_INLINE NULL-return protocol: `NULL_ASYNC` (sub-agent launched; continue per parallel_safe), `NULL_PARK` (approval gate) |
 
@@ -80,7 +80,7 @@ state would be a lie.
    readable live from inside the sandbox (`tail`/`file_read`; the same
    `.tool_results` home as spill files). The log carries stdout-level trust
    only: it is rw inside the job's own sandbox. Under a sandboxed
-   containment `ps` structurally cannot see jobs — each runs in its own PID
+   sandbox `ps` structurally cannot see jobs — each runs in its own PID
    namespace.
 3. **Ambient status**: a `<background_jobs>` section in the frozen turn
    context (id, command snippet, age, log path, howto). Frozen with the

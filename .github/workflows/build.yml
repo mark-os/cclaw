@@ -39,9 +39,9 @@ jobs:
         # Ubuntu 23.10 and later restrict unprivileged user namespaces via
         # AppArmor, and cclaw's sandbox is built on them. Proven both ways on
         # this runner's real Ubuntu kernel: with the restriction on, --doctor
-        # reports no containment and prints the AppArmor command; running
-        # exactly the command it printed makes containment work. The tests
-        # below need it working, so this step is also what turns it on.
+        # reports missing user namespaces and prints the AppArmor command; running
+        # exactly the command it printed makes them work. The tests
+        # below need them working, so this step is also what turns them on.
         run: |
           key=kernel.apparmor_restrict_unprivileged_userns
           if ! sysctl "$key" >/dev/null 2>&1; then
@@ -52,18 +52,18 @@ jobs:
           export HOME="$RUNNER_TEMP/hint-home" CCLAW_DB_PATH="$RUNNER_TEMP/hint-home/cclaw.db"
           mkdir -p "$HOME"
           out=$(./build/cclaw --doctor 2>&1 || true)
-          echo "$out" | grep -i -A1 "containment" || true
-          echo "$out" | grep -q "FAIL containment" \
-            || { echo "::error::doctor did not report missing containment under the AppArmor restriction"; exit 1; }
+          echo "$out" | grep -i -A1 "sandbox" || true
+          echo "$out" | grep -q "WARN sandbox" \
+            || { echo "::error::doctor did not report missing user namespaces under the AppArmor restriction"; exit 1; }
           echo "$out" | grep -q "AppArmor restricts unprivileged user namespaces" \
             || { echo "::error::doctor did not print the AppArmor hint"; exit 1; }
           fix=$(echo "$out" | grep -o "sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0")
           [ -n "$fix" ] || { echo "::error::the hint names no command"; exit 1; }
           $fix
           out=$(./build/cclaw --doctor 2>&1 || true)
-          echo "$out" | grep -i "containment" || true
-          echo "$out" | grep -q "ok   containment: linux-ns" \
-            || { echo "::error::containment still unavailable after running the hinted command"; exit 1; }
+          echo "$out" | grep -i "sandbox" || true
+          echo "$out" | grep -q "ok   sandbox: linux-ns" \
+            || { echo "::error::sandbox still unavailable after running the hinted command"; exit 1; }
 
       - name: Unit tests
         run: make test
@@ -113,9 +113,9 @@ jobs:
           curl-config --version
           make all
 
-  no-containment:
-    name: no-containment (CONTAIN=none, build + doctor)
-    # The build for hosts and platforms where cclaw cannot contain a child
+  no-sandbox:
+    name: no-sandbox (SANDBOX=none, build + doctor)
+    # The build for hosts and platforms where cclaw cannot sandbox a child
     # itself (specs/portability.md). Keeps namespace code from creeping back
     # into shared files, and checks --doctor says what such a build can do.
     runs-on: ubuntu-latest
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build
-        run: make -j"$(nproc)" CONTAIN=none all
+        run: make -j"$(nproc)" SANDBOX=none all
 
       - name: No namespace code is linked
         run: |
@@ -137,7 +137,7 @@ jobs:
         run: |
           export CCLAW_DB_PATH="$RUNNER_TEMP/cclaw.db" OPENROUTER_API_KEY=sk-or-v1-invalid-ci-smoke-key
           ./build/cclaw --doctor | tee "$RUNNER_TEMP/doctor.txt"
-          grep -q 'FAIL containment: none' "$RUNNER_TEMP/doctor.txt"
+          grep -q 'WARN sandbox: none' "$RUNNER_TEMP/doctor.txt"
 
   release-build:
     name: release (${{ matrix.target }}, static musl)
@@ -332,7 +332,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [test, asan, compat, no-containment, release-build, whatsapp-bridge]
+    needs: [test, asan, compat, no-sandbox, release-build, whatsapp-bridge]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

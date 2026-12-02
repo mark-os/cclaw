@@ -220,12 +220,12 @@ static char *schema_shape(sqlite3 *db) {
     return shape;
 }
 
-/* v70 -> current (v71, v72) on a frozen v70 database (the schema the v0.8.0 release binary
+/* v70 -> current (v71) on a frozen v70 database (the schema the v0.8.0 release binary
  * creates, its change_log triggers included — never a current DB reshaped),
  * then the startup sequence (compat, ensure_schema), and the result must
  * match a fresh current DB column for column. This is what catches a
  * schema.sql change that shipped without the matching patch. The rows check
- * the v71 rewrite: containment values renamed, and a parked create_agent /
+ * the v71 rewrite: sandbox values renamed, and a parked create_agent /
  * update_agent call still carrying the old key given a past deadline (the
  * sweep then expires it — applying it would silently drop the old key). */
 static void test_schema_patch_v71(void) {
@@ -272,7 +272,7 @@ static void test_schema_patch_v71(void) {
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         char q[128];
-        snprintf(q, sizeof(q), "SELECT containment FROM agents WHERE name='%s'", rows[i].agent);
+        snprintf(q, sizeof(q), "SELECT sandbox FROM agents WHERE name='%s'", rows[i].agent);
         char *v = test_qs(old_db, q);
         if (!v || strcmp(v, rows[i].want) != 0) {
             fprintf(stderr, "  row %s: %s\n", rows[i].agent, v ? v : "(null)");
@@ -288,11 +288,11 @@ static void test_schema_patch_v71(void) {
     assert(test_qi(old_db, "SELECT COUNT(*) FROM sqlite_master"
                            " WHERE sql LIKE '%sandbox_profile%'") == 0);
 
-    /* v72: every agent's containment names a shipped row. The next start
+    /* Every agent's sandbox names a shipped row. The next start
      * restores an edited shipped row and keeps an operator's own. */
-    assert(test_qi(old_db, "SELECT COUNT(*) FROM agents WHERE containment NOT IN"
-                           " (SELECT name FROM containments)") == 0);
-    assert(test_qi(old_db, "SELECT COUNT(*) FROM containments WHERE"
+    assert(test_qi(old_db, "SELECT COUNT(*) FROM agents WHERE sandbox NOT IN"
+                           " (SELECT name FROM sandboxes)") == 0);
+    assert(test_qi(old_db, "SELECT COUNT(*) FROM sandboxes WHERE"
                            " (name,files,network,nproc,cpu_sec) IN (VALUES"
                            " ('standard','private','firewalled',256,0),"
                            " ('offline','private','none',64,120),"
@@ -300,13 +300,13 @@ static void test_schema_patch_v71(void) {
                            " ('basic','confined','advisory',256,0),"
                            " ('none','open','direct',0,0))") == 5);
     assert(sqlite3_exec(old_db,
-        "UPDATE containments SET network='direct' WHERE name='standard';"
-        "INSERT INTO containments VALUES('mine','open','firewalled',8,0);",
+        "UPDATE sandboxes SET network='direct' WHERE name='standard';"
+        "INSERT INTO sandboxes VALUES('mine','open','firewalled',8,0);",
         NULL, NULL, NULL) == SQLITE_OK);
     assert(db_ensure_schema(old_db) == 0);
-    assert(test_qi(old_db, "SELECT COUNT(*) FROM containments WHERE"
+    assert(test_qi(old_db, "SELECT COUNT(*) FROM sandboxes WHERE"
                            " name='standard' AND network='firewalled'") == 1);
-    assert(test_qi(old_db, "SELECT nproc FROM containments WHERE name='mine'") == 8);
+    assert(test_qi(old_db, "SELECT nproc FROM sandboxes WHERE name='mine'") == 8);
 
     sqlite3 *new_db = db_open(new_path);
     assert(new_db != NULL && db_ensure_schema(new_db) == 0);

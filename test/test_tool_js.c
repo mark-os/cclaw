@@ -34,7 +34,7 @@ static void test_register(void) {
     assert(tool_js_eval_register(&reg, NULL) == 0);
     ToolEntry *e = tools_lookup(&reg, "js_eval");
     assert(e);
-    assert(e->recipe.vehicle == EXEC_JS);
+    assert(e->recipe.runner == EXEC_JS);
     tools_free(&reg);
 }
 

@@ -2,10 +2,10 @@
 
 The model doc: what we defend against, where each boundary actually lives, and
 which mechanism owns which question. Companions: [security.md](security.md)
-(secret handling, DLP, defense-in-depth), [containment.md](containment.md)
-(the containment bundles), [egress-filter.md](egress-filter.md) (proxy host rules),
+(secret handling, DLP, defense-in-depth), [sandbox.md](sandbox.md)
+(the sandbox bundles), [egress-filter.md](egress-filter.md) (proxy host rules),
 [portability.md](portability.md) (layers, and what a host without a
-containment backend gets).
+sandbox backend gets).
 
 ## The four axes
 
@@ -15,7 +15,7 @@ prevent.
 
 | Axis | Question | Mechanism | Enforced by |
 |------|----------|-----------|-------------|
-| **Containment** | What can a tool child touch if it misbehaves? | `agents.containment` → policy bundle | containment backend: kernel (namespaces, rlimits, netns+proxy) on Linux; nothing under `none` |
+| **Sandbox** | What can a tool child touch if it misbehaves? | `agents.sandbox` → policy row (`sandboxes`) | sandbox backend: kernel (namespaces, Landlock, seccomp, rlimits, netns+proxy) on Linux; nothing under `none` |
 | **Authority** | What is this agent allowed to do? | `grants` rows (kind/value, `approval_mode`, `expires_at`; kinds tool/host/read_path/write_path/secret; `source`/`approval_id` say where each came from) | dispatch gate in the trusted process |
 | **Escalation** | Does this call need a human right now? | `approvals` park/resolve (`rerun`/`apply`), `request_config` | dispatch gate + channel/CLI approver |
 | **Sensitivity** | Is this *target* special regardless of grants? | `sensitive_targets` labels + `secret_hosts` bindings | dispatch gate + proxy deny |
@@ -39,7 +39,7 @@ pair (known-sensitive vs unknown-plus-credential); neither may be
    `cclaw secret-bind` or minted by an approved `request_config`
    `secret_bindings` document). Enforcement is two-fold and fail-closed:
    the dispatch gate denies inline any call using a secret with zero
-   bindings (any vehicle — the call would run narrowed to deny-all anyway)
+   bindings (any runner — the call would run narrowed to deny-all anyway)
    or, for a call whose arguments name a `url` (web_fetch), a url host not
    covered by every used secret's bindings; and a shell/js call carrying secrets has its egress *narrowed
    to the union of the bound hosts* — the proxy enforces the binding at
@@ -69,41 +69,41 @@ agent can reach. Details: [security.md](security.md#using-a-secret-is-a-grant).
 
 ## The invariant
 
-**Only sandbox setup reads `agents.containment`. Every authority decision reads
+**Only sandbox setup reads `agents.sandbox`. Every authority decision reads
 `grants`.**
 
-`containment_load()` and `contain_plan()` (`src/sandbox.c`) are the only
-consumers: they turn the containment's row into a plan for each child. If a change makes tool,
-secret, or host access depend on the containment, it is on the wrong axis — express
+`sandbox_load()` and `sandbox_plan()` (`src/sandbox.c`) are the only
+consumers: they turn the sandbox's row into a plan for each child. If a change makes tool,
+secret, or host access depend on the sandbox, it is on the wrong axis — express
 it as a grant. Concretely:
 
 - Gating a privileged tool (e.g. a future `secret_store_write`) is a
-  `grants` row, never a containment check or a magic containment value. So is using a
+  `grants` row, never a sandbox check or a magic sandbox value. So is using a
   secret (`kind='secret'`).
 - `js_eval` today has exactly `web_fetch`'s reach (web_fetch *is* a JS tool:
-  same vehicle, same proxy, same host rules, same sensitivity deny and
+  same runner, same proxy, same host rules, same sensitivity deny and
   credential narrowing), so its grant cost
   already tracks its reach. When `cclaw.exec` lands (JS→shell bridge), that
   stops being true — **`cclaw.exec` must require the agent to also hold the
   `shell_exec` grant**, so granting `js_eval` never silently grants the
   union. Grant cost tracks actual reach, always.
 - `create_agent` caps the child on both axes independently: child
-  `containment` no looser than the parent's in any column (files
+  `sandbox` no looser than the parent's in any column (files
   `private > confined > open`, network `none > firewalled > advisory > direct`,
   each limit with 0 the loosest) AND child grants ⊆ parent grants.
   Subset-of-grants, not a fuzzy "trust" comparison.
 - **Reach may live on a capability (declared hosts, activated at promotion) or
-  on a principal (host grants) — never on a containment.** A promoted tool whose
+  on a principal (host grants) — never on a sandbox.** A promoted tool whose
   manifest declares hosts reaches exactly those; everything else runs under the
-  agent's `host` grants. Neither is a containment field, and no containment may
+  agent's `host` grants. Neither is a sandbox field, and no sandbox may
   become a way to say "this agent may reach X". Mechanically: ingest writes the
   declaration to `tools.egress_hosts` (only at promotion — a draft has no row),
   and `call_egress_build()` uses it *instead of* the grants for that call
   (`specs/security.md`, `specs/extensions.md`).
-- The containment is a *creation-time preset* **only** — pick one word, get a
+- The sandbox is a *creation-time preset* **only** — pick one word, get a
   policy bundle. It confers no authority:
-  `agent_grant_defaults()` never reads `agents.containment`, so every new agent
-  gets the same `agent_default_tools` regardless of containment. After creation the
+  `agent_grant_defaults()` never reads `agents.sandbox`, so every new agent
+  gets the same `agent_default_tools` regardless of sandbox. After creation the
   axes are edited independently; `search_config` reports both.
 
 **The canonical failure mode** is a *resource* preset silently widening what
@@ -111,7 +111,7 @@ an agent could *see*: `trusted` used to mount the invoking user's CWD, so
 picking "unbounded resources" also handed over the user's files. Fixed in
 `5b73a23` (and `trusted` itself is gone as of the three-value lineup). Widening
 visibility is the grant system's job — and therefore the approval flow's — never
-a side effect of picking a looser containment.
+a side effect of picking a looser sandbox.
 
 ## Threat model — two classes, stated honestly
 
@@ -140,7 +140,7 @@ cclaw targets dedicated boxes (Mac Minis, old laptops, SBCs, rooted phones)
 where the daemon often runs as or can escalate to root. There, the kernel
 sandbox is **not** a security boundary against an adversary already at the
 daemon's privilege (ns-root can remount and tear down namespaces). What it
-still provides, and why it stays mandatory (fail-closed, containment `none` excepted):
+still provides, and why it stays mandatory (fail-closed, sandbox `none` excepted):
 
 1. **Stability** — a misbehaving tool can't break the machine.
 2. **Fail-closed egress** — empty netns + default-deny proxy is the floor.
@@ -153,8 +153,8 @@ still provides, and why it stays mandatory (fail-closed, containment `none` exce
 The real security boundary on such a box moves up to the authority/escalation
 layer. The kernel cannot enforce intent.
 
-Under containment `none` (chosen per agent, or the only option on a host without a
-containment backend) the first four rows of the table below do not hold: the
+Under sandbox `none` (chosen per agent, or the only option on a host without a
+sandbox backend) the first four rows of the table below do not hold: the
 tool child acts as the user running cclaw, with direct network access. The
 authority, escalation and sensitivity gates still run in dispatch, but the
 proxy half of rules 1 and 2 (deny labels, credential narrowing) does not,
@@ -196,12 +196,11 @@ because no proxy is started. See
 
 ## History
 
-`agents.containment` was named `trust_level` until 2026-07, then
+`agents.sandbox` was named `trust_level` until 2026-07, then
 `sandbox_profile` (values `host | standard | restricted`) until schema v71
-(2026-11), when it took its present name and the values became
-`none | standard | offline`; at v72 a containment became a row of levels
-(`containments`), adding `basic`. The first rename
-records the resolution of a two-meanings ambiguity: the column only ever
-selected the containment bundle, but the name invited authority checks to
+(2026-11), when it became `agents.sandbox` referencing a row of levels
+(`sandboxes`: `standard`, `offline`, `basic-firewalled`, `basic`, `none`). The
+first rename records the resolution of a two-meanings ambiguity: the column only
+ever selected the sandbox bundle, but the name invited authority checks to
 accrete onto it. Design notes that referenced "trust levels" mean the
-containment axis.
+sandbox axis.

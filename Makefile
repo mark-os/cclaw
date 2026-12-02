@@ -1,7 +1,7 @@
 CC      ?= cc
-# Containment backend (specs/portability.md, layer 3): linux = namespaces,
-# none = no boundary of our own (contained profiles refuse; host still runs).
-CONTAIN  ?= linux
+# Sandbox backend (specs/portability.md, layer 3): linux = namespaces/Landlock/seccomp,
+# none = no OS boundary of our own (sandboxes needing one refuse; `none` and code-checked file/js still run).
+SANDBOX  ?= linux
 # -Wformat-security is not in -Wall/-Wextra. Debian and Ubuntu turn it on
 # through their hardening defaults, so CI enforces it whether we ask or not;
 # Amazon Linux does not, which let a genuine format-string bug sit on master
@@ -43,7 +43,7 @@ BUILDDIR := build
 # binary) does not — so if the mode changed since the last build, wipe build/
 # before anything compiles. Runs at parse time (not as a recipe prerequisite)
 # so it can't lose an ordering race with rules that also touch build/.
-BUILD_TAG := $(CC)|$(EXTRA_CFLAGS)|$(CONTAIN)
+BUILD_TAG := $(CC)|$(EXTRA_CFLAGS)|$(SANDBOX)
 BUILD_TAGFILE := $(BUILDDIR)/.buildtag
 ifneq ($(wildcard $(BUILD_TAGFILE)),)
 ifneq ($(shell cat $(BUILD_TAGFILE)),$(BUILD_TAG))
@@ -58,7 +58,7 @@ TEMPLATES := $(wildcard templates/*)
 # (extension_install_builtin); the rest of extensions/ is copy-and-promote.
 SHIPPED_BUNDLES := extensions/compaction extensions/web-fetch
 TEMPLATES += $(foreach d,$(SHIPPED_BUNDLES),$(wildcard $(d)/*))
-SRC      := $(filter-out src/net_shim.c $(filter-out $(wildcard src/contain_$(CONTAIN)*.c),$(wildcard src/contain_*.c)),$(wildcard src/*.c))
+SRC      := $(filter-out src/net_shim.c $(filter-out $(wildcard src/sandbox_$(SANDBOX)*.c),$(wildcard src/sandbox_*.c)),$(wildcard src/*.c))
 OBJ      := $(patsubst src/%.c,$(BUILDDIR)/%.o,$(SRC))
 # Recursive (=): TEST_BIN/INTEG_BIN/E2E_BIN are defined below; expansion
 # happens at the -include site after all of them exist. Test binaries compile
@@ -92,7 +92,7 @@ SMOKE := test_db test_config test_advance_session test_streak_guard \
          test_delivery test_concurrency_gate \
          test_llm_payload test_tools \
          test_session_state test_tool_file test_context_plan test_secret_scan \
-         test_agent_setup test_processes test_recovery_scoping test_containment \
+         test_agent_setup test_processes test_recovery_scoping test_sandbox \
          test_sensitive test_secret_bind test_secret_store test_secret_capture \
          test_tool_secret_create test_tool_args \
          test_skills test_qjs_xml \
@@ -136,7 +136,7 @@ $(addprefix $(BUILDDIR)/,main.o doctor.o tool_bootstrap.o update.o update_channe
 $(BUILDDIR)/%.o: src/%.c $(BUILDDIR)/templates.h | $(BUILDDIR)/
 	$(CC) $(CFLAGS) -I$(BUILDDIR) -MMD -MP -c -o $@ $<
 
-$(BUILDDIR)/contain_linux.o: $(BUILDDIR)/net_shim_blob.h
+$(BUILDDIR)/sandbox_linux.o: $(BUILDDIR)/net_shim_blob.h
 
 $(BUILDDIR)/sqlite3.o: vendor/sqlite3/sqlite3.c | $(BUILDDIR)/
 	$(CC) -std=c11 -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c -o $@ $<

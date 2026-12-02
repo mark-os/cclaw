@@ -11,7 +11,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "sandbox.h"
-#include "contain.h"
 #include "log.h"
 
 /* Count path components (slash count) — canonical realpath() output has no
@@ -62,15 +61,15 @@ const char *const SANDBOX_SYS_DIRS[] = {
 /* The shipped rows. NPROC is the fork-bomb backstop (on a 128 MB target one
  * bad generated shell line otherwise takes the daemon down with it); a CPU cap
  * punishes legitimate builds, so only offline, which runs short local jobs,
- * has one. Strictest first: contain_suggest walks them in this order. */
-const ContainRow CONTAIN_SHIPPED[] = {
+ * has one. Strictest first: sandbox_suggest walks them in this order. */
+const SandboxRow SANDBOX_SHIPPED[] = {
     { "standard", { FILES_PRIVATE,  NET_FIREWALLED,  256, 0 } },
     { "offline",  { FILES_PRIVATE,  NET_NONE,      64, 120 } },
     { "basic-firewalled", { FILES_CONFINED, NET_FIREWALLED, 256, 0 } },
     { "basic",    { FILES_CONFINED, NET_ADVISORY, 256, 0 } },
     { "none",     { FILES_OPEN,     NET_DIRECT,     0, 0 } },
 };
-const size_t CONTAIN_SHIPPED_N = sizeof(CONTAIN_SHIPPED) / sizeof(CONTAIN_SHIPPED[0]);
+const size_t SANDBOX_SHIPPED_N = sizeof(SANDBOX_SHIPPED) / sizeof(SANDBOX_SHIPPED[0]);
 
 static const char *const FILES_NAMES[] = { "open", "confined", "private" };
 static const char *const NET_NAMES[]   = { "direct", "advisory", "firewalled", "none" };
@@ -91,14 +90,14 @@ static int name_index(const char *const *names, int n, const char *s) {
     return -1;
 }
 
-int containment_load(sqlite3 *db, const char *name, Containment *c) {
+int sandbox_load(sqlite3 *db, const char *name, Sandbox *s) {
     if (!name || !name[0]) name = "standard";
-    snprintf(c->name, sizeof(c->name), "%s", name);
-    c->known = 0;
-    memset(&c->lv, 0, sizeof(c->lv));
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    s->known = 0;
+    memset(&s->lv, 0, sizeof(s->lv));
     sqlite3_stmt *st;
     if (!db || sqlite3_prepare_v2(db,
-            "SELECT files, network, nproc, cpu_sec FROM containments WHERE name=?1",
+            "SELECT files, network, nproc, cpu_sec FROM sandboxes WHERE name=?1",
             -1, &st, NULL) != SQLITE_OK)
         return 0;
     sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
@@ -106,19 +105,19 @@ int containment_load(sqlite3 *db, const char *name, Containment *c) {
         int f = name_index(FILES_NAMES, 3, (const char *)sqlite3_column_text(st, 0));
         int n = name_index(NET_NAMES, 4, (const char *)sqlite3_column_text(st, 1));
         if (f >= 0 && n >= 0) {
-            c->lv = (ContainLevels){ (FilesLevel)f, (NetLevel)n,
+            s->lv = (SandboxLevels){ (FilesLevel)f, (NetLevel)n,
                                      sqlite3_column_int(st, 2), sqlite3_column_int(st, 3) };
-            c->known = 1;
+            s->known = 1;
         }
     }
     sqlite3_finalize(st);
-    return c->known;
+    return s->known;
 }
 
 /* ── The planner ──────────────────────────────────────────────────────── */
 
-static const char *vehicle_noun(ExecVehicle v) {
-    return v == EXEC_SHELL ? "the shell" : v == EXEC_JS ? "js" : "file tools";
+static const char *runner_noun(ExecRunner r) {
+    return r == EXEC_SHELL ? "the shell" : r == EXEC_JS ? "js" : "file tools";
 }
 
 /* The rules, for one row: per level the strongest enforcer the host has —
@@ -126,11 +125,11 @@ static const char *vehicle_noun(ExecVehicle v) {
  * network namespace, then seccomp ('none': refusing socket(); otherwise
  * handing connect() to the proxy). Returns NULL with *out filled, or what the
  * host lacks (or why the combination cannot be built). */
-static const char *plan_levels(const ContainLevels *lv, ExecVehicle v,
-                               unsigned caps, ContainPlan *p) {
+static const char *plan_levels(const SandboxLevels *lv, ExecRunner r,
+                               unsigned caps, SandboxPlan *p) {
     memset(p, 0, sizeof(*p));
     p->lv = *lv;
-    int ns = (caps & CONTAIN_CAP_MOUNTNS) != 0;
+    int ns = (caps & SANDBOX_CAP_MOUNTNS) != 0;
     switch (lv->files) {
     case FILES_PRIVATE:
         if (!ns) return "files 'private' needs unprivileged user namespaces";
@@ -139,8 +138,8 @@ static const char *plan_levels(const ContainLevels *lv, ExecVehicle v,
     case FILES_CONFINED:
         /* For file and js, FE_LANDLOCK keeps the path check on too. */
         if (ns) p->fe = FE_MOUNTNS;
-        else if (caps & CONTAIN_CAP_LANDLOCK) p->fe = FE_LANDLOCK;
-        else if (v != EXEC_SHELL) p->fe = FE_CODE;
+        else if (caps & SANDBOX_CAP_LANDLOCK) p->fe = FE_LANDLOCK;
+        else if (r != EXEC_SHELL) p->fe = FE_CODE;
         else return "files 'confined' for the shell needs unprivileged user namespaces"
                     " or Landlock (kernel 5.13+)";
         break;
@@ -151,34 +150,34 @@ static const char *plan_levels(const ContainLevels *lv, ExecVehicle v,
     /* The mount namespace always brings an empty network namespace: there
      * the proxy is the only way out, which keeps none, firewalled and (more
      * strongly than it promises) advisory, but cannot be direct. */
-    int notif = (caps & CONTAIN_CAP_NOTIF) && (caps & CONTAIN_CAP_SHIM);
+    int notif = (caps & SANDBOX_CAP_NOTIF) && (caps & SANDBOX_CAP_SHIM);
     if (p->fe == FE_MOUNTNS) {
         if (lv->net == NET_DIRECT)
             return "network 'direct' cannot be combined with the mount namespace"
                    " this files level uses";
         p->ne = NE_NETNS;
-        p->transparent = notif && v == EXEC_SHELL && lv->net != NET_NONE;
+        p->transparent = notif && r == EXEC_SHELL && lv->net != NET_NONE;
         return NULL;
     }
-    /* The file vehicle is cclaw's own file code: it opens no socket, so no
+    /* The file runner is cclaw's own file code: it opens no socket, so no
      * network level needs an enforcer there. js is cclaw's code too, and
      * QuickJS has no socket primitive: its one way out is http_request, whose
      * curl dials the broker's proxy socket or refuses (NE_CODE). */
-    if (v == EXEC_FILE || lv->net == NET_DIRECT) { p->ne = NE_NONE; return NULL; }
-    if (v == EXEC_JS) { p->ne = NE_CODE; return NULL; }
+    if (r == EXEC_FILE || lv->net == NET_DIRECT) { p->ne = NE_NONE; return NULL; }
+    if (r == EXEC_JS) { p->ne = NE_CODE; return NULL; }
     if (lv->net == NET_ADVISORY) {
-        if (!(caps & CONTAIN_CAP_SHIM))
+        if (!(caps & SANDBOX_CAP_SHIM))
             return "network 'advisory' for the shell needs the loopback proxy,"
-                   " which this build's containment backend does not have";
+                   " which this build's sandbox backend does not have";
         p->ne = notif ? NE_NOTIF : NE_ENV;
         return NULL;
     }
-    if (caps & CONTAIN_CAP_NETNS) {
+    if (caps & SANDBOX_CAP_NETNS) {
         p->ne = NE_NETNS;
         p->transparent = notif && lv->net != NET_NONE;
         return NULL;
     }
-    if (lv->net == NET_NONE && (caps & CONTAIN_CAP_SECCOMP)) { p->ne = NE_SECCOMP; return NULL; }
+    if (lv->net == NET_NONE && (caps & SANDBOX_CAP_SECCOMP)) { p->ne = NE_SECCOMP; return NULL; }
     if (lv->net == NET_FIREWALLED && notif) { p->ne = NE_NOTIF; return NULL; }
     return lv->net == NET_NONE
         ? "network 'none' for the shell needs unprivileged user namespaces (a network"
@@ -189,47 +188,47 @@ static const char *plan_levels(const ContainLevels *lv, ExecVehicle v,
           " CAP_SYS_PTRACE)";
 }
 
-/* Can lv be kept for vehicle `only` (0 = every child vehicle)? */
-static int keepable(const ContainLevels *lv, ExecVehicle only, unsigned caps) {
-    static const ExecVehicle vs[] = { EXEC_FILE, EXEC_JS, EXEC_SHELL };
-    ContainPlan p;
+/* Can lv be kept for runner `only` (0 = every child runner)? */
+static int keepable(const SandboxLevels *lv, ExecRunner only, unsigned caps) {
+    static const ExecRunner rs[] = { EXEC_FILE, EXEC_JS, EXEC_SHELL };
+    SandboxPlan p;
     for (size_t i = 0; i < 3; i++)
-        if ((!only || only == vs[i]) && plan_levels(lv, vs[i], caps, &p)) return 0;
+        if ((!only || only == rs[i]) && plan_levels(lv, rs[i], caps, &p)) return 0;
     return 1;
 }
 
-static const char *suggest(ExecVehicle only, unsigned caps) {
-    for (size_t i = 0; i < CONTAIN_SHIPPED_N; i++)
-        if (keepable(&CONTAIN_SHIPPED[i].lv, only, caps)) return CONTAIN_SHIPPED[i].name;
+static const char *suggest(ExecRunner only, unsigned caps) {
+    for (size_t i = 0; i < SANDBOX_SHIPPED_N; i++)
+        if (keepable(&SANDBOX_SHIPPED[i].lv, only, caps)) return SANDBOX_SHIPPED[i].name;
     return NULL;
 }
 
-int contain_keepable(const Containment *c, unsigned caps) {
-    return c->known && keepable(&c->lv, 0, caps);
+int sandbox_keepable(const Sandbox *s, unsigned caps) {
+    return s->known && keepable(&s->lv, 0, caps);
 }
 
-const char *contain_suggest(unsigned caps) { return suggest(0, caps); }
+const char *sandbox_suggest(unsigned caps) { return suggest(0, caps); }
 
-int contain_plan(const Containment *c, ExecVehicle v, unsigned caps,
-                 ContainPlan *out, char *why, size_t cap) {
+int sandbox_plan(const Sandbox *s, ExecRunner r, unsigned caps,
+                 SandboxPlan *out, char *why, size_t cap) {
     if (why && cap) why[0] = '\0';
-    if (!c->known) {
+    if (!s->known) {
         memset(out, 0, sizeof(*out));
-        if (why) snprintf(why, cap, "error: this agent's containment '%s' is not a row of"
-                          " the containments table, so its tool calls are refused —"
-                          " the operator must set the agent's containment to a row"
-                          " that exists (cclaw --doctor lists them)", c->name);
+        if (why) snprintf(why, cap, "error: this agent's sandbox '%s' is not a row of"
+                          " the sandboxes table, so its tool calls are refused —"
+                          " the operator must set the agent's sandbox to a row"
+                          " that exists (cclaw --doctor lists them)", s->name);
         return -1;
     }
-    const char *lack = plan_levels(&c->lv, v, caps, out);
+    const char *lack = plan_levels(&s->lv, r, caps, out);
     if (!lack) return 0;
     if (why) {
-        const char *alt = suggest(v, caps);
-        snprintf(why, cap, "error: containment '%s' cannot be kept for %s on this"
-                 " host: %s. The call was refused rather than run with less"
-                 " containment. This is a host or configuration matter for the"
-                 " operator, not something a retry fixes%s%s%s", c->name,
-                 vehicle_noun(v), lack, alt ? "; a shipped containment this host"
+        const char *alt = suggest(r, caps);
+        snprintf(why, cap, "error: sandbox '%s' cannot be kept for %s on this"
+                 " host: %s. The call was refused rather than run with a weaker"
+                 " sandbox. This is a host or configuration matter for the"
+                 " operator, not something a retry fixes%s%s%s", s->name,
+                 runner_noun(r), lack, alt ? "; a shipped sandbox this host"
                  " can keep for it is '" : "", alt ? alt : "", alt ? "'" : "");
     }
     return -1;
@@ -290,7 +289,7 @@ static int resolve_for_check(const char *path, char *out) {
     return 0;
 }
 
-int contain_path_check(const char *path, int write) {
+int sandbox_path_check(const char *path, int write) {
     if (!g_conf.armed) return 0;
     char r[PATH_MAX];
     if (!path || resolve_for_check(path, r) != 0) goto deny;
@@ -366,9 +365,9 @@ static int confine_landlock(void) {
         if (strcmp(g_conf.roots[i].path, "/dev") != 0) r[k++] = g_conf.roots[i];
     for (int i = 0; extra[i]; i++, k++) {
         snprintf(r[k].path, sizeof(r[k].path), "%s", extra[i]);
-        r[k].ro = extra[i][1] == 'p' ? CONTAIN_LL_RO : CONTAIN_LL_DEV;
+        r[k].ro = extra[i][1] == 'p' ? SANDBOX_LL_RO : SANDBOX_LL_DEV;
     }
-    int rc = contain_landlock(r, k);
+    int rc = sandbox_landlock(r, k);
     free(r);
     return rc;
 }
@@ -422,7 +421,7 @@ static void sandbox_scrub_env(const SandboxConfig *cfg, const char *ws) {
 /* No row sets RLIMIT_AS: it caps address space, which every modern runtime
  * reserves far beyond its footprint (Go arenas, V8 cages), so a cap loose
  * enough to be safe bounds nothing. NPROC and CPU are what bound a runaway. */
-static void sandbox_apply_rlimits(const ContainLevels *lv) {
+static void sandbox_apply_rlimits(const SandboxLevels *lv) {
     if (lv->nproc > 0) {
         struct rlimit rl = {(rlim_t)lv->nproc, (rlim_t)lv->nproc};
         setrlimit(RLIMIT_NPROC, &rl);
@@ -434,7 +433,7 @@ static void sandbox_apply_rlimits(const ContainLevels *lv) {
 }
 
 int sandbox_child_setup(const SandboxConfig *cfg) {
-    const ContainPlan *p = &cfg->plan;
+    const SandboxPlan *p = &cfg->plan;
     const char *ws = cfg->workspace;
 
     /* Canonicalize the workspace once, here, while the host filesystem is still
@@ -446,7 +445,7 @@ int sandbox_child_setup(const SandboxConfig *cfg) {
 
     /* No privilege gain: a setuid or file-capability binary the payload runs
      * gets the caller's own rights. Inherited across fork and exec, never
-     * cleared. Not for files 'open' with network 'direct' — containment
+     * cleared. Not for files 'open' with network 'direct' — sandbox
      * `none`, which promises the operator's own reach, sudo included. */
     if ((p->lv.files != FILES_OPEN || p->lv.net != NET_DIRECT) &&
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
@@ -455,13 +454,13 @@ int sandbox_child_setup(const SandboxConfig *cfg) {
     }
 
     if (p->fe == FE_MOUNTNS) {
-        if (contain_enter(ws, cfg->db_path, cfg) != 0) {
+        if (sandbox_enter(ws, cfg->db_path, cfg) != 0) {
             int e = errno;  /* log call below may clobber it */
             LOG_INFO_("sandbox namespace_fail errno=%d action=abort", e);
             fprintf(stderr, "error: namespace sandbox unavailable (errno=%d)\n", e);
             return -1;
         }
-    } else if (p->ne == NE_NETNS && contain_enter_net() != 0) {
+    } else if (p->ne == NE_NETNS && sandbox_enter_net() != 0) {
         fprintf(stderr, "error: network namespace unavailable (errno=%d)\n", errno);
         return -1;
     } else if (!cfg->cwd_path && ws && ws[0] && chdir(ws) != 0) {
@@ -478,7 +477,7 @@ int sandbox_child_setup(const SandboxConfig *cfg) {
     sandbox_scrub_env(cfg, ws);
     if (cfg->llm_sock && cfg->llm_sock[0])
         setenv("CCLAW_LLM_SOCK",
-               p->fe == FE_MOUNTNS ? contain_llm_sock_path() : cfg->llm_sock, 1);
+               p->fe == FE_MOUNTNS ? sandbox_llm_sock_path() : cfg->llm_sock, 1);
     sandbox_apply_rlimits(&p->lv);
 
     int port = 0;
@@ -490,7 +489,7 @@ int sandbox_child_setup(const SandboxConfig *cfg) {
              * host it would leave the proxy variables unset while nothing
              * else holds the program back (NE_ENV), or no way out at all
              * (NE_NOTIF), so it refuses. */
-            port = contain_egress(cfg);
+            port = sandbox_egress(cfg);
             if (port < 0 && p->ne != NE_NETNS) {
                 fprintf(stderr, "error: the loopback proxy could not be started\n");
                 return -1;
@@ -498,21 +497,23 @@ int sandbox_child_setup(const SandboxConfig *cfg) {
         }
     }
 
-    /* Last, once the shim (ours, needing its socket) is forked off. Under
-     * Landlock there is no PID namespace: ptrace and process_vm_* are refused
-     * here as well as by Landlock's own scoping — and under NE_NOTIF, where a
-     * traced process outside the filter would connect for the caller. */
+    /* Last, once the shim (ours, needing its socket) is forked off. Without a
+     * PID namespace, ptrace, process_vm_* and pidfd_getfd are refused under
+     * Landlock (belt over Landlock's own scoping), NE_NOTIF (where a traced
+     * process outside the filter or a stolen listener fd would bypass it), and
+     * NE_SECCOMP (where a traced process could open sockets for the caller). */
     if (p->fe == FE_LANDLOCK && confine_landlock() != 0) {
         fprintf(stderr, "error: the Landlock ruleset could not be applied (errno=%d)\n", errno);
         return -1;
     }
-    unsigned sc = (p->fe == FE_LANDLOCK || p->ne == NE_NOTIF ? CONTAIN_SC_NOTRACE : 0) |
-                  (p->ne == NE_SECCOMP ? CONTAIN_SC_NOSOCKET : 0) |
-                  (p->ne == NE_NOTIF ? CONTAIN_SC_INETSTREAM : 0) |
-                  (p->ne == NE_NOTIF && p->lv.net == NET_FIREWALLED ? CONTAIN_SC_NOLISTEN : 0);
+    unsigned sc = (p->fe == FE_LANDLOCK || p->ne == NE_NOTIF || p->ne == NE_SECCOMP
+                       ? SANDBOX_SC_NOTRACE : 0) |
+                  (p->ne == NE_SECCOMP ? SANDBOX_SC_NOSOCKET : 0) |
+                  (p->ne == NE_NOTIF ? SANDBOX_SC_INETSTREAM : 0) |
+                  (p->ne == NE_NOTIF && p->lv.net == NET_FIREWALLED ? SANDBOX_SC_NOLISTEN : 0);
     int rc = p->ne == NE_NOTIF || p->transparent
-        ? contain_intercept(cfg, sc, port > 0 ? port : 0)
-        : sc ? contain_seccomp(sc) : 0;
+        ? sandbox_intercept(cfg, sc, port > 0 ? port : 0)
+        : sc ? sandbox_seccomp(sc) : 0;
     if (rc != 0) {
         fprintf(stderr, "error: the seccomp filter could not be installed (errno=%d)\n", errno);
         return -1;

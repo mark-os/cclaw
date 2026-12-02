@@ -30,7 +30,7 @@ plumbing, not enforcement: a program that ignores or unsets them gets zero
 network, not unrestricted network.
 
 That is network `firewalled` (and `none`, with no proxy at all) in the namespace
-(`NE_NETNS`, [containment.md](containment.md)). Two plans run without a
+(`NE_NETNS`, [sandbox.md](sandbox.md)). Two plans run without a
 namespace:
 
 - **`NE_CODE`, js only**: cclaw's curl in the js child connects to the
@@ -50,7 +50,7 @@ namespace:
 - **`NE_NOTIF`, shell under `firewalled` (and `advisory` when the host has
   it)**: as `NE_ENV`, plus a seccomp filter that hands every `connect()` to
   the broker, which tunnels it through the proxy
-  ([containment.md](containment.md#connect-interception)).
+  ([sandbox.md](sandbox.md#connect-interception)).
 
 **Terminology: "broker" vs "proxy" are not the same scope.** "Broker" names
 the whole forked per-call tool worker (`tool_shell_handler` et al.) — it sets
@@ -202,7 +202,7 @@ The "No" cells fail safe, not open. If a tool call gets "network
 unreachable" or a failed name lookup with no proxy DENIED/ERROR logged, the
 program never talked to the proxy; with interception a refusal is
 `ECONNREFUSED` and the proxy's note is in the tool result. Raw TCP to
-arbitrary services without a grant, and UDP, are what containment `none` is
+arbitrary services without a grant, and UDP, are what sandbox `none` is
 for.
 
 ### connect() interception
@@ -218,7 +218,7 @@ replaced in the mount namespace) hands each name an address from
 resolves and checks the real one. Without a namespace it is the enforcer for
 `firewalled`: no UDP or raw sockets, no Fast Open sends, no ptrace, and no
 call is ever continued. Mechanism, refusals and limits:
-[containment.md](containment.md#connect-interception). A `connect()` blocks
+[sandbox.md](sandbox.md#connect-interception). A `connect()` blocks
 until the proxy has dialled the destination, even on a non-blocking socket.
 
 ### `channel_runner`: a separate process with its own, narrower control
@@ -309,8 +309,8 @@ could resolve first and connect by number second, were removed in v0.6.2.
 
 ## Implementation Status (all shipped)
 
-- In-sandbox proxy helper (`src/net_shim.c`), started by `contain_linux.c`
-- connect() interception and the DNS stub (`src/contain_linux_notif.c`)
+- In-sandbox proxy helper (`src/net_shim.c`), started by `sandbox_linux.c`
+- connect() interception and the DNS stub (`src/sandbox_linux_notif.c`)
 - Egress decision + relay in the broker (`src/proxy.c`)
 - Secret env-var injection for shell children
 - Output secret masking (DLP scanner, see specs/security.md)

@@ -31,7 +31,7 @@ static const char *RESP_TOOL_CALL =
     "{\"name\":\"create_agent\",\"arguments\":"
     "\"{\\\"name\\\":\\\"Scout\\\",\\\"description\\\":\\\"scouts things\\\","
     "\\\"system_prompt\\\":\\\"You scout.\\\","
-    "\\\"containment\\\":\\\"offline\\\","
+    "\\\"sandbox\\\":\\\"offline\\\","
     "\\\"grants\\\":{\\\"tools\\\":[\\\"file_read\\\"]}}\"}}]},"
     "\"finish_reason\":\"tool_calls\"}],"
     "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}";
@@ -137,7 +137,7 @@ int main(void) {
         setenv("CCLAW_PROVIDER_BASE_URL", url, 1);
         setenv("OPENROUTER_API_KEY", "test-key", 1);
         setenv("CCLAW_MODEL", "test-model", 1);
-        unsetenv("CCLAW_CONTAINMENT");
+        unsetenv("CCLAW_SANDBOX");
         execl(exe, exe, (char *)NULL);
         _exit(113);
     }
@@ -158,7 +158,7 @@ int main(void) {
     }
     if (pid) goto done;
 
-    /* Assert DB effects: agent row with declared containment, grants, approval. */
+    /* Assert DB effects: agent row with declared sandbox, grants, approval. */
     {
         sqlite3 *db;
         if ((db = db_open(DB_PATH)) == NULL) { fprintf(stderr, "FAIL: db open\n"); goto done; }
@@ -166,7 +166,7 @@ int main(void) {
         int ok = 0;
         if (sqlite3_prepare_v2(db,
                 "SELECT 1 FROM agents WHERE name='Scout'"
-                " AND containment='offline' AND description='scouts things'",
+                " AND sandbox='offline' AND description='scouts things'",
                 -1, &s, NULL) == SQLITE_OK) {
             ok = (sqlite3_step(s) == SQLITE_ROW);
             sqlite3_finalize(s);

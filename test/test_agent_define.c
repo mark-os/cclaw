@@ -10,7 +10,7 @@
 
 static sqlite3 *g_db;
 
-static void seed_creator(const char *name, const char *containment) {
+static void seed_creator(const char *name, const char *sandbox) {
     db_agent_upsert(g_db, name, NULL, NULL);
     /* Every creator gets a routing list — created agents inherit it (R2). */
     sqlite3_exec(g_db,
@@ -24,9 +24,9 @@ static void seed_creator(const char *name, const char *containment) {
     sqlite3_exec(g_db, q, NULL, NULL, NULL);
     sqlite3_stmt *s;
     assert(sqlite3_prepare_v2(g_db,
-        "UPDATE agents SET containment=?2 WHERE name=?1", -1, &s, NULL) == SQLITE_OK);
+        "UPDATE agents SET sandbox=?2 WHERE name=?1", -1, &s, NULL) == SQLITE_OK);
     sqlite3_bind_text(s, 1, name, -1, SQLITE_STATIC);
-    sqlite3_bind_text(s, 2, containment, -1, SQLITE_STATIC);
+    sqlite3_bind_text(s, 2, sandbox, -1, SQLITE_STATIC);
     assert(sqlite3_step(s) == SQLITE_DONE);
     sqlite3_finalize(s);
 }
@@ -39,7 +39,7 @@ static void test_operator_apply(void) {
     char *err = NULL;
     int rc = agent_definition_apply(g_db,
         "{\"name\":\"Scout\",\"description\":\"scouts\",\"models\":[\"p/m\"],"
-        "\"system_prompt\":\"be scouty\",\"containment\":\"offline\","
+        "\"system_prompt\":\"be scouty\",\"sandbox\":\"offline\","
         "\"grants\":{\"tools\":[\"web_fetch\"],\"hosts\":[\".example.com\"]},"
         "\"max_iterations\":7,"
         "\"memory_blocks\":[{\"label\":\"notes\",\"description\":\"d\",\"value\":\"v\"}]}",
@@ -49,7 +49,7 @@ static void test_operator_apply(void) {
 
     sqlite3_stmt *s;
     assert(sqlite3_prepare_v2(g_db,
-        "SELECT containment, max_iterations, description FROM agents WHERE name='Scout'",
+        "SELECT sandbox, max_iterations, description FROM agents WHERE name='Scout'",
         -1, &s, NULL) == SQLITE_OK);
     assert(sqlite3_step(s) == SQLITE_ROW);
     assert(strcmp((const char *)sqlite3_column_text(s, 0), "offline") == 0);
@@ -82,11 +82,11 @@ static void test_operator_apply(void) {
     free(err2);
 }
 
-static void test_containment_escalation_refused(void) {
+static void test_sandbox_escalation_refused(void) {
     seed_creator("Std", "standard");
     char *err = NULL;
     int rc = agent_definition_validate(g_db,
-        "{\"name\":\"Escaper\",\"containment\":\"none\"}", "Std", &err);
+        "{\"name\":\"Escaper\",\"sandbox\":\"none\"}", "Std", &err);
     assert(rc != 0);
     assert(err && strstr(err, "looser"));
     free(err);
@@ -97,25 +97,25 @@ static void test_containment_escalation_refused(void) {
     static const char *retired[] = { "trusted", "host", "restricted" };
     for (size_t i = 0; i < sizeof(retired) / sizeof(retired[0]); i++) {
         char def[96];
-        snprintf(def, sizeof(def), "{\"name\":\"Ghost\",\"containment\":\"%s\"}",
+        snprintf(def, sizeof(def), "{\"name\":\"Ghost\",\"sandbox\":\"%s\"}",
                  retired[i]);
         err = NULL;
         assert(agent_definition_validate(g_db, def, "Std", &err) != 0);
-        assert(err && strstr(err, "invalid containment"));
+        assert(err && strstr(err, "invalid sandbox"));
         free(err);
     }
 
     /* Equal or tighter is fine. */
     assert(agent_definition_validate(g_db,
-        "{\"name\":\"Tight\",\"containment\":\"offline\"}", "Std", NULL) == 0);
+        "{\"name\":\"Tight\",\"sandbox\":\"offline\"}", "Std", NULL) == 0);
 }
 
 /* "Not looser than the creator" is per column — files, network, nproc,
  * cpu_sec — with a limit of 0 the loosest. One column looser refuses, even
  * when every other is tighter; the refusal names the column. */
-static void test_containment_capped_per_column(void) {
+static void test_sandbox_capped_per_column(void) {
     sqlite3_exec(g_db,
-        "INSERT OR REPLACE INTO containments VALUES"
+        "INSERT OR REPLACE INTO sandboxes VALUES"
         " ('privdirect','private','direct',64,0),"
         " ('nocap','private','none',0,120),"
         " ('cpu0','private','none',64,0),"
@@ -136,7 +136,7 @@ static void test_containment_capped_per_column(void) {
         char cname[32], def[128];
         snprintf(cname, sizeof(cname), "Cap%zu", i);
         seed_creator(cname, rows[i].creator);
-        snprintf(def, sizeof(def), "{\"name\":\"Kid%zu\",\"containment\":\"%s\"}",
+        snprintf(def, sizeof(def), "{\"name\":\"Kid%zu\",\"sandbox\":\"%s\"}",
                  i, rows[i].child);
         char *err = NULL;
         int rc = agent_definition_validate(g_db, def, cname, &err);
@@ -234,7 +234,7 @@ static void test_clone_from(void) {
 
     sqlite3_stmt *s;
     assert(sqlite3_prepare_v2(g_db,
-        "SELECT description, system_prompt, max_iterations, containment"
+        "SELECT description, system_prompt, max_iterations, sandbox"
         " FROM agents WHERE name='Copy'", -1, &s, NULL) == SQLITE_OK);
     assert(sqlite3_step(s) == SQLITE_ROW);
     assert(strcmp((const char *)sqlite3_column_text(s, 0), "copied") == 0);   /* overlay */
@@ -275,7 +275,7 @@ static void test_update_agent(void) {
     char *err = NULL;
     assert(agent_definition_apply(g_db,
         "{\"name\":\"Pupil\",\"description\":\"orig\",\"system_prompt\":\"v1\","
-        "\"containment\":\"offline\",\"max_iterations\":9}",
+        "\"sandbox\":\"offline\",\"max_iterations\":9}",
         "Mentor", NULL, GRANT_ORIGIN("agent_create", 0), &err) == 0);
     sqlite3_stmt *s;
     assert(sqlite3_prepare_v2(g_db,
@@ -346,7 +346,7 @@ static void test_update_agent(void) {
         "{\"name\":\"Pupil\",\"models\":[\"p/m\"]}", "Mentor", NULL) == 0);
     err = NULL;
     assert(agent_definition_update_validate(g_db,
-        "{\"name\":\"Pupil\",\"containment\":\"none\"}", "Mentor", &err) != 0);
+        "{\"name\":\"Pupil\",\"sandbox\":\"none\"}", "Mentor", &err) != 0);
     assert(err && strstr(err, "looser"));
     free(err);
     err = NULL;
@@ -365,7 +365,7 @@ static void test_update_agent(void) {
     if (rc != 0) fprintf(stderr, "err: %s\n", err ? err : "?");
     assert(rc == 0);
     assert(sqlite3_prepare_v2(g_db,
-        "SELECT system_prompt, max_iterations, description, containment"
+        "SELECT system_prompt, max_iterations, description, sandbox"
         " FROM agents WHERE name='Pupil'", -1, &s, NULL) == SQLITE_OK);
     assert(sqlite3_step(s) == SQLITE_ROW);
     assert(strcmp((const char *)sqlite3_column_text(s, 0), "v2 much better") == 0);
@@ -437,7 +437,7 @@ static void test_bad_input(void) {
     assert(agent_definition_validate(g_db, "{}", NULL, NULL) != 0);
     assert(agent_definition_validate(g_db, "{\"name\":\"bad name\"}", NULL, NULL) != 0);
     assert(agent_definition_validate(g_db,
-        "{\"name\":\"X\",\"containment\":\"ultra\"}", NULL, NULL) != 0);
+        "{\"name\":\"X\",\"sandbox\":\"ultra\"}", NULL, NULL) != 0);
 }
 
 /* Sharing a block through a definition: a creator may share only a block it
@@ -558,8 +558,8 @@ int main(void) {
     g_db = test_db_open(":memory:");
     assert(g_db);
     RUN(test_operator_apply);
-    RUN(test_containment_escalation_refused);
-    RUN(test_containment_capped_per_column);
+    RUN(test_sandbox_escalation_refused);
+    RUN(test_sandbox_capped_per_column);
     RUN(test_grants_superset_refused);
     RUN(test_extension_gate);
     RUN(test_clone_from);

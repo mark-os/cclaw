@@ -28,15 +28,15 @@ int agent_setup_init(AgentSetup *setup, sqlite3 *db, int64_t session_id,
     /* Collect secrets from env, clear from process env */
     setup->secrets = shell_secrets_collect(&setup->secret_count);
 
-    /* Containment config (containment, shell_path) is not resolved here:
+    /* Sandbox config (sandbox, shell_path) is not resolved here:
      * agent_setup_refresh_caps re-reads it from the agents table before every
      * tool batch, same as grants. Only capture whether an operator env
-     * override exists now (--no-containment sets CCLAW_CONTAINMENT=none) — refresh
+     * override exists now (--no-sandbox sets CCLAW_SANDBOX=none) — refresh
      * setenv's for children, so a later getenv can't distinguish the two. */
-    const char *ev = getenv("CCLAW_CONTAINMENT");
+    const char *ev = getenv("CCLAW_SANDBOX");
     if (ev) {
-        snprintf(setup->containment_buf, sizeof(setup->containment_buf), "%s", ev);
-        setup->containment_env = 1;
+        snprintf(setup->sandbox_buf, sizeof(setup->sandbox_buf), "%s", ev);
+        setup->sandbox_env = 1;
     }
     ev = getenv("CCLAW_SHELL_PATH");
     if (ev) {
@@ -56,7 +56,7 @@ int agent_setup_init(AgentSetup *setup, sqlite3 *db, int64_t session_id,
     /* Shell — shell_path bound by refresh below, like the caps */
     tool_shell_register(&setup->reg, cfg->shell_timeout, cfg->workspace, NULL);
 
-    /* Inject secrets into shell config; the containment is bound by
+    /* Inject secrets into shell config; the sandbox is bound by
      * agent_setup_refresh_caps (and per-dispatch reloads keep it fresh) */
     ToolEntry *shell_entry = tools_lookup(&setup->reg, "shell_exec");
     if (shell_entry && shell_entry->user_data) {
@@ -67,7 +67,7 @@ int agent_setup_init(AgentSetup *setup, sqlite3 *db, int64_t session_id,
         sc->db_path = cfg->db_path;           /* mask .cclaw_key + db ciphertext from shell children */
     }
 
-    /* File tools — forked sandbox path shares the refreshed containment with shell */
+    /* File tools — forked sandbox path shares the refreshed sandbox with shell */
     setup->file_read_ctx.workspace = cfg->workspace;
     setup->file_read_ctx.cwd_path = getenv("CCLAW_PATH");
     setup->file_read_ctx.db_path = cfg->db_path;
@@ -183,7 +183,7 @@ int agent_setup_init(AgentSetup *setup, sqlite3 *db, int64_t session_id,
     tools_sync_to_db(&setup->reg, db);
     tools_load_extension_tools(&setup->reg, db, agent_name, &setup->js_eval_ctx);
 
-    /* Initial caps + containment load and bind — same path the dispatch loop
+    /* Initial caps + sandbox load and bind — same path the dispatch loop
      * re-runs per batch. */
     agent_setup_refresh_caps(setup, db, agent_name);
     return 0;
@@ -204,37 +204,37 @@ static void agents_column_read(sqlite3 *db, const char *agent, const char *sql,
     sqlite3_finalize(st);
 }
 
-/* Re-read containment config from the agents table (unless an operator env
- * override was present at init) and rebind the resolved containment into every
+/* Re-read sandbox config from the agents table (unless an operator env
+ * override was present at init) and rebind the resolved sandbox into every
  * tool ctx. Same freshness contract as the caps: a mid-run update_agent or
  * an agent switch takes effect on the next dispatch, not at restart. */
-static void containment_refresh(AgentSetup *setup, sqlite3 *db, const char *agent) {
-    if (!setup->containment_env)
+static void sandbox_refresh(AgentSetup *setup, sqlite3 *db, const char *agent) {
+    if (!setup->sandbox_env)
         agents_column_read(db, agent,
-            "SELECT containment FROM agents WHERE name=?",
-            setup->containment_buf, sizeof(setup->containment_buf));
+            "SELECT sandbox FROM agents WHERE name=?",
+            setup->sandbox_buf, sizeof(setup->sandbox_buf));
     if (!setup->shell_path_env)
         agents_column_read(db, agent,
             "SELECT shell_path FROM agents WHERE name=?",
             setup->shell_path_buf, sizeof(setup->shell_path_buf));
 
-    const char *containment =
-        setup->containment_buf[0] ? setup->containment_buf : NULL;
+    const char *sandbox =
+        setup->sandbox_buf[0] ? setup->sandbox_buf : NULL;
     const char *shell_path =
         setup->shell_path_buf[0] ? setup->shell_path_buf : NULL;
 
     /* Export so children forked this dispatch inherit the *current* values
      * (js_eval; search_config also reads the shell env). */
-    if (containment) setenv("CCLAW_CONTAINMENT", containment, 1);
-    else unsetenv("CCLAW_CONTAINMENT");
+    if (sandbox) setenv("CCLAW_SANDBOX", sandbox, 1);
+    else unsetenv("CCLAW_SANDBOX");
     if (shell_path) setenv("CCLAW_SHELL_PATH", shell_path, 1);
     else unsetenv("CCLAW_SHELL_PATH");
 
     /* The row the agent names, whole-struct copied into each ctx; the caps
      * rebind that follows overwrites the grant-path half. A name with no row
      * stays known=0, and every child call is then refused at dispatch. */
-    Containment policy = {0};
-    containment_load(db, containment, &policy);
+    Sandbox policy = {0};
+    sandbox_load(db, sandbox, &policy);
 
     setup->file_read_ctx.sb = policy;
     setup->js_eval_ctx.sb = policy;
@@ -290,10 +290,10 @@ static void workspace_refresh(AgentSetup *setup, const char *agent) {
 void agent_setup_refresh_caps(AgentSetup *setup, sqlite3 *db, const char *agent) {
     agent_caps_refresh(db, agent, &setup->caps);
 
-    /* Containment first: it whole-struct copies each embedded policy, then
-     * the grant-path half below is layered on top. Trust policy is a
+    /* Sandbox first: it whole-struct copies each embedded policy, then
+     * the grant-path half below is layered on top. Sandbox policy is a
      * per-dispatch snapshot too — no longer fixed at init. */
-    containment_refresh(setup, db, agent);
+    sandbox_refresh(setup, db, agent);
     workspace_refresh(setup, agent);
     setup->file_read_ctx.sb.read_paths = setup->caps.read_paths;
     setup->file_read_ctx.sb.read_path_count = setup->caps.read_count;

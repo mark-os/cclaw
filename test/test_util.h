@@ -13,9 +13,9 @@
 
 /* Plans the shipped rows get on a host with namespaces, for tests that
  * build a --run-tool request by hand (the limits are the tests' own). */
-#define TEST_PLAN_STANDARD ((ContainPlan){ {FILES_PRIVATE, NET_FIREWALLED, 64, 60}, FE_MOUNTNS, NE_NETNS, 0 })
-#define TEST_PLAN_OFFLINE  ((ContainPlan){ {FILES_PRIVATE, NET_NONE, 64, 60}, FE_MOUNTNS, NE_NETNS, 0 })
-#define TEST_PLAN_NONE     ((ContainPlan){ {FILES_OPEN, NET_DIRECT, 0, 0}, FE_NONE, NE_NONE, 0 })
+#define TEST_PLAN_STANDARD ((SandboxPlan){ {FILES_PRIVATE, NET_FIREWALLED, 64, 60}, FE_MOUNTNS, NE_NETNS, 0 })
+#define TEST_PLAN_OFFLINE  ((SandboxPlan){ {FILES_PRIVATE, NET_NONE, 64, 60}, FE_MOUNTNS, NE_NETNS, 0 })
+#define TEST_PLAN_NONE     ((SandboxPlan){ {FILES_OPEN, NET_DIRECT, 0, 0}, FE_NONE, NE_NONE, 0 })
 
 /* First statement of every test main: line-buffer stdout so progress output
  * survives the Makefile timeout-kill (see AGENTS.md Testing Guidelines). */
@@ -157,7 +157,7 @@ static inline int64_t test_legacy_compact(sqlite3 *db, int64_t session_id,
  * build a RunToolParsed, run the child leaf in-process (uncontained, no
  * namespace). Malformed args_json returns the dispatch-gate-equivalent
  * "error: invalid tool arguments". Result is malloc'd; caller frees. */
-static inline char *test_run_child_status(ExecVehicle vehicle, const char *tool,
+static inline char *test_run_child_status(ExecRunner runner, const char *tool,
                                           const char *args_json,
                                           const FileReadCtx *fctx,
                                           int *is_error) {
@@ -174,7 +174,7 @@ static inline char *test_run_child_status(ExecVehicle vehicle, const char *tool,
 
     RunToolParsed q;
     memset(&q, 0, sizeof(q));
-    q.vehicle = vehicle;
+    q.runner = runner;
     q.tool_name = (char *)tool;
     /* ToolWireArg and struct RunToolParam are field-identical on purpose. */
     q.params = (struct RunToolParam *)wa;
@@ -189,18 +189,18 @@ static inline char *test_run_child_status(ExecVehicle vehicle, const char *tool,
         q.write_count  = fctx->sb.write_path_count;
     }
     char *r = NULL;
-    if (vehicle == EXEC_FILE)    r = tool_file_child_run(&q, is_error);
-    else if (vehicle == EXEC_JS) r = tool_js_child_run(&q, is_error);
+    if (runner == EXEC_FILE)    r = tool_file_child_run(&q, is_error);
+    else if (runner == EXEC_JS) r = tool_js_child_run(&q, is_error);
     tool_wire_args_free(wa, wn);
-    if (!r) { *is_error = 1; r = test_strdup_("error: no such child vehicle"); }
+    if (!r) { *is_error = 1; r = test_strdup_("error: no such child runner"); }
     return r;
 }
 
 /* Status-agnostic form for tests that only look at the text. */
-static inline char *test_run_child(ExecVehicle vehicle, const char *tool,
+static inline char *test_run_child(ExecRunner runner, const char *tool,
                                    const char *args_json,
                                    const FileReadCtx *fctx) {
-    return test_run_child_status(vehicle, tool, args_json, fctx, NULL);
+    return test_run_child_status(runner, tool, args_json, fctx, NULL);
 }
 
 static inline char *test_file_tool_run(const char *tool, const char *args_json,

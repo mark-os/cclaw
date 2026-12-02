@@ -169,7 +169,7 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
     if (argc < 1)
         return JS_ThrowTypeError(ctx, "http_request: url argument required");
     if (g_js_net_enforcer == NE_CODE && !g_js_proxy_sock)
-        return JS_ThrowTypeError(ctx, "http_request: this agent's containment"
+        return JS_ThrowTypeError(ctx, "http_request: this agent's sandbox"
                                  " allows no network");
 
     const char *url = JS_ToCString(ctx, argv[0]);
@@ -401,7 +401,7 @@ static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readFile: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    FILE *f = contain_path_check(path, 0) == 0 ? fopen(path, "rb") : NULL;
+    FILE *f = sandbox_path_check(path, 0) == 0 ? fopen(path, "rb") : NULL;
     if (!f) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
     JS_FreeCString(ctx, path);
 
@@ -433,7 +433,7 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
     const char *content = JS_ToCStringLen(ctx, &clen, argv[1]);
     if (!content) { JS_FreeCString(ctx, path); return JS_ThrowTypeError(ctx, "fs.writeFile: content must be a string"); }
 
-    FILE *f = contain_path_check(path, 1) == 0 ? fopen(path, "wb") : NULL;
+    FILE *f = sandbox_path_check(path, 1) == 0 ? fopen(path, "wb") : NULL;
     if (!f) { int e = errno; JS_FreeCString(ctx, path); JS_FreeCString(ctx, content); return fs_return(ctx, cb, JS_NULL, e); }
     JS_FreeCString(ctx, path);
     size_t written = fwrite(content, 1, clen, f);
@@ -463,7 +463,7 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readdir: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    DIR *d = contain_path_check(path, 0) == 0 ? opendir(path) : NULL;
+    DIR *d = sandbox_path_check(path, 0) == 0 ? opendir(path) : NULL;
     if (!d) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
     JS_FreeCString(ctx, path);
 
@@ -495,7 +495,7 @@ static JSValue js_fs_stat_impl(JSContext *ctx, int argc, JSValueConst *argv,
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
     struct stat st;
-    int rc = contain_path_check(path, 0) != 0 ? -1
+    int rc = sandbox_path_check(path, 0) != 0 ? -1
            : use_lstat ? lstat(path, &st) : stat(path, &st);
     if (rc != 0) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
     JS_FreeCString(ctx, path);
@@ -770,7 +770,7 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     if (code && code[0]) {
         eval_code = (char *)code;  /* borrowed */
     } else {
-        FILE *f = contain_path_check(filename, 0) == 0 ? fopen(filename, "r") : NULL;
+        FILE *f = sandbox_path_check(filename, 0) == 0 ? fopen(filename, "r") : NULL;
         if (!f) {
             size_t len = strlen(filename) + 32;
             char *r = malloc(len);

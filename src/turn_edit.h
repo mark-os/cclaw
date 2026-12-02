@@ -72,7 +72,7 @@ typedef struct {
  * never be started. Promote refuses less. */
 #define TURN_EDIT_INPUT_MIN_BYTES 1024
 
-/* The most max_bytes may be: the largest input the hook vehicle carries
+/* The most max_bytes may be: the largest input the hook runner carries
  * (RUNTOOL_ARG_FD_MAX; settle.c asserts they agree). Promote refuses more. */
 #define TURN_EDIT_INPUT_MAX_BYTES (16 * 1024 * 1024)
 

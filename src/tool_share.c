@@ -109,6 +109,6 @@ int tool_share_register(ToolRegistry *reg, ToolChannelSendCtx *ctx) {
         "picture in their chat, channel_send with file is the direct way. "
         "Anyone holding the link can read the file until it expires.",
         SHARE_PARAMS, tool_share_handler, ctx);
-    tools_set_recipe(reg, "share_file", (ToolRecipe){.vehicle = EXEC_INLINE});
+    tools_set_recipe(reg, "share_file", (ToolRecipe){.runner = EXEC_INLINE});
     return rc;
 }

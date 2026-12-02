@@ -1,10 +1,10 @@
-/* Containment `basic` on a host with no namespaces, through the real
- * --run-tool child: the capabilities are masked (CCLAW_CONTAIN_CAPS_MASK) to
+/* Sandbox `basic` on a host with no namespaces, through the real
+ * --run-tool child: the capabilities are masked (CCLAW_SANDBOX_CAPS_MASK) to
  * what such a host has, the parent plans with run_tool_req_init exactly as
  * dispatch does, and the child applies the plan. Twice: with the loopback
  * proxy alone (files 'confined' kept by the path check in cclaw's code,
  * FE_CODE, network by js's curl dialling the proxy, NE_CODE; the shell is
- * refused), and with Landlock and seccomp too (FE_LANDLOCK for every vehicle,
+ * refused), and with Landlock and seccomp too (FE_LANDLOCK for every runner,
  * NE_SECCOMP for the shell under network 'none'). What cannot be kept is
  * refused before any fork. The mock server is on loopback: no real network. */
 #define _GNU_SOURCE
@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include "contain.h"
+#include "sandbox.h"
 #include "mock_server.h"
 #include "test_run_tool_shell.h"
 
@@ -66,12 +66,12 @@ static void setup(void) {
     snprintf(p, sizeof(p), "%s/key_hard", ws);        assert(link(key, p) == 0);
 }
 
-static Containment named(const char *name) {
-    Containment c = { .known = 0 };
+static Sandbox named(const char *name) {
+    Sandbox c = { .known = 0 };
     snprintf(c.name, sizeof(c.name), "%s", name);
-    for (size_t i = 0; i < CONTAIN_SHIPPED_N; i++)
-        if (strcmp(CONTAIN_SHIPPED[i].name, name) == 0)
-            c.known = 1, c.lv = CONTAIN_SHIPPED[i].lv;
+    for (size_t i = 0; i < SANDBOX_SHIPPED_N; i++)
+        if (strcmp(SANDBOX_SHIPPED[i].name, name) == 0)
+            c.known = 1, c.lv = SANDBOX_SHIPPED[i].lv;
     static char *reads[1], *writes[1];
     reads[0] = granted;
     writes[0] = writable;
@@ -82,7 +82,7 @@ static Containment named(const char *name) {
 
 static char *file_call(const char *tool, const char *k1, const char *v1,
                        const char *k2, const char *v2, int *status) {
-    Containment c = named("basic");
+    Sandbox c = named("basic");
     RunToolReq req;
     char why[640];
     assert(run_tool_req_init(&req, EXEC_FILE, tool, &c, ws, NULL, db, why, sizeof(why)) == 0);
@@ -161,7 +161,7 @@ static void test_file_tools_confined(void) {
     assert(access(p, F_OK) != 0);
 }
 
-static char *js_call(const Containment *c, const char *code, const char **hosts,
+static char *js_call(const Sandbox *c, const char *code, const char **hosts,
                      size_t nhosts, char **out_hosts, int *status) {
     RunToolReq req;
     char why[640];
@@ -189,7 +189,7 @@ static void test_js_fs_confined(void) {
         " t(()=>fs.writeFile('%s/w.txt','x')), t(()=>fs.writeFile('%s/w.txt','x')),"
         " t(()=>fs.stat('%s').size)].join('|')",
         granted, key, other, state, writable, granted, db);
-    Containment c = named("basic");
+    Sandbox c = named("basic");
     int status = -1;
     char *r = js_call(&c, code, NULL, 0, NULL, &status);
     const char *want = "mine|granted|DENIED|DENIED|DENIED|DENIED|1|DENIED|DENIED";
@@ -213,7 +213,7 @@ static void test_js_http_through_proxy(void) {
         "var b=http_request('http://localhost:%d/v1/chat/completions');"
         "a.status+'|'+a.body+'|'+b.status+'|'+(b.denied?'denied':b.error)", port, port);
     const char *grant[] = { "127.0.0.1/32" };
-    Containment c = named("basic");
+    Sandbox c = named("basic");
     char *hosts = NULL;
     int status = -1;
     char *r = js_call(&c, code, grant, 1, &hosts, &status);
@@ -225,7 +225,7 @@ static void test_js_http_through_proxy(void) {
     free(r);
     free(hosts);
 
-    Containment off = { .name = "confined-offline", .known = 1,
+    Sandbox off = { .name = "confined-offline", .known = 1,
                         .lv = { FILES_CONFINED, NET_NONE, 0, 0 } };
     r = js_call(&off, code, grant, 1, NULL, &status);
     if (!strstr(r, "allows no network")) printf("    js none: %s\n", r);
@@ -235,11 +235,11 @@ static void test_js_http_through_proxy(void) {
 }
 
 /* What a bare host cannot keep is refused by the parent with the reason and
- * a containment that works — never planned weaker. */
+ * a sandbox that works — never planned weaker. */
 static void test_refused_not_weakened(void) {
     RunToolReq req;
     char why[640];
-    Containment basic = named("basic"), std = named("standard"), off = named("offline");
+    Sandbox basic = named("basic"), std = named("standard"), off = named("offline");
     assert(run_tool_req_init(&req, EXEC_SHELL, "shell_exec", &basic, ws, NULL, db,
                              why, sizeof(why)) != 0);
     assert(strstr(why, "'basic'") && strstr(why, "shell") && strstr(why, "'none'"));
@@ -256,14 +256,14 @@ static void test_refused_not_weakened(void) {
 static void test_firewalled_needs_notif(void) {
     RunToolReq req;
     char why[640];
-    Containment bf = named("basic-firewalled");
+    Sandbox bf = named("basic-firewalled");
     assert(run_tool_req_init(&req, EXEC_SHELL, "shell_exec", &bf, ws, NULL, db,
                              why, sizeof(why)) != 0);
     assert(strstr(why, "'basic-firewalled'") && strstr(why, "5.19") && strstr(why, "'basic'"));
 }
 
 /* A shell call planned from the row, as dispatch plans it. */
-static char *shell_call(const Containment *c, const char *cmd, FilesEnforcer fe,
+static char *shell_call(const Sandbox *c, const char *cmd, FilesEnforcer fe,
                         NetEnforcer ne, const char **hosts, size_t nhosts) {
     RunToolReq req;
     char why[640];
@@ -313,7 +313,7 @@ static void test_shell_landlock(void) {
         { "grep -c ^Name: /proc/self/status",             NULL,       "1\n" },
         { "ls / | grep -c ^usr$; echo a b | grep b | wc -l >/dev/null && echo PIPE", NULL, "PIPE" },
     };
-    Containment c = named("basic");
+    Sandbox c = named("basic");
     char testpid[16];
     snprintf(testpid, sizeof(testpid), "%d", (int)getpid());
     int bad = 0;
@@ -347,14 +347,14 @@ static void test_shell_seccomp_none(void) {
              "    try: socket.socket(f); r.append('open')\n"
              "    except OSError as e: r.append('errno%%d' %% e.errno)\n"
              "socket.socketpair(); print(' '.join(r) + ' pair')\nEOF\n%s s.py", py);
-    Containment off = { .name = "confined-none", .known = 1,
+    Sandbox off = { .name = "confined-none", .known = 1,
                         .lv = { FILES_CONFINED, NET_NONE, 0, 0 } };
     char *r = shell_call(&off, cmd, FE_LANDLOCK, NE_SECCOMP, NULL, 0);
     int ok = strstr(r, "errno13 errno13 errno13 errno13 pair") != NULL;
     if (!ok) printf("    none: %s\n", r);
     assert(ok);
     free(r);
-    Containment basic = named("basic");
+    Sandbox basic = named("basic");
     r = shell_call(&basic, cmd, FE_LANDLOCK, NE_ENV, NULL, 0);
     ok = strstr(r, "open open open ") != NULL;   /* inet, inet6, unix */
     if (!ok) printf("    basic: %s\n", r);
@@ -390,7 +390,7 @@ static void test_shell_netns_only(void) {
     snprintf(cmd, sizeof(cmd), "curl -s -m 5 --noproxy '' http://127.0.0.1:%d/v1/chat/completions; echo;"
              " curl -s -m 5 --noproxy '*' http://127.0.0.1:%d/v1/chat/completions || echo NO_ROUTE", port, port);
     const char *grant[] = { "127.0.0.1/32" };
-    Containment c = { .name = "open-firewalled", .known = 1, .lv = { FILES_OPEN, NET_FIREWALLED, 0, 0 } };
+    Sandbox c = { .name = "open-firewalled", .known = 1, .lv = { FILES_OPEN, NET_FIREWALLED, 0, 0 } };
     char *r = shell_call(&c, cmd, FE_NONE, NE_NETNS, grant, 1);
     int ok = strstr(r, "via-proxy") && strstr(r, "NO_ROUTE") && mock_server_request_count() == 1;
     if (!ok) printf("    netns: %s requests=%d\n", r, mock_server_request_count());
@@ -416,7 +416,7 @@ static void test_shell_advisory_deep_dir(void) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "curl -s -m 5 --noproxy '' http://127.0.0.1:%d/v1/chat/completions", port);
     const char *grant[] = { "127.0.0.1/32" };
-    Containment c = named("basic");
+    Sandbox c = named("basic");
     RunToolReq req;
     char why[640];
     assert(run_tool_req_init(&req, EXEC_SHELL, "shell_exec", &c, ws, NULL, db, why, sizeof(why)) == 0);
@@ -486,10 +486,10 @@ static void test_dns_stub_parser(void) {
         { lab64,    sizeof(lab64),    1, 0, 0 },
         { long_name, sizeof(long_name), 1, 0, 0 },
     };
-    static ContainDnsNames names;
+    static SandboxDnsNames names;
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         unsigned char out[512];
-        size_t n = contain_dns_reply(&names, t[i].p, t[i].n, out, sizeof(out));
+        size_t n = sandbox_dns_reply(&names, t[i].p, t[i].n, out, sizeof(out));
         int ok = t[i].rcode < 0 ? n == 0
             : n >= 12 && out[0] == 0x12 && out[1] == 0x34 && (out[2] & 0x80) &&
               (out[3] & 0x0f) == t[i].rcode && out[7] == t[i].an &&
@@ -518,7 +518,7 @@ static void host_ip(char *out, size_t cap) {
 }
 
 /* A shell call that must be planned transparent (the namespace) or not. */
-static char *shell_call_t(const Containment *c, const char *cmd, FilesEnforcer fe,
+static char *shell_call_t(const Sandbox *c, const char *cmd, FilesEnforcer fe,
                           NetEnforcer ne, int transparent, const char **hosts, size_t n) {
     RunToolReq req;
     char why[640];
@@ -584,7 +584,7 @@ static void test_shell_transparent(void) {
     snprintf(cmd, sizeof(cmd), "python3 get.py %d cclaw-mock.localhost cclaw-denied.localhost;"
              " curl -s -m 5 --noproxy '' http://127.0.0.1:%d/v1/chat/completions", port, port);
     const char *grant[] = { "cclaw-mock.localhost", "127.0.0.1/32" };
-    Containment c = named("standard");
+    Sandbox c = named("standard");
     char *r = shell_call_t(&c, cmd, FE_MOUNTNS, NE_NETNS, 1, grant, 2);
     int ok = strstr(r, "transparent-ok errno111") && strstr(r, "via-proxy") &&
              mock_server_request_count() == 2;
@@ -622,7 +622,7 @@ static void test_shell_notif_forced(void) {
              ip, port, ip, port, ip, port);
     snprintf(grant_ip, sizeof(grant_ip), "%s/32", ip);
     const char *grant[] = { grant_ip };
-    Containment c = named("basic-firewalled");
+    Sandbox c = named("basic-firewalled");
     char *r = shell_call_t(&c, cmd, FE_LANDLOCK, NE_NOTIF, 0, NULL, 0);
     int ok = strstr(r, "DIRECT_REFUSED") && !strstr(r, "direct-tunnelled") &&
              strstr(r, "open\nerrno13\nerrno13\nerrno1\n") && mock_server_request_count() == 0;
@@ -678,7 +678,8 @@ static void test_shell_notif_host(void) {
     unlink(link_p);
     assert(symlink(outside, link_p) == 0);
     snprintf(cmd, sizeof(cmd),
-             "python3 -c \"import socket\n"
+             "python3 -c \"import os, socket\n"
+             "shim = int(os.environ['HTTP_PROXY'].rsplit(':', 1)[1])\n"
              "def go(fam, addr):\n"
              "    try: socket.socket(fam).connect(addr); print('ok')\n"
              "    except OSError as e: print('errno%%d' %% e.errno)\n"
@@ -686,22 +687,57 @@ static void test_shell_notif_host(void) {
              "go(socket.AF_UNIX, '%s')\n"
              "go(socket.AF_UNIX, 'out_link')\n"
              "go(socket.AF_INET, ('127.0.0.1', %d))\n"
+             "go(socket.AF_INET6, ('::ffff:127.0.0.1', %d))\n"
+             "go(socket.AF_INET6, ('::ffff:127.0.0.1', shim))\n"
              "try: socket.socket().listen(); print('ok')\n"
-             "except OSError as e: print('errno%%d' %% e.errno)\"", outside, port);
-    Containment c = named("basic-firewalled");
+             "except OSError as e: print('errno%%d' %% e.errno)\"", outside, port, port);
+    Sandbox c = named("basic-firewalled");
     char *r = shell_call_t(&c, cmd, FE_LANDLOCK, NE_NOTIF, 0, NULL, 0);
-    int ok = strstr(r, "ok\nerrno13\nerrno13\nerrno111\nerrno13\n") != NULL;
+    int ok = strstr(r, "ok\nerrno13\nerrno13\nerrno111\nerrno111\nok\nerrno13\n") != NULL;
     if (!ok) printf("    firewalled: %s\n", r);
     assert(ok);
     free(r);
     c = named("basic");
     r = shell_call_t(&c, cmd, FE_LANDLOCK, NE_NOTIF, 0, NULL, 0);
-    ok = strstr(r, "ok\nok\nok\nok\nok\n") != NULL;
+    ok = strstr(r, "ok\nok\nok\nok\nok\nok\nok\n") != NULL;
     if (!ok) printf("    advisory: %s\n", r);
     assert(ok);
     free(r);
     close(a); close(b); close(t);
     unlink(in_ws); unlink(outside); unlink(link_p);
+}
+
+/* Under files 'open' with no namespaces (no Landlock domain), NE_NOTIF and
+ * NE_SECCOMP still refuse pidfd_getfd and ptrace so the child cannot steal
+ * the supervisor's listener fd or trace an unfiltered sibling/parent. */
+static void test_shell_notrace_open(void) {
+    if (access("/usr/bin/python3", X_OK) != 0) {
+        printf("    SKIP: needs /usr/bin/python3\n");
+        return;
+    }
+    const char *cmd =
+        "python3 -c \"import ctypes, os\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "pfd = libc.syscall(434, os.getpid(), 0)\n"
+        "fd = libc.syscall(438, pfd, 0, 0)\n"
+        "e1 = 0 if fd >= 0 else ctypes.get_errno()\n"
+        "r = libc.ptrace(0, 0, 0, 0)\n"
+        "e2 = 0 if r == 0 else ctypes.get_errno()\n"
+        "print('getfd=%d ptrace=%d' % (e1, e2))\"";
+    Sandbox notif = { .name = "open-firewalled", .known = 1,
+                          .lv = { FILES_OPEN, NET_FIREWALLED, 0, 0 } };
+    char *r = shell_call_t(&notif, cmd, FE_NONE, NE_NOTIF, 0, NULL, 0);
+    int ok = strstr(r, "getfd=1 ptrace=1") != NULL;
+    if (!ok) printf("    open+notif: %s\n", r);
+    assert(ok);
+    free(r);
+    Sandbox none = { .name = "open-none", .known = 1,
+                         .lv = { FILES_OPEN, NET_NONE, 0, 0 } };
+    r = shell_call_t(&none, cmd, FE_NONE, NE_SECCOMP, 0, NULL, 0);
+    ok = strstr(r, "getfd=1 ptrace=1") != NULL;
+    if (!ok) printf("    open+seccomp: %s\n", r);
+    assert(ok);
+    free(r);
 }
 
 /* The supervisor reads the address once and connects the socket itself, so
@@ -745,7 +781,7 @@ static void test_shell_notif_toctou(void) {
            getsockname(closed, (struct sockaddr *)&ca, &cl) == 0);
     close(closed);   /* nothing listens on that loopback port now */
     snprintf(cmd, sizeof(cmd), "./flip %d %s %d", ntohs(ca.sin_port), ip, ntohs(la.sin_port));
-    Containment c = named("basic-firewalled");
+    Sandbox c = named("basic-firewalled");
     char *r = shell_call_t(&c, cmd, FE_LANDLOCK, NE_NOTIF, 0, NULL, 0);
     int accepted = 0;
     while (accept(lis, NULL, NULL) >= 0) accepted++;
@@ -758,12 +794,12 @@ static void test_shell_notif_toctou(void) {
 
 int main(void) {
     TEST_INIT();
-    unsigned host = contain_caps(NULL, 0);
+    unsigned host = sandbox_caps(NULL, 0);
     setup();
 
     /* No namespaces, no Landlock: the path check, the shell refused. */
-    setenv("CCLAW_CONTAIN_CAPS_MASK", MASK_BARE, 1);
-    assert(!(contain_caps(NULL, 0) & (CONTAIN_CAP_MOUNTNS | CONTAIN_CAP_NETNS)));
+    setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_BARE, 1);
+    assert(!(sandbox_caps(NULL, 0) & (SANDBOX_CAP_MOUNTNS | SANDBOX_CAP_NETNS)));
     g_fe = FE_CODE;
     RUN(test_file_tools_confined);
     RUN(test_js_fs_confined);
@@ -771,11 +807,11 @@ int main(void) {
     RUN(test_refused_not_weakened);
 
     /* No namespaces, with Landlock and seccomp. */
-    if ((host & (CONTAIN_CAP_LANDLOCK | CONTAIN_CAP_SECCOMP)) !=
-        (CONTAIN_CAP_LANDLOCK | CONTAIN_CAP_SECCOMP)) {
+    if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=
+        (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) {
         printf("  SKIP: this kernel has no Landlock or no seccomp (caps %#x)\n", host);
     } else {
-        setenv("CCLAW_CONTAIN_CAPS_MASK", MASK_LANDLOCK, 1);
+        setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_LANDLOCK, 1);
         g_fe = FE_LANDLOCK;
         RUN(test_file_tools_confined);
         RUN(test_js_fs_confined);
@@ -788,26 +824,27 @@ int main(void) {
     }
 
     RUN(test_dns_stub_parser);
-    if (!(host & CONTAIN_CAP_NOTIF)) {
+    if (!(host & SANDBOX_CAP_NOTIF)) {
         printf("  SKIP: no seccomp user notification with pidfd_getfd here (kernel"
                " 5.19+; caps %#x)\n", host);
     } else {
-        if (host & CONTAIN_CAP_MOUNTNS) {
-            unsetenv("CCLAW_CONTAIN_CAPS_MASK");
+        if (host & SANDBOX_CAP_MOUNTNS) {
+            unsetenv("CCLAW_SANDBOX_CAPS_MASK");
             RUN(test_shell_transparent);
         } else {
             printf("  SKIP: no user namespaces, so no transparent namespace test\n");
         }
-        setenv("CCLAW_CONTAIN_CAPS_MASK", MASK_NOTIF, 1);
+        setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_NOTIF, 1);
         RUN(test_shell_notif_forced);
         RUN(test_shell_notif_host);
+        RUN(test_shell_notrace_open);
         RUN(test_shell_notif_toctou);
     }
 
-    if (!(host & CONTAIN_CAP_NETNS)) {
+    if (!(host & SANDBOX_CAP_NETNS)) {
         printf("  SKIP: no unprivileged network namespace here\n");
     } else {
-        setenv("CCLAW_CONTAIN_CAPS_MASK", "0x6", 1);
+        setenv("CCLAW_SANDBOX_CAPS_MASK", "0x6", 1);
         RUN(test_shell_netns_only);
     }
     char cmd[128];

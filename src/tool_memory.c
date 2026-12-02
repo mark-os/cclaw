@@ -425,7 +425,7 @@ int tool_memory_register(ToolRegistry *reg, ToolMemoryCtx *ctx) {
             return -1;
         /* All DB-only — fire-and-forget threads with their own db handle. */
         tools_set_recipe(reg, T[i].name,
-                         (ToolRecipe){.vehicle = EXEC_THREAD, .thread_run = T[i].run});
+                         (ToolRecipe){.runner = EXEC_THREAD, .thread_run = T[i].run});
     }
     return 0;
 }

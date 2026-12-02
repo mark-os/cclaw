@@ -32,7 +32,7 @@ Today, to use `gh` CLI the agent calls `shell_exec` with a raw command string:
 shell_exec({"command": "gh pr merge 123 --auto"})
 ```
 
-The only gating is the agent's containment and its host grants.
+The only gating is the agent's sandbox and its host grants.
 There's no way to say "allow pr list but deny pr merge" short of regexing the
 command string.
 
@@ -48,10 +48,10 @@ constructs and executes the shell command internally.
 
 ```
 LLM calls tool
-  → main process dispatches (EXEC_JS vehicle)
+  → main process dispatches (EXEC_JS runner)
   → secret interpolation in parent (pre-serialization)
   → serialize RunToolReq blob → fork+execve cclaw --run-tool
-  → broker: run_tool_verify_clean, parse blob, vehicle_descriptor(EXEC_JS)
+  → broker: run_tool_verify_clean, parse blob, runner_descriptor(EXEC_JS)
   → serve_network_child: proxy_bind, fork inner child
     → inner child: namespace sandbox, tool_js_child_run(q)
       → tool_js_eval_handler: QuickJS eval of handler file
@@ -64,7 +64,7 @@ LLM calls tool
 
 JS tools (both `js_eval` and JS-defined extension tools) run through the same
 `--run-tool` broker path as shell. The dispatch in `src/dispatch.c`
-routes via `te->recipe.vehicle == EXEC_JS`; `tool_js_child_run` (`src/tool_js.c`) is
+routes via `te->recipe.runner == EXEC_JS`; `tool_js_child_run` (`src/tool_js.c`) is
 the in-process leaf in the inner fork.
 
 ## Design
@@ -84,7 +84,7 @@ var result = cclaw.exec("gh pr list --json number,title", {
 
 **Implementation**: the JS child (already forked) fork+execs `/bin/sh -c`
 with the same namespace sandbox applied to normal shell_exec calls. The JS
-agent's containment determines the sandbox. The call is synchronous
+agent's sandbox setting. The call is synchronous
 (blocks the JS handler until the shell command completes or times out).
 
 This is NOT re-entrant into the agent — it's a direct fork+exec from the
@@ -521,7 +521,7 @@ to settle before `email` — or any send-capable tool — ships.
 
 - Add `cclaw_exec` native function to the JS tool child environment
 - Implementation: `fork()` + `exec("/bin/sh", "-c", cmd)` from the JS child
-- Apply same sandbox as shell_exec (inherit the agent's containment)
+- Apply same sandbox as shell_exec (inherit the agent's sandbox)
 - Timeout via alarm/waitpid
 - Return `{stdout, stderr, exit_code}` as JS object
 - Scope: only available in tool handler context (not js_eval, not channels)
@@ -564,14 +564,14 @@ host, a path, or a trust level. It is just files in the agent's own workspace.
 
 ## Security Considerations
 
-- `cclaw.exec` inherits the agent's containment — no privilege escalation
+- `cclaw.exec` inherits the agent's sandbox — no privilege escalation
 - Policy evaluation is in C, before JS runs — can't be bypassed from handler
 - **The forked child has no DB handle** — config rows are unreachable from a
   handler or `cclaw.exec`, so a JS tool cannot mutate capability/trust config
   (see "Config & Authority Boundary"). It can only create `resolve="rerun"`
   approvals, never `resolve="apply"`.
-- **Secret interpolation is wired for every child vehicle.**
-  `{{SECRET:name}}` resolution happens in the daemon parent's per-vehicle dispatch
+- **Secret interpolation is wired for every child runner.**
+  `{{SECRET:name}}` resolution happens in the daemon parent's per-runner dispatch
   path (`src/dispatch.c`) *before* the RunToolReq blob is serialized — shell
   interpolates `command`, js interpolates `arguments`. The interpolated
   values cross to the broker in the blob; the broker/child never holds the

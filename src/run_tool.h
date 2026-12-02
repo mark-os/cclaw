@@ -65,11 +65,11 @@
 
 /* Wire format: a flat little-endian binary frame, NOT JSON — both ends are
  * the same binary, so there is no escaping and no key/value scan. A 4-byte LE
- * body-length prefix is followed by a vehicle byte and the fields in ONE fixed
- * superset order known to both sides (write-all-always: fields a vehicle
- * doesn't use are NULL/0/empty). The vehicle byte is the ExecVehicle value
+ * body-length prefix is followed by a runner byte and the fields in ONE fixed
+ * superset order known to both sides (write-all-always: fields a runner
+ * doesn't use are NULL/0/empty). The runner byte is the ExecRunner value
  * (EXEC_FILE, EXEC_SHELL or EXEC_JS; the child refuses any other) and drives
- * *dispatch* (which VehicleDescriptor), not the wire layout. Primitives: u32 = 4-byte LE; str = u32 length + that many
+ * *dispatch* (which RunnerDescriptor), not the wire layout. Primitives: u32 = 4-byte LE; str = u32 length + that many
  * raw bytes (length 0 = NULL/absent). See run_tool.c for the canonical order. */
 
 /* A name/value secret for env injection (pre-filtered/resolved in parent).
@@ -83,17 +83,17 @@ typedef struct {
     const char *hosts;
 } RunToolSecret;
 
-/* Superset request — one struct for every child vehicle. Fields a vehicle
+/* Superset request — one struct for every child runner. Fields a runner
  * does not use are left zero/NULL. Secrets: pre-resolved by the daemon parent (the
  * broker/child never hold the master key); `command` already has {{SECRET}}
  * interpolated. Callers carrying secrets MUST explicit_bzero the blob after
  * write(fd3). */
 typedef struct {
-    ExecVehicle vehicle;          /* EXEC_FILE, EXEC_SHELL or EXEC_JS */
+    ExecRunner runner;            /* EXEC_FILE, EXEC_SHELL or EXEC_JS */
     const char *tool_name;
     /* The parent's plan for this child: levels, limits and the enforcer for
      * each (sandbox.h). The child applies exactly this. */
-    ContainPlan plan;
+    SandboxPlan plan;
     /* file/all. cwd_path: the CLI's CWD, sent only under files 'open'. */
     const char *workspace, *cwd_path;
     /* cclaw.db path — carried so the child can mask the key + ciphertext out
@@ -104,7 +104,7 @@ typedef struct {
     const char *tmp_dir;
     const char **read_paths;  size_t read_count;
     const char **write_paths; size_t write_count;
-    /* network vehicles (shell/js) */
+    /* network runners (shell/js) */
     const char *agent_dir;
     const char **host_rules;  size_t host_count;
     const char **deny_rules;  size_t deny_count;
@@ -114,7 +114,7 @@ typedef struct {
     int timeout;
     const RunToolSecret *secrets; size_t secret_count;
     /* Pre-extracted tool params (tool_args_extract in the parent) — the
-     * child never parses argument JSON. file/js vehicles. */
+     * child never parses argument JSON. file/js runners. */
     const ToolWireArg *params; size_t param_count;
     /* Parent-composed advice for the proxy-deny summary — set when the call's
      * egress was narrowed to its secrets' bound hosts, so a denial names the
@@ -136,9 +136,9 @@ typedef struct {
  * lifetime; never freed before _exit. This is the one type the per-tool child
  * leaves (tool_*_child_run / tool_shell_child_exec) consume. */
 typedef struct {
-    ExecVehicle vehicle;  /* as read off the wire: not yet checked */
+    ExecRunner runner;    /* as read off the wire: not yet checked */
     char *tool_name;
-    ContainPlan plan;     /* range-checked by the reader */
+    SandboxPlan plan;     /* range-checked by the reader */
     char *workspace, *cwd_path;
     char *db_path;
     char *tmp_dir;
@@ -170,20 +170,20 @@ const char *run_tool_param_json(const RunToolParsed *q, const char *key);
 /* Flattened string list (TOOL_ARG_LIST); NULL + *n=0 if absent. */
 char **run_tool_param_list(const RunToolParsed *q, const char *key, size_t *n);
 
-/* Zero req; plan the containment for this vehicle on this host (contain_plan
- * over contain_caps) and set vehicle/tool_name, the plan, the grant paths and
- * workspace/cwd_path. Returns -1 with `why` set when the containment cannot be
+/* Zero req; plan the sandbox for this runner on this host (sandbox_plan
+ * over sandbox_caps) and set runner/tool_name, the plan, the grant paths and
+ * workspace/cwd_path. Returns -1 with `why` set when the sandbox cannot be
  * kept here: the caller refuses the call before forking, with `why` as the
- * result. Callers set vehicle-specific fields (params, command, egress rules)
+ * result. Callers set runner-specific fields (params, command, egress rules)
  * after.
  *
  * db_path is a parameter rather than a field the caller may set afterwards
  * because forgetting it is silent and unsafe: sandbox_mask_state_files()
- * returns immediately on NULL, so a vehicle that omits it ships with the key
- * mask disabled. The file vehicle did exactly that. Pass the path (never the
+ * returns immediately on NULL, so a runner that omits it ships with the key
+ * mask disabled. The file runner did exactly that. Pass the path (never the
  * handle — the child does not open the DB); NULL only where there is no DB. */
-int run_tool_req_init(RunToolReq *req, ExecVehicle vehicle, const char *tool_name,
-                      const Containment *sb,
+int run_tool_req_init(RunToolReq *req, ExecRunner runner, const char *tool_name,
+                      const Sandbox *sb,
                       const char *workspace, const char *cwd_path,
                       const char *db_path, char *why, size_t why_cap);
 
@@ -193,8 +193,8 @@ int run_tool_req_init(RunToolReq *req, ExecVehicle vehicle, const char *tool_nam
 char *run_tool_serialize_request(const RunToolReq *req, size_t *out_len);
 
 /* Entry point for the re-exec'd `cclaw --run-tool` child.
- * Reads request from fd 3, decodes the vehicle into a VehicleDescriptor, sets
- * up the sandbox, runs the vehicle's run_fn, writes result to fd 3, _exit. Never returns
+ * Reads request from fd 3, decodes the runner into a RunnerDescriptor, sets
+ * up the sandbox, runs the runner's run_fn, writes result to fd 3, _exit. Never returns
  * on success. */
 int run_tool_main(void);
 

@@ -3,7 +3,7 @@
  *
  * This guards a regression that was live and silent: the broker used to set
  * cfg->db_path = NULL ("no DB in this process"), which made the mask a no-op
- * under every containment. Nothing caught it, because with no grant the key is
+ * under every sandbox. Nothing caught it, because with no grant the key is
  * already invisible by omission — the sandbox simply never mounts ~/.cclaw.
  * So the test that matters is the *granted* case: mount the directory, then
  * prove the key still reads empty.
@@ -90,7 +90,7 @@ static void test_directory_grant_masks_both(void) {
 /* Naming the DB file exactly does NOT unmask it. Such a grant is refused at
  * grant time (grant_path_hits_db), so it should never reach a mount plan at
  * all — this asserts the second layer: even if one is fabricated, the child
- * still sees nothing. The DB is the policy store for the containment
+ * still sees nothing. The DB is the policy store for the sandbox
  * mechanism; reading it is reconnaissance and writing it is escalation. */
 static void test_exact_db_grant_still_masked(void) {
     setup();
@@ -119,7 +119,7 @@ static void test_exact_key_grant_still_masked(void) {
  * covered it: every assertion above drives the shell.
  *
  * Scope, honestly: this builds the request itself, so it proves the *broker*
- * masks for the file vehicle. It cannot catch a dispatch in main.c that fails
+ * masks for the file runner. It cannot catch a dispatch in main.c that fails
  * to put db_path on the wire — which is exactly how the file tools shipped
  * unmasked. That gap is closed by making db_path a required parameter of
  * run_tool_req_init() rather than a field a caller may forget, so the
@@ -134,7 +134,7 @@ static char *file_read_via_broker(const char *path, const char *grant_path) {
                         .value = (char *)path };
     const char *reads[] = { grant_path };
     RunToolReq req = {
-        .vehicle = EXEC_FILE, .tool_name = "file_read",
+        .runner = EXEC_FILE, .tool_name = "file_read",
         .plan = TEST_PLAN_OFFLINE,
         .workspace = WS, .db_path = DB, .agent_dir = WS,
         .read_paths = reads, .read_count = 1,

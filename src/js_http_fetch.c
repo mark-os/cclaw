@@ -32,7 +32,7 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
     if (save_to) {
         if (max_bytes == 0) max_bytes = JS_HTTP_SAVE_MAX_DEFAULT;
         if (max_bytes > JS_HTTP_SAVE_MAX_CEILING) max_bytes = JS_HTTP_SAVE_MAX_CEILING;
-        sink = contain_path_check(save_to, 1) == 0 ? fopen(save_to, "wb") : NULL;
+        sink = sandbox_path_check(save_to, 1) == 0 ? fopen(save_to, "wb") : NULL;
         if (!sink) {
             char msg[384];
             snprintf(msg, sizeof(msg), "save_to: cannot create %.200s: %s",

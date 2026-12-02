@@ -33,7 +33,7 @@ void agent_caps_free(AgentCaps *caps);
  * child? True when it names the DB file, one of its -wal/-shm siblings, the
  * .cclaw_key beside it, or any directory containing it.
  *
- * The DB is the policy store for the mechanism doing the containment, so it is
+ * The DB is the policy store for the sandbox itself, so it is
  * masked unconditionally inside the sandbox and no grant may unmask it. The
  * check lives at *grant* time so the refusal is loud: an approved grant that
  * silently does nothing at mount is the failure class we are avoiding. Agent

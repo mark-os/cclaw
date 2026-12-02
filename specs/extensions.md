@@ -300,7 +300,7 @@ grants inside the install transaction (the promote approval enumerated them);
 ## Tool Handler Contract
 
 A tool handler is a JS file. It runs in a **forked, sandboxed child** (`cclaw
---run-tool`, the js vehicle) — one fork+exec per call, no shared process state. The child wraps the
+--run-tool`, the js runner) — one fork+exec per call, no shared process state. The child wraps the
 handler file as a **function body** with the call's `args` (a parsed object) in
 scope — roughly `(function(args){ <file> })(args)` — so the handler must `return`
 its result (a bare trailing expression evaluates to `undefined`). The returned
@@ -346,7 +346,7 @@ way the value is never visible to the model or written to disk.
 ## Hooks
 
 A hook is a `.qjs` handler the runtime forks when an event happens, through
-the same vehicle as a scheduled script: the agent's containment, its
+the same runner as a scheduled script: the agent's sandbox, its
 granted secrets, `LLM()` bridged under the source `hook:<extension>`, and
 `getConfig()` reading the extension's own settings. Four events fire:
 
@@ -548,7 +548,7 @@ something a promote or fork can trigger.
   Both are rendered per tool, and the whole summary is clipped once at ~4KB —
   a summary an approver cannot finish is not surfacing.
 - **Trust level unchanged.** Extension tools run at the same sandbox trust as the
-  agent's other tools (`agents.containment`); they get no extra privilege. Per-tool
+  agent's other tools (`agents.sandbox`); they get no extra privilege. Per-tool
   `policy` and `grants` gate *callability* — a statically-declared tool can still be
   approval-gated or denied. Conditional availability is a policy concern, not a
   registration-time concern.

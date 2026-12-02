@@ -20,7 +20,7 @@
 #include "wake.h"
 
 _Static_assert(TURN_EDIT_INPUT_MAX_BYTES == RUNTOOL_ARG_FD_MAX,
-               "the largest input a hook may ask for is one the hook vehicle carries");
+               "the largest input a hook may ask for is one the hook runner carries");
 
 static int is_stop_event(const char *event) {
     return strcmp(event, HOOK_EVENT_STOP) == 0 ||

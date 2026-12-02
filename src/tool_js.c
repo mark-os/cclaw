@@ -30,7 +30,7 @@ static const char *JSEVAL_PARAMS_JSON =
 /* js_eval is an EXEC_JS tool: the daemon dispatch builds a blob and the
  * --run-tool broker evals it in-process via qjs_eval_run inside the sandbox.
  * This handler is therefore NOT the production execution path — the dispatcher
- * never calls it for a child vehicle. It remains as (a) the identity
+ * never calls it for a child runner. It remains as (a) the identity
  * marker js_tool_resolve_request keys on and (b) an uncontained, in-process
  * evaluator for unit tests. No fork, no re-exec — the fork-bomb hazard is gone. */
 /* js_eval is an EXEC_JS tool: the daemon dispatch ships pre-extracted params
@@ -96,7 +96,7 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           JSEVAL_PARAMS_JSON, tool_js_eval_handler, ctx);
     if (rc == 0)  /* sandboxed broker; qjs runs in-process, egress via proxy */
         tools_set_recipe(reg, "js_eval",
-                         (ToolRecipe){.vehicle = EXEC_JS,
+                         (ToolRecipe){.runner = EXEC_JS,
                                       .needs_interp = 1, .droppable = 1});
     return rc;
 }
@@ -139,7 +139,7 @@ int js_tool_register_ext(ToolRegistry *reg, const char *name,
         existing->parameters_json = parameters_json ? strdup(parameters_json) : NULL;
         existing->policy_json = policy_json ? strdup(policy_json) : NULL;
         existing->handler = js_defined_tool_handler;
-        existing->recipe = (ToolRecipe){.vehicle = EXEC_JS};
+        existing->recipe = (ToolRecipe){.runner = EXEC_JS};
         return 0;
     }
     JsToolData *td = malloc(sizeof(JsToolData));
@@ -154,7 +154,7 @@ int js_tool_register_ext(ToolRegistry *reg, const char *name,
         if (e) {
             e->free_fn = js_tool_data_free;
             e->policy_json = policy_json ? strdup(policy_json) : NULL;
-            e->recipe = (ToolRecipe){.vehicle = EXEC_JS};
+            e->recipe = (ToolRecipe){.runner = EXEC_JS};
         }
     }
     return rc;

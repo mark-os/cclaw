@@ -361,16 +361,17 @@ sqlite3 *db_open(const char *path) {
     return db;
 }
 
-/* The shipped containments are restored to their shipped levels, unlike the
- * seed catalog (db_seed_defaults), whose existing rows win: a containment is a promise the code makes, so an edited
- * `standard` would make every agent on it something other than what the
- * docs say. An operator who wants other levels adds a row of their own. */
-static int db_seed_containments(sqlite3 *db) {
+/* The shipped sandboxes are restored to their shipped levels, unlike the
+ * seed catalog (db_seed_defaults), whose existing rows win: a sandbox is a
+ * promise the code makes, so an edited `standard` would make every agent on it
+ * something other than what the docs say. An operator who wants other levels
+ * adds a row of their own. */
+static int db_seed_sandboxes(sqlite3 *db) {
     int rc = 0;
-    for (size_t i = 0; i < CONTAIN_SHIPPED_N && rc == 0; i++) {
-        const ContainRow *r = &CONTAIN_SHIPPED[i];
+    for (size_t i = 0; i < SANDBOX_SHIPPED_N && rc == 0; i++) {
+        const SandboxRow *r = &SANDBOX_SHIPPED[i];
         char *sql = sqlite3_mprintf(
-            "INSERT INTO containments VALUES(%Q, %Q, %Q, %d, %d) ON CONFLICT(name)"
+            "INSERT INTO sandboxes VALUES(%Q, %Q, %Q, %d, %d) ON CONFLICT(name)"
             " DO UPDATE SET files=excluded.files, network=excluded.network,"
             " nproc=excluded.nproc, cpu_sec=excluded.cpu_sec WHERE files IS NOT"
             " excluded.files OR network IS NOT excluded.network OR nproc IS NOT"
@@ -378,7 +379,7 @@ static int db_seed_containments(sqlite3 *db) {
             files_level_name(r->lv.files), net_level_name(r->lv.net),
             r->lv.nproc, r->lv.cpu_sec);
         rc = sql && sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
-        if (rc) LOG_ERROR_("db_seed_containments failed err=%s", sqlite3_errmsg(db));
+        if (rc) LOG_ERROR_("db_seed_sandboxes failed err=%s", sqlite3_errmsg(db));
         sqlite3_free(sql);
     }
     return rc;
@@ -399,9 +400,9 @@ int db_ensure_schema(sqlite3 *db) {
      * match, so this costs a few sqlite_master reads per start. */
     if (change_log_sync(db) != 0) return -1;
 
-    /* The shipped containments are code, not catalog: every DB has them, as
+    /* The shipped sandboxes are code, not catalog: every DB has them, as
      * shipped, from the moment its schema does. */
-    if (db_seed_containments(db) != 0) return -1;
+    if (db_seed_sandboxes(db) != 0) return -1;
 
     /* Stamp the schema generation. Only reached for a fresh or already-current
      * DB — db_schema_compat() refuses stale ones before we get here. */
@@ -423,13 +424,15 @@ int db_ensure_schema(sqlite3 *db) {
  * v0.8.0, which patches it to v70, then update again. Append the next patch
  * above the terminator; version 0 ends the list. */
 static const struct { int version; const char *sql; int (*fn)(sqlite3 *); } schema_patches[] = {
-    /* v71: the per-agent setting is `containment`, valued none | standard |
-     * offline (was sandbox_profile: host | standard | restricted). Values
+    /* v71: a sandbox is a row of levels (files, network) and limits in the
+     * `sandboxes` table, and agents.sandbox names one (was sandbox_profile:
+     * host | standard | restricted -> none | standard | offline). Values
      * first, so the log trigger records the rewrite under the column's name
      * at the time; the rename then carries the generated change_log triggers
      * along, and change_log_sync regenerates them from the column list. Past
      * change_log rows keep the old key: the log is append-only and records
-     * what was true then.
+     * what was true then. The shipped rows are written by db_ensure_schema,
+     * which startup runs right after the patches.
      * A create_agent/update_agent call still waiting for a human carries the
      * old key, which apply would ignore (create) or refuse (update): give it
      * a past deadline, so the next sweep expires it the normal way — nothing
@@ -438,18 +441,12 @@ static const struct { int version; const char *sql; int (*fn)(sqlite3 *); } sche
     { 71,
       "UPDATE agents SET sandbox_profile='none' WHERE sandbox_profile='host';"
       "UPDATE agents SET sandbox_profile='offline' WHERE sandbox_profile='restricted';"
-      "ALTER TABLE agents RENAME COLUMN sandbox_profile TO containment;"
+      "ALTER TABLE agents RENAME COLUMN sandbox_profile TO sandbox;"
       "UPDATE approvals SET expires_at = unixepoch() - 1"
       " WHERE state='pending' AND tool_name IN ('create_agent','update_agent')"
       "   AND json_valid(args_json)"
-      "   AND json_type(args_json,'$.sandbox_profile') IS NOT NULL;",
-      NULL },
-    /* v72: a containment is a row of levels (files, network) and limits, and
-     * agents.containment names one. The shipped rows are written by
-     * db_ensure_schema, which startup runs right after the patches. agents keeps its column unchanged: the name is looked up,
-     * not a foreign key, since adding one would mean rebuilding agents. */
-    { 72,
-      "CREATE TABLE IF NOT EXISTS containments ("
+      "   AND json_type(args_json,'$.sandbox_profile') IS NOT NULL;"
+      "CREATE TABLE IF NOT EXISTS sandboxes ("
       "  name TEXT PRIMARY KEY,"
       "  files TEXT NOT NULL CHECK (files IN ('private','confined','open')),"
       "  network TEXT NOT NULL CHECK (network IN ('none','firewalled','advisory','direct')),"

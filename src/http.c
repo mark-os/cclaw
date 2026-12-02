@@ -141,26 +141,55 @@ static int http_debug_cb(CURL *handle, curl_infotype type, char *data,
  * proxy for each tunnel with CONNECT. The proxy address it is given is a
  * numeric placeholder never dialled, so nothing is resolved here: the proxy
  * resolves, filters and dials. A path past sun_path goes through a
- * descriptor for its directory (/proc/self/fd), as proxy_bind binds it. */
+ * descriptor for its directory (/proc/self/fd), as proxy_bind binds it.
+ *
+ * libcurl 7.88.0/7.88.1 (Debian 12 Bookworm) has an upstream regression
+ * (curl#10557) where CURL_SOCKOPT_ALREADY_CONNECTED is ignored and libcurl
+ * calls connect() on `address` anyway; for 7.88.x only, fill `address`
+ * (Curl_sockaddr_ex, backed by sockaddr_un) and let libcurl call connect(). */
+typedef struct {
+    const char *path;
+    int dirfd;
+    int curl_788;
+} ProxyUnixCtx;
+
+static int proxy_unix_addr(ProxyUnixCtx *ctx, struct sockaddr_un *a) {
+    memset(a, 0, sizeof(*a));
+    a->sun_family = AF_UNIX;
+    if (strlen(ctx->path) < sizeof(a->sun_path)) {
+        memcpy(a->sun_path, ctx->path, strlen(ctx->path) + 1);
+        return 0;
+    }
+    const char *sl = strrchr(ctx->path, '/');
+    if (!sl) return -1;
+    if (ctx->dirfd < 0) {
+        char dir[PATH_MAX];
+        if (snprintf(dir, sizeof(dir), "%.*s", (int)(sl - ctx->path), ctx->path) >= (int)sizeof(dir))
+            return -1;
+        ctx->dirfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (ctx->dirfd < 0) return -1;
+    }
+    snprintf(a->sun_path, sizeof(a->sun_path), "/proc/self/fd/%d/%s", ctx->dirfd, sl + 1);
+    return 0;
+}
+
 static curl_socket_t proxy_unix_open(void *clientp, curlsocktype purpose,
                                      struct curl_sockaddr *address) {
-    (void)purpose; (void)address;
-    const char *path = clientp;
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int dirfd = -1;
-    if (strlen(path) < sizeof(a.sun_path)) {
-        memcpy(a.sun_path, path, strlen(path) + 1);
-    } else {
-        char dir[PATH_MAX];
-        const char *sl = strrchr(path, '/');
-        if (!sl || snprintf(dir, sizeof(dir), "%.*s", (int)(sl - path), path) >= (int)sizeof(dir) ||
-            (dirfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0)
-            return CURL_SOCKET_BAD;
-        snprintf(a.sun_path, sizeof(a.sun_path), "/proc/self/fd/%d/%s", dirfd, sl + 1);
-    }
+    (void)purpose;
+    ProxyUnixCtx *ctx = clientp;
+    struct sockaddr_un a;
+    if (proxy_unix_addr(ctx, &a) != 0) return CURL_SOCKET_BAD;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); fd = -1; }
-    if (dirfd >= 0) close(dirfd);
+    if (fd < 0) return CURL_SOCKET_BAD;
+    if (ctx->curl_788) {
+        address->family = AF_UNIX;
+        address->socktype = SOCK_STREAM;
+        address->protocol = 0;
+        address->addrlen = (unsigned int)sizeof(a);
+        memcpy(&address->addr, &a, sizeof(a));
+        return fd;
+    }
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); fd = -1; }
     return fd >= 0 ? fd : CURL_SOCKET_BAD;
 }
 
@@ -249,13 +278,17 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
      * cannot expand past the caller's cap. */
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
+    ProxyUnixCtx pctx = { .path = opts->proxy_unix, .dirfd = -1, .curl_788 = 0 };
     if (opts->proxy_unix) {
+        const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+        pctx.curl_788 = vi && vi->version_num >= 0x075800 && vi->version_num < 0x080000;
         curl_easy_setopt(curl, CURLOPT_PROXY, "http://127.0.0.1:9");
         curl_easy_setopt(curl, CURLOPT_HTTPPROXYTUNNEL, 1L);
         curl_easy_setopt(curl, CURLOPT_NOPROXY, "");
         curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, proxy_unix_open);
-        curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, (void *)opts->proxy_unix);
-        curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, proxy_unix_connected);
+        curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &pctx);
+        if (!pctx.curl_788)
+            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, proxy_unix_connected);
     }
 
     /* User agent */
@@ -278,6 +311,7 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
     }
 
     CURLcode rc = curl_easy_perform(curl);
+    if (pctx.dirfd >= 0) close(pctx.dirfd);
 
     /* A write callback that hit the response cap aborts with WRITE_ERROR by
      * design (ctx.truncated distinguishes it from a genuine write/OOM error);

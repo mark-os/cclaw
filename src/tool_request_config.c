@@ -134,7 +134,7 @@ GRANT_KINDS[] = {
  * already holds needs nobody's permission, and making it wait behind an
  * approval would mean the safest possible request is also the slowest.
  * Reach is bounded to the four grant kinds by construction: this path only
- * ever DELETEs from `grants`, so the agent's containment and every
+ * ever DELETEs from `grants`, so the agent's sandbox and every
  * system-wide section are structurally out of its reach. */
 
 /* Validate $.grants.remove and DELETE the named rows. On success *receipt_out
@@ -155,7 +155,7 @@ static char *grants_remove_apply(sqlite3 *db, const char *agent,
     if (bad) {
         char *m = errf("error: unknown grants.remove kind '%s' (use tools, "
                        "hosts, read_paths, write_paths, secrets) — removal touches "
-                       "grants only, never containment or system config",
+                       "grants only, never sandbox or system config",
                        bad);
         free(bad);
         return m;
@@ -295,7 +295,7 @@ static char *validate_grants(sqlite3 *db, const char *changes) {
         return m;
     }
     /* cclaw.db is never reachable from inside the sandbox — it is the policy
-     * store for the containment mechanism itself. Refuse here, at request
+     * store for the sandbox itself. Refuse here, at request
      * time, so the agent gets the reason; agent_config_grant refuses again at
      * insert as the structural backstop. */
     sqlite3_stmt *ps;
@@ -2058,7 +2058,7 @@ int tool_request_config_register(ToolRegistry *reg, RequestConfigCtx *ctx) {
         PARAMS_JSON, handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "request_config",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       .null_kind = NULL_PARK});
     return rc;
 }

@@ -68,7 +68,7 @@ static char *run_tool_request(const char *tool_name, const char *arguments) {
 
     size_t blob_len = 0;
     RunToolReq req = {
-        .vehicle = EXEC_FILE,
+        .runner = EXEC_FILE,
         .tool_name = tool_name,
         .params = wa, .param_count = wn,
         .workspace = workspace, .plan = TEST_PLAN_OFFLINE,

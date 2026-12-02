@@ -7,7 +7,7 @@ Two ways to build cclaw, on purpose:
 | libc | host's, dynamic | musl, static |
 | libcurl + TLS + gzip | system `libcurl.so` | pinned curl + mbedTLS + zlib, linked in |
 | Runs on | the machine that built it | any Linux kernel of that architecture |
-| Used by | developers, `make test`, CI `test`/`compat`/`no-containment` jobs | CI `release-build`, GitHub releases, `cclaw update` |
+| Used by | developers, `make test`, CI `test`/`compat`/`no-sandbox` jobs | CI `release-build`, GitHub releases, `cclaw update` |
 
 A release binary asks the host for nothing but kernel syscalls and a CA
 bundle. There is no glibc floor and no "which libcurl does this distro ship":

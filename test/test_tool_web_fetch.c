@@ -27,7 +27,7 @@ static char *run_web_fetch(const char *args, char **rules, size_t n, int sandbox
     };
     RunToolParsed q;
     memset(&q, 0, sizeof(q));
-    q.vehicle = EXEC_JS;
+    q.runner = EXEC_JS;
     q.tool_name = "web_fetch";
     q.params = p;
     q.param_count = 2;

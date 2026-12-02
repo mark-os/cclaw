@@ -41,7 +41,7 @@ cclaw sqlite3 ~/.cclaw/cclaw.db \
 
 There is no per-agent key/value table. Per-agent state lives in:
 
-- **`agents` table columns** — `containment` (`none`,
+- **`agents` table columns** — `sandbox` (`none`,
   `standard`, `offline`), system prompt, `max_iterations`,
   `max_output_tokens`, `shell_timeout`, `shell_path` (interpreter for
   `shell_exec`'s `-c`; NULL = `/bin/sh`; the `CCLAW_SHELL_PATH` env var
@@ -54,7 +54,7 @@ There is no per-agent key/value table. Per-agent state lives in:
 - **`agent_extensions` rows** — which extensions are attached (attaching
   never grants authority; grants stay per-tool, per-agent).
 
-See [specs/trust.md](../specs/trust.md) for the containment/authority model
+See [specs/trust.md](../specs/trust.md) for the sandbox/authority model
 and [specs/schema.md](../specs/schema.md) for the tables.
 
 ## Providers

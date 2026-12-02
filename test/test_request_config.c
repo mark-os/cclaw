@@ -173,7 +173,7 @@ static void test_refusals(void) {
          * nothing like it registered gets no invented suggestion */
         {AGM("\"deepseek/deepseek-v4.1-flash\""), DS, NULL},
         {AGM("\"ghost\""), "unknown model 'ghost'", "Did you mean"},
-        {"{\"changes\":{\"agent\":{\"containment\":\"none\"}}}", "unknown agent key", NULL},
+        {"{\"changes\":{\"agent\":{\"sandbox\":\"none\"}}}", "unknown agent key", NULL},
         {"{\"changes\":{\"agent\":{\"max_iterations\":0}}}", "positive integer", NULL},
         /* agent.models entries */
         {DSM("\"effort\":\"max\""), "effort 'max'", NULL},
@@ -677,10 +677,10 @@ static void test_grants_remove(void) {
     assert(test_qi(f.db, "SELECT COUNT(*) FROM approvals") == 0);
     assert(test_qi(f.db, HAS_SHELL) == 1);
 
-    /* Unknown kind refuses — and cannot reach containment settings. */
+    /* Unknown kind refuses — and cannot reach sandbox settings. */
     r = call(&f, "rm2",
-        "{\"changes\":{\"grants\":{\"remove\":{\"containment\":[\"none\"]}}}}");
-    assert(r != NULL && strstr(r, "containment") && strstr(r, "error"));
+        "{\"changes\":{\"grants\":{\"remove\":{\"sandbox\":[\"none\"]}}}}");
+    assert(r != NULL && strstr(r, "sandbox") && strstr(r, "error"));
     free(r);
 
     /* A value that is not a live grant refuses, naming it. */

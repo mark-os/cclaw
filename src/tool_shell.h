@@ -1,7 +1,7 @@
 #ifndef CCLAW_TOOL_SHELL_H
 #define CCLAW_TOOL_SHELL_H
 
-/* The shell_exec tool (EXEC_SHELL vehicle): runs a command in the namespace
+/* The shell_exec tool (EXEC_SHELL runner): runs a command in the namespace
  * sandbox via the --run-tool broker, with secret injection and the
  * transparent credential proxy for egress.
  */
@@ -25,7 +25,7 @@ typedef struct {
     size_t allowed_host_count;
     ShellSecret *secrets;   /* array of secrets to inject + mask */
     size_t secret_count;
-    Containment sb;         /* trust-derived policy + grant paths */
+    Sandbox sb;             /* the agent's sandbox + grant paths */
 } ShellConfig;
 
 /* Register shell_exec tool into registry.

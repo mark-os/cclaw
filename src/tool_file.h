@@ -5,12 +5,12 @@
 #include "sandbox.h"
 #include "run_tool.h"
 
-/* Context for file tools — workspace + trust-derived containment. */
+/* Context for file tools — workspace + agent sandbox. */
 typedef struct {
     const char *workspace;
     const char *cwd_path;       /* CWD rw mount (CLI mode, NULL in daemon) */
     const char *db_path;        /* cclaw.db path for masking */
-    Containment sb;             /* the agent's containment + grant paths */
+    Sandbox sb;                 /* the agent's sandbox + grant paths */
     FilesEnforcer fe;           /* child side: the plan's files enforcer */
 } FileReadCtx;
 

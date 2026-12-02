@@ -22,7 +22,7 @@ static const char *CREATE_AGENT_PARAMS =
     "\"description\":{\"type\":\"string\",\"description\":\"One-line hint: when to delegate to this agent\"},"
     "\"system_prompt\":{\"type\":\"string\",\"description\":\"The agent's role and persona. The built-in operating rules (tools, secrets, escalation) are added above it for every agent — do not repeat them\"},"
     "\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Routing order: registered model ids, first is primary (omit to inherit your own list)\"},"
-    "\"containment\":{\"type\":\"string\",\"description\":\"How the agent's tool calls are contained: a row of the containments table (shipped: standard, offline, basic-firewalled, basic, none); no looser than yours in any column\"},"
+    "\"sandbox\":{\"type\":\"string\",\"description\":\"How the agent's tool calls are sandboxed: a row of the sandboxes table (shipped: standard, offline, basic-firewalled, basic, none); no looser than yours in any column\"},"
     "\"grants\":{\"type\":\"object\",\"properties\":{"
       "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
       "\"hosts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
@@ -75,7 +75,7 @@ static const char *UPDATE_AGENT_PARAMS =
     "\"description\":{\"type\":\"string\"},"
     "\"system_prompt\":{\"type\":\"string\",\"description\":\"Replacement role/persona text (full text, not a diff); the built-in operating rules are not part of it\"},"
     "\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Replacement routing order: registered model ids within your own list, first is primary\"},"
-    "\"containment\":{\"type\":\"string\",\"description\":\"A row of the containments table; no looser than yours in any column\"},"
+    "\"sandbox\":{\"type\":\"string\",\"description\":\"A row of the sandboxes table; no looser than yours in any column\"},"
     "\"grants\":{\"type\":\"object\",\"properties\":{"
       "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
       "\"hosts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
@@ -121,15 +121,15 @@ int tool_update_agent_register(ToolRegistry *reg, ToolBootstrapCtx *ctx) {
     int rc = tools_register(reg, "update_agent",
                           "Propose changes to an existing agent — yourself, or one you "
                           "created (requires human approval). Overlays the fields you set "
-                          "(description, system_prompt, models, containment, "
+                          "(description, system_prompt, models, sandbox, "
                           "max_iterations, shell_timeout) and ADDS grants; absent fields "
                           "keep their value, grants are never removed. Capped by your own "
-                          "containment and grants, like create_agent.",
+                          "sandbox and grants, like create_agent.",
                           UPDATE_AGENT_PARAMS,
                           tool_update_agent_handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "update_agent",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       .null_kind = NULL_PARK});
     return rc;
 }
@@ -138,13 +138,13 @@ int tool_create_agent_register(ToolRegistry *reg, ToolBootstrapCtx *ctx) {
     int rc = tools_register(reg, "create_agent",
                           "Propose creation of a named agent (requires human approval). "
                           "Takes an agent definition: description, system_prompt, models, "
-                          "containment, grants, extensions, memory_blocks, or clone_from. "
-                          "The new agent is capped by your own containment and grants.",
+                          "sandbox, grants, extensions, memory_blocks, or clone_from. "
+                          "The new agent is capped by your own sandbox and grants.",
                           CREATE_AGENT_PARAMS,
                           tool_create_agent_handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "create_agent",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       .null_kind = NULL_PARK});
     return rc;
 }
@@ -231,7 +231,7 @@ int tool_install_update_register(ToolRegistry *reg, ToolBootstrapCtx *ctx) {
                           tool_install_update_handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "install_update",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       .null_kind = NULL_PARK});
     return rc;
 }
@@ -312,7 +312,7 @@ int tool_install_service_register(ToolRegistry *reg, ToolBootstrapCtx *ctx) {
                           tool_install_service_handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "install_service",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       .null_kind = NULL_PARK});
     return rc;
 }

@@ -408,7 +408,7 @@ static char *unknown_secret_name(const char *args,
 
 /* First secret the call references that exists (in `all`) but is not granted
  * to the agent (absent from `granted`), or NULL. Two ways to reference one:
- * a {{SECRET:NAME}} placeholder, and — on the shell vehicle, where the
+ * a {{SECRET:NAME}} placeholder, and — on the shell runner, where the
  * child's environment carries it — a $CCLAW_SECRET_NAME variable. Caller
  * frees. */
 static char *ungranted_secret_ref(const char *args, int is_shell,
@@ -701,12 +701,12 @@ static int dispatch_gate(int64_t session_id, const char *agent_name,
         /* Using a secret is a grant (specs/security.md): a call that names a
          * secret this agent does not hold is refused here, before anything
          * can park — the agent asks for the grant like any other. Only on
-         * the vehicles that would resolve it (the same rule as the
+         * the runners that would resolve it (the same rule as the
          * unknown-name check below): a file_write may carry a placeholder as
          * text. */
-        if (te->recipe.needs_interp || vehicle_has_network(te->recipe.vehicle)) {
+        if (te->recipe.needs_interp || runner_has_network(te->recipe.runner)) {
             char *ng = ungranted_secret_ref(tc->arguments,
-                                            te->recipe.vehicle == EXEC_SHELL,
+                                            te->recipe.runner == EXEC_SHELL,
                                             secrets, secret_count, all, all_n);
             if (ng) {
                 char err[512];
@@ -725,7 +725,7 @@ static int dispatch_gate(int64_t session_id, const char *agent_name,
          * approval class — the gate denies with attribution and the agent
          * requests the binding via request_config (secret_bindings), the
          * same shape as a proxy host denial (D17). An unbound secret denies
-         * on every vehicle: the call would run narrowed to deny-all, so nothing
+         * on every runner: the call would run narrowed to deny-all, so nothing
          * useful can happen with the credential anyway, and the secret never
          * enters a child that couldn't use it. A call that names its target
          * in a `url` argument (web_fetch) makes the uncovered-host case
@@ -886,7 +886,7 @@ static int dispatch_gate(int64_t session_id, const char *agent_name,
     return 0;
 }
 
-/* EXEC_INLINE vehicle: run the handler on the event-loop thread, split
+/* EXEC_INLINE runner: run the handler on the event-loop thread, split
  * from dispatch_tool_inner (2026-07-19). Return codes match dispatch:
  * 0 wait, 1 handled, 2 parked, 3 parallel-safe async. */
 static int dispatch_inline(int64_t session_id, const char *agent_name,
@@ -1128,7 +1128,7 @@ static const char *dispatch_scratch_dir(const char *agent_name,
 }
 
 /* Serialize one EXEC_JS --run-tool request. Everything that makes it a js
- * request — the agent's containment, its grant mounts, the read-only
+ * request — the agent's sandbox, its grant mounts, the read-only
  * extension store, the proxy egress snapshot — is the same whether the caller
  * is a model tool call or a scheduled cron script; only the params and the
  * egress key differ, so those come in as arguments. `params` is consumed
@@ -1241,7 +1241,7 @@ static char *js_request_serialize(JsEvalCtx *jc, const char *agent_name,
 
     /* LLM() for the child (llm-core.md): completions run in THIS process via
      * a per-call bridge socket — no key, no provider egress, no routing
-     * knowledge crosses into the child. Gated off for no-network containment
+     * knowledge crosses into the child. Gated off for no-network sandboxes
      * (offline means no packets on the child's behalf, whoever sends
      * them). The bridge outlives this call: ownership passes to the caller,
      * who parks it on the ChildProc so reap stops it. */
@@ -1324,14 +1324,14 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
     }
 
     /* {{SECRET:name}} gate: paths that interpolate placeholders into this
-     * call's values (inline needs_interp tools; the shell and js vehicles).
+     * call's values (inline needs_interp tools; the shell and js runners).
      * A name that matches no loaded secret is a hard error naming the typo —
      * never an enumeration of what does exist (see search_config
      * secret_bindings for that, through the sanctioned surface). The file
-     * vehicle is exempt: file_write content is a document, not a resolution
+     * runner is exempt: file_write content is a document, not a resolution
      * site — writing a placeholder into a file is always legal; it resolves
      * (or errors) later, at the js fetch boundary. */
-    if ((te->recipe.needs_interp || vehicle_has_network(te->recipe.vehicle)) &&
+    if ((te->recipe.needs_interp || runner_has_network(te->recipe.runner)) &&
         tc->arguments && strstr(tc->arguments, "{{SECRET:")) {
         char *miss = unknown_secret_name(tc->arguments, secrets, secret_count);
         if (miss) {
@@ -1347,7 +1347,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
 
     /* background:true is legal only on tools whose recipe declares it.
      * launch_agent (EXEC_INLINE) handles its own background argument; the
-     * check keys on the recipe flag, not the vehicle, so it covers both. */
+     * check keys on the recipe flag, not the runner, so it covers both. */
     int background =
         tool_args_bool(proc_db(), tc->arguments, "background", 0) ||
         tool_args_int(proc_db(), tc->arguments, "background", 0) != 0;
@@ -1357,7 +1357,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
             "is accepted only by tools that declare it, e.g. shell_exec, "
             "launch_agent)", "bad_args");
 
-    if (te->recipe.vehicle == EXEC_INLINE)
+    if (te->recipe.runner == EXEC_INLINE)
         return dispatch_inline(session_id, agent_name, tc, te,
                                secrets, secret_count, all, all_n);
 
@@ -1367,7 +1367,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
      * The daemon is multithreaded; fork-without-exec is UB (frozen locks in
      * child). The re-exec'd child is single-threaded and sets up its own
      * namespace sandbox. */
-    if (te->recipe.vehicle == EXEC_FILE &&
+    if (te->recipe.runner == EXEC_FILE &&
         te->user_data) {
         FileReadCtx *fctx = (FileReadCtx *)te->user_data;
         if (fctx->workspace) {
@@ -1392,7 +1392,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
                                   &fctx->sb, fctx->workspace, fctx->cwd_path,
                                   fctx->db_path, why, sizeof(why)) != 0) {
                 tool_wire_args_free(params, param_n);
-                return tool_inline_error(session_id, tc, why, "contain_refused");
+                return tool_inline_error(session_id, tc, why, "sandbox_refused");
             }
             char scratch[PATH_MAX];
             req.tmp_dir = dispatch_scratch_dir(agent_name, scratch, sizeof(scratch));
@@ -1465,18 +1465,18 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
     }
 
     /* ── Shell re-exec path: fork+exec a clean --run-tool broker ────────
-     * A broker is interposed IFF the vehicle needs gated egress (js, shell).
+     * A broker is interposed IFF the runner needs gated egress (js, shell).
      * The broker IS the --run-tool process — fork+exec, never fork-only.
-     * The network-less file vehicle spawns directly via spawn_run_tool_child.
+     * The network-less file runner spawns directly via spawn_run_tool_child.
      * Secrets: interpolated HERE in the daemon parent, blob carries resolved
      * values. Broker/child never hold the master key. */
-    if (te->recipe.vehicle == EXEC_SHELL &&
+    if (te->recipe.runner == EXEC_SHELL &&
         te->user_data) {
         ShellConfig *sc = (ShellConfig *)te->user_data;
         if (sc->workspace) {
-            /* Every containment rides the same broker path; the plan says
+            /* Every sandbox rides the same broker path; the plan says
              * what the child sets up. Refused here, before anything forks,
-             * when this host cannot keep the agent's containment. */
+             * when this host cannot keep the agent's sandbox. */
             if (!proc_is_daemon())
                 cli_print_tool_call(tc->name, tc->arguments);
             session_set_state(proc_db(), session_id, "tool_running");
@@ -1485,7 +1485,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
             if (run_tool_req_init(&req, EXEC_SHELL, tc->name,
                                   &sc->sb, sc->workspace, sc->cwd_path,
                                   sc->db_path, why, sizeof(why)) != 0)
-                return tool_inline_error(session_id, tc, why, "contain_refused");
+                return tool_inline_error(session_id, tc, why, "sandbox_refused");
 
             char *command = tool_args_str(proc_db(), tc->arguments, "command");
             if (!command)
@@ -1501,7 +1501,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
                 const long most = INT_MAX - 60;   /* the backstop adds a margin */
                 char *cv = config_get(proc_db(), "job_timeout_max"), *end = cv;
                 long ceil = cv ? strtol(cv, &end, 10) : -1;
-                if (end == cv || ceil < 0) ceil = 3600;
+                if (end == cv || *end != '\0' || ceil < 0) ceil = 3600;
                 else if (ceil == 0 || ceil > most) ceil = most;
                 free(cv);
                 int raw = tool_args_int(proc_db(), tc->arguments, "timeout", 600);
@@ -1594,7 +1594,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
      * extension store is mounted read-only so promoted handler files resolve.
      * Covers both js_eval and JS-defined extension tools (resolved via the same
      * entry's recipe). Uncontained rides the same path with sandbox=0. */
-    if (te->recipe.vehicle == EXEC_JS &&
+    if (te->recipe.runner == EXEC_JS &&
         te->user_data) {
         JsEvalCtx *jc = NULL;
         const char *handler_path = NULL;
@@ -1690,7 +1690,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
      * (never the registry handler's captured handle, which is the poll thread's),
      * writes the result + completes the call, then wakes the poll loop via the
      * tool-notify pipe → run_advance. The poll loop never blocks on tool logic. */
-    if (te->recipe.vehicle == EXEC_THREAD && te->recipe.thread_run) {
+    if (te->recipe.runner == EXEC_THREAD && te->recipe.thread_run) {
         if (!proc_is_daemon())
             cli_print_tool_call(tc->name, tc->arguments);
         session_set_state(proc_db(), session_id, "tool_running");
@@ -1705,7 +1705,7 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
         job.args = strdup(tc->arguments ? tc->arguments : "{}");
         job.run = te->recipe.thread_run;
         /* No THREAD (DB) tool references {{SECRET}} — interpolation is a
-         * child-vehicle concern. The thread still postprocesses (DLP scan). */
+         * child-runner concern. The thread still postprocesses (DLP scan). */
         job.secrets = proc_tool_setup() ? proc_tool_setup()->secrets : NULL;
         job.secret_count = proc_tool_setup() ? proc_tool_setup()->secret_count : 0;
 
@@ -1751,7 +1751,7 @@ int dispatch_tool(int64_t session_id, const char *agent_name,
  * cron.c's script dispatcher, and a hook's handler. Resolve the file inside
  * the TARGET agent's workspace or the extension store, build exactly the
  * EXEC_JS request a js_eval call would, and fork it. Refreshing caps to the
- * target agent first is what makes "runs under that agent's containment
+ * target agent first is what makes "runs under that agent's sandbox
  * and grants" true — the shared setup is rebound before every tool batch
  * anyway, so borrowing it here between turns costs nothing on the single
  * event-loop thread. {{SECRET:name}} in the script file is never rewritten on
@@ -1791,7 +1791,7 @@ static int unnamed_file(const char *data, size_t len) {
 }
 
 /* Fork a script file as `agent`, in exactly the js sandbox a js_eval
- * tool call would get — the one vehicle behind a cron fire and a hook. The
+ * tool call would get — the one runner behind a cron fire and a hook. The
  * agent's caps are re-read first; only the secrets it is granted ride along;
  * LLM() is bridged under `llm_source`. `args_json`, when given, becomes the
  * script's `args` — of any size, since it travels in a file, not the request
@@ -2186,7 +2186,7 @@ static char *child_output_finalize(ChildProc *c, int status, char **hosts_out,
      * dropped meta means we can't prove the result had no network
      * exposure — sanitize as if it did, and record no hosts tag
      * (never a partial one). Only an explicit zero-length meta
-     * (file vehicle / error frame) skips the strip. */
+     * (file runner / error frame) skips the strip. */
     char *hosts = c->hosts_json;
     int meta_damaged = c->frame_meta_len > 0 &&
         (!c->hosts_json || c->frame_meta_read != c->frame_meta_len);

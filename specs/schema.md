@@ -301,13 +301,13 @@ Shared extension registry. Each extension is a directory in the shared store `~/
 
 ---
 
-## containments
+## sandboxes
 
-How an agent's tool children are contained ([containment.md](containment.md)).
+How an agent's tool children are sandboxed ([sandbox.md](sandbox.md)).
 The shipped rows (`standard`, `offline`, `basic-firewalled`, `basic`, `none`) are restored to
-their shipped values at every start (`CONTAIN_SHIPPED`, `src/sandbox.c`);
+their shipped values at every start (`SANDBOX_SHIPPED`, `src/sandbox.c`);
 rows an operator adds are left alone. No agent-facing verb writes it.
-`agents.containment` names a row; a name with no row refuses that agent's
+`agents.sandbox` names a row; a name with no row refuses that agent's
 tool calls.
 
 | Column | Type | Notes |
@@ -333,7 +333,7 @@ Agent identity and per-agent config. Name is the primary key — no integer id.
 | `max_output_tokens` | INTEGER | per-request cap |
 | `shell_timeout` | INTEGER DEFAULT 30 | seconds |
 | `shell_path` | TEXT | interpreter for shell_exec's `-c`; NULL = `/bin/sh` |
-| `containment` | TEXT DEFAULT 'standard' | a `containments` row by name; no row = tool calls refused ([containment.md](containment.md)) |
+| `sandbox` | TEXT DEFAULT 'standard' | a `sandboxes` row by name; no row = tool calls refused ([sandbox.md](sandbox.md)) |
 | `created_by` | TEXT | FK → `agents(name)` ON UPDATE CASCADE; creating agent (`update_agent` authorization); NULL = operator |
 | `hold_until` | INTEGER | quiesce lease deadline (`cclaw rename-agent`); while in the future no new turn opens for this agent. NULL = no hold; expiry self-heals |
 | `hold_holder` | TEXT | who holds the lease (`cli:<pid>`) |
@@ -1039,7 +1039,7 @@ seconds) — the unused fields are `''` / NULL / NULL respectively
 | `interval_s` | INTEGER | fixed-period cadence; not exposed on the model-facing `cron_set` schema and no longer written by anything — a legal column that only pre-v41 rows still use |
 | `session_id` | INTEGER NOT NULL | meaning follows `target`: the pinned session (`'pin'`), else the fire anchor — the session that set the job, and for `'new'` the most recently fired one. `0` = resolve to the agent's most recently active session at fire time (its state is not a filter: a fire into a busy session queues and lands at the next turn boundary) |
 | `task` | TEXT NOT NULL | injected message — the model-facing name is `prompt`; `''` = no prompt payload (with no `script` either, the fire is a bare wake) |
-| `script` | TEXT | QJS path run sandboxed at fire time under the target agent's containment+grants; composes with `task` (script first). NULL = no script payload. Workspace-relative when an agent set the job (existence checked at set time, so a typo fails then rather than unattended hours later); absolute-inside-the-shared-extension-store when `extension_promote` seeded it from a manifest `scripts[]` entry. Both shapes are re-validated at fire time, and nothing else is accepted |
+| `script` | TEXT | QJS path run sandboxed at fire time under the target agent's sandbox+grants; composes with `task` (script first). NULL = no script payload. Workspace-relative when an agent set the job (existence checked at set time, so a typo fails then rather than unattended hours later); absolute-inside-the-shared-extension-store when `extension_promote` seeded it from a manifest `scripts[]` entry. Both shapes are re-validated at fire time, and nothing else is accepted |
 | `channel_name` | TEXT | chat stamp — the durable route identity a fire resolves through `channel_chats.session_id` at fire time, rather than binding a session id at set time. With `chat_id`, a composite FK → `channel_chats` (v61); both NULL = no chat. In the default target mode it is copied from the setting session's own binding (NULL for CLI/sub-agent callers); under `'new'` it is the explicit delivery target |
 | `chat_id` | TEXT | with `channel_name`, the stamped chat |
 | `target` | TEXT | target-mode discriminator: NULL = follow the conversation (stamped chat, else the stamped `session_id`); `'pin'` = explicit session pin; `'new'` = a fresh session per fire |
@@ -1112,8 +1112,8 @@ chat now routes to a **different** agent does not fire, and says so.
   (`'new'` + bare wake creates nothing — an empty session with no payload is
   a no-op.)
 
-The script child is a `--run-tool` fork of the js vehicle, identical to a
-`js_eval` call under the target agent's `containment` and grants;
+The script child is a `--run-tool` fork of the js runner, identical to a
+`js_eval` call under the target agent's `sandbox` and grants;
 `{{SECRET:name}}` in the script file is never rewritten on disk — it resolves
 in the child at the `http_request()` boundary, like any js dispatch (see
 specs/security.md, JS Secret Resolution). `cron.c` decides that a script must run and hands the

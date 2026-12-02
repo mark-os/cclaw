@@ -293,7 +293,7 @@ int tool_launch_agent_register(ToolRegistry *reg, AgentLaunchCtx *ctx) {
                           SPAWN_PARAMS_JSON, tool_launch_agent_handler, ctx);
     if (rc == 0)
         tools_set_recipe(reg, "launch_agent",
-                         (ToolRecipe){.vehicle = EXEC_INLINE,
+                         (ToolRecipe){.runner = EXEC_INLINE,
                                       /* independent, self-contained delegations
                                        * are safe to run concurrently */
                                       .parallel_safe = 1,
@@ -602,7 +602,7 @@ int tool_cancel_register(ToolRegistry *reg, AgentLaunchCtx *ctx) {
                           "notice arrives as a message.",
                           CANCEL_PARAMS_JSON, tool_cancel_handler, ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "cancel", (ToolRecipe){.vehicle = EXEC_INLINE});
+        tools_set_recipe(reg, "cancel", (ToolRecipe){.runner = EXEC_INLINE});
     return rc;
 }
 
@@ -613,7 +613,7 @@ int tool_check_session_register(ToolRegistry *reg, AgentLaunchCtx *ctx) {
                           "background result is delivered to you on its own.",
                           CHECK_PARAMS_JSON, tool_check_session_handler, ctx);
     if (rc == 0)
-        tools_set_recipe(reg, "check_session", (ToolRecipe){.vehicle = EXEC_INLINE});
+        tools_set_recipe(reg, "check_session", (ToolRecipe){.runner = EXEC_INLINE});
     return rc;
 }
 

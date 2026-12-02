@@ -45,7 +45,7 @@ typedef struct {
  * save_to: NULL, or a file to stream a 2xx body into (max_bytes caps it; 0 =
  * JS_HTTP_SAVE_MAX_DEFAULT). The file exists afterwards only when saved=1:
  * a non-2xx answer, a failed transfer and an over-cap body all remove it.
- * save_to passes the path check (contain_path_check) first.
+ * save_to passes the path check (sandbox_path_check) first.
  * proxy_unix: NULL, or the broker's proxy socket, which every connection
  * then goes through (NE_CODE; http.h). */
 JsHttpResult js_http_fetch_exec(const char *url, const char *method,

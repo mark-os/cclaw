@@ -48,7 +48,7 @@ when absent); the defaults are filled in each time the hook runs.
 QuickJS heap (`js_heap_mb` 8) can parse — the parsed value costs several
 times its text. 1024 is the least: below it the JSON around the smallest
 turn does not fit. 16 MiB (`TURN_EDIT_INPUT_MAX_BYTES`) is the largest
-input the hook vehicle carries (`RUNTOOL_ARG_FD_MAX`; `settle.c` asserts
+input the hook runner carries (`RUNTOOL_ARG_FD_MAX`; `settle.c` asserts
 they are equal).
 
 ### The rules

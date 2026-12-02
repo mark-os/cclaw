@@ -308,6 +308,6 @@ int tool_channel_send_register(ToolRegistry *reg, ToolChannelSendCtx *ctx) {
         "file attaches a file from your workspace, to any routed chat "
         "including your own.",
         CHANNEL_SEND_PARAMS, tool_channel_send_handler, ctx);
-    tools_set_recipe(reg, "channel_send", (ToolRecipe){.vehicle = EXEC_INLINE});
+    tools_set_recipe(reg, "channel_send", (ToolRecipe){.runner = EXEC_INLINE});
     return rc;
 }

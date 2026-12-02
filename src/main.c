@@ -46,7 +46,7 @@
 #include "crash.h"
 #include "channel_harness.h"
 #include "extension_manifest.h"
-#include "contain.h"
+#include "sandbox.h"
 #include "doctor.h"
 #include "install.h"
 #include "wake.h"
@@ -274,7 +274,7 @@ static void ensure_default_agent(const char *base_dir) {
          * (config key system_prompt) renders for every agent, and identity
          * lives in the memory blocks seeded below. */
         sqlite3_exec(proc_db(),
-            "INSERT OR IGNORE INTO agents(name, containment)"
+            "INSERT OR IGNORE INTO agents(name, sandbox)"
             " VALUES('Assistant', 'standard');", NULL, NULL, NULL);
         /* One-row routing list: the seeded bootstrap model. Explicit — an
          * agent with no list is unroutable by design (model-routing.md R2). */
@@ -335,26 +335,26 @@ static void ensure_default_agent(const char *base_dir) {
     if (al) { for (int i = 0; i < ac; i++) free(al[i]); free(al); }
 }
 
-/* An agent whose containment this host cannot keep has its tool calls
+/* An agent whose sandbox this host cannot keep has its tool calls
  * refused at dispatch. That is the right refusal and a bad first impression:
- * say so at startup, naming a shipped containment this host can keep,
+ * say so at startup, naming a shipped sandbox this host can keep,
  * instead of leaving the operator to meet it one refused call at a time.
  * `agent` NULL = every agent (the daemon). Nothing is changed here — the
- * containment stays the operator's explicit choice. */
-static void warn_if_uncontained(sqlite3 *db, const char *agent, int daemon) {
-    const char *env = daemon ? NULL : getenv("CCLAW_CONTAINMENT");
+ * sandbox stays the operator's explicit choice. */
+static void warn_if_unsandboxed(sqlite3 *db, const char *agent, int daemon) {
+    const char *env = daemon ? NULL : getenv("CCLAW_SANDBOX");
     char why[160], hint[320], who[256] = "";
-    unsigned caps = contain_caps(why, sizeof(why));
+    unsigned caps = sandbox_caps(why, sizeof(why));
     sqlite3_stmt *st;
     if (sqlite3_prepare_v2(db,
-            "SELECT name, COALESCE(containment,'standard') FROM agents"
+            "SELECT name, COALESCE(sandbox,'standard') FROM agents"
             " WHERE ?1 IS NULL OR name = ?1 ORDER BY name", -1, &st, NULL) != SQLITE_OK)
         return;
     if (agent) sqlite3_bind_text(st, 1, agent, -1, SQLITE_STATIC);
     while (sqlite3_step(st) == SQLITE_ROW) {
-        Containment c = {0};
-        containment_load(db, env ? env : (const char *)sqlite3_column_text(st, 1), &c);
-        if (contain_keepable(&c, caps)) continue;
+        Sandbox c = {0};
+        sandbox_load(db, env ? env : (const char *)sqlite3_column_text(st, 1), &c);
+        if (sandbox_keepable(&c, caps)) continue;
         size_t n = strlen(who);
         snprintf(who + n, sizeof(who) - n, "%s%s (%s%s)", n ? ", " : "",
                  (const char *)sqlite3_column_text(st, 0), c.name,
@@ -362,28 +362,28 @@ static void warn_if_uncontained(sqlite3 *db, const char *agent, int daemon) {
     }
     sqlite3_finalize(st);
     if (!who[0]) return;
-    const char *alt = contain_suggest(caps);
-    contain_hint(hint, sizeof(hint));
+    const char *alt = sandbox_suggest(caps);
+    sandbox_hint(hint, sizeof(hint));
     if (!why[0]) hint[0] = '\0';
     if (daemon) {
         /* The daemon's log is syslog: one line. */
-        LOG_ERROR_("daemon: this host cannot keep the containment of %s (%s%s%s) —"
+        LOG_ERROR_("daemon: this host cannot keep the sandbox of %s (%s%s%s) —"
                    " tool calls it cannot keep are refused. %s%sA shipped"
-                   " containment this host can keep: '%s'; `cclaw --doctor` has more",
-                   who, contain_backend(), why[0] ? ": " : "", why,
+                   " sandbox this host can keep: '%s'; `cclaw --doctor` has more",
+                   who, sandbox_backend(), why[0] ? ": " : "", why,
                    hint, hint[0] ? ". " : "", alt ? alt : "none");
         return;
     }
     fprintf(stderr,
-            "warning: this host cannot keep the containment of %s (%s%s%s).\n"
+            "warning: this host cannot keep the sandbox of %s (%s%s%s).\n"
             "  Tool calls it cannot keep will be refused.\n"
             "%s%s%s"
-            "  A shipped containment this host can keep: '%s'%s.\n"
+            "  A shipped sandbox this host can keep: '%s'%s.\n"
             "  `cclaw --doctor` shows what each tool gets.\n",
-            who, contain_backend(), why[0] ? ": " : "", why,
+            who, sandbox_backend(), why[0] ? ": " : "", why,
             hint[0] ? "  " : "", hint, hint[0] ? "\n" : "",
             alt ? alt : "none",
-            alt && strcmp(alt, "none") == 0 ? " (--no-containment)" : "");
+            alt && strcmp(alt, "none") == 0 ? " (--no-sandbox)" : "");
 }
 
 static int run_daemon(char *db_path) {
@@ -429,7 +429,7 @@ static int run_daemon(char *db_path) {
               proc_cfg()->db_path ? proc_cfg()->db_path : "(unset)",
               proc_cfg()->provider.api_key_source ? proc_cfg()->provider.api_key_source
                                              : "(none)");
-    warn_if_uncontained(proc_db(), NULL, 1);
+    warn_if_unsandboxed(proc_db(), NULL, 1);
     /* A daemon with no key still starts (channels and the admin page are how
      * the operator fixes it), but it must not look healthy while every turn
      * fails. */
@@ -459,7 +459,7 @@ static int run_daemon(char *db_path) {
      * (input is in the row), so resubmit instead of delete. */
     llm_worker_resubmit_media(proc_db());
 
-    /* Fire-and-forget tool threads (EXEC_THREAD vehicle) */
+    /* Fire-and-forget tool threads (EXEC_THREAD runner) */
     if (tool_thread_start(db_path, 0) != 0) {
         LOG_ERROR_("daemon: failed to start tool threads");
         llm_worker_stop();
@@ -674,7 +674,7 @@ static void first_run_key_prompt(void) {
 }
 
 static int run_cli(char *db_path, const char *prompt,
-                   int64_t session_id, int new_session, int no_containment, int auto_approve) {
+                   int64_t session_id, int new_session, int no_sandbox, int auto_approve) {
     /* ── CLI mode ────────────────────────────────────────────────── */
     proc_set_daemon(0);
     proc_set_auto_approve(auto_approve);
@@ -723,8 +723,8 @@ static int run_cli(char *db_path, const char *prompt,
     proc_set_agent_name(agent_sel);
     free(agent_sel);
 
-    if (no_containment) setenv("CCLAW_CONTAINMENT", "none", 1);
-    warn_if_uncontained(proc_db(), proc_agent_name(), 0);
+    if (no_sandbox) setenv("CCLAW_SANDBOX", "none", 1);
+    warn_if_unsandboxed(proc_db(), proc_agent_name(), 0);
     workspace_init(proc_cfg());
     /* Make the workspace the process cwd so relative paths, shell children, and
      * fs.* all operate in the agent's workspace by default. (CLI only — the
@@ -824,7 +824,7 @@ static int run_cli(char *db_path, const char *prompt,
         agent_setup_destroy(&setup); free(base_dir); config_free(proc_cfg()); db_close(proc_db()); free(db_path); return 1;
     }
 
-    /* Fire-and-forget tool threads (EXEC_THREAD vehicle); cli_mode=1 prints the
+    /* Fire-and-forget tool threads (EXEC_THREAD runner); cli_mode=1 prints the
      * dim "→ result" progress line like the inline path. */
     int cli_tool_fd = -1;
     if (tool_thread_start(db_path, 1) == 0) cli_tool_fd = tool_thread_fd();
@@ -1121,7 +1121,7 @@ int main(int argc, char *argv[]) {
     /* dashboard: print the tokenized /admin URL (token minted at daemon start). */
     if (argc >= 2 && strcmp(argv[1], "dashboard") == 0) return dashboard_main();
 
-    int daemon_mode = 0, new_session = 0, no_containment = 0, auto_approve = 0;
+    int daemon_mode = 0, new_session = 0, no_sandbox = 0, auto_approve = 0;
     int channel_check = 0, channel_activate_flag = 0;
     const char *channel_mode = NULL;
     const char *channel_harness_scenario = NULL;
@@ -1154,7 +1154,7 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--debug") == 0 || strcmp(argv[i], "-v") == 0) { log_level_override = LOG_LEVEL_DEBUG; log_level_set = 1; }
         else if (strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "-vv") == 0) { log_level_override = LOG_LEVEL_TRACE; log_level_set = 1; }
         else if (strcmp(argv[i], "--new") == 0) new_session = 1;
-        else if (strcmp(argv[i], "--no-containment") == 0) no_containment = 1;
+        else if (strcmp(argv[i], "--no-sandbox") == 0) no_sandbox = 1;
         else if (strcmp(argv[i], "--auto-approve") == 0) auto_approve = 1;
         else if (strncmp(argv[i], "--llm-threads=", 14) == 0) g_llm_threads = atoi(argv[i]+14);
         else if (strcmp(argv[i], "-p") == 0) { if (++i >= argc) { fprintf(stderr, "-p requires arg\n"); return 1; } prompt = argv[i]; }
@@ -1163,9 +1163,9 @@ int main(int argc, char *argv[]) {
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 1; }
     }
 
-    if (no_containment && daemon_mode)
-        fprintf(stderr, "warning: --no-containment is ignored by --daemon; daemon "
-                "agents are contained per their containment setting\n");
+    if (no_sandbox && daemon_mode)
+        fprintf(stderr, "warning: --no-sandbox is ignored by --daemon; daemon "
+                "agents are sandboxed per their sandbox setting\n");
 
     if ((channel_check || channel_activate_flag || channel_harness_scenario) && !channel_mode) {
         fprintf(stderr, "--check / --activate / --harness require --channel <name>\n");
@@ -1352,5 +1352,5 @@ int main(int argc, char *argv[]) {
         LOG_WARN_("startup recovery failed");
 
     if (daemon_mode) return run_daemon(db_path);
-    return run_cli(db_path, prompt, session_id, new_session, no_containment, auto_approve);
+    return run_cli(db_path, prompt, session_id, new_session, no_sandbox, auto_approve);
 }

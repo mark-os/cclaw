@@ -2,7 +2,7 @@
 #define CCLAW_TOOLS_H
 
 /* The tool registry — the dispatch table mapping tool name to handler,
- * parameters schema, policy, and execution recipe (vehicle + traits).
+ * parameters schema, policy, and execution recipe (runner + traits).
  * The spine every tool module registers into.
  */
 
@@ -41,7 +41,7 @@ typedef void (*ToolFreeFn)(void *user_data);
  * Each tool carries its own recipe — the dispatcher reads it instead of
  * comparing names. See specs/tool-execution-model.md.
  *
- * The vehicle says where a call runs:
+ * The runner says where a call runs:
  * EXEC_INLINE — run on the poll thread (control-flow holdouts that read live
  *               session state or mutate the registry: launch_agent,
  *               check_session, request_config, extension_*).
@@ -50,16 +50,16 @@ typedef void (*ToolFreeFn)(void *user_data);
  *               that runs the file tools, a shell command, or QuickJS. The
  *               value also rides the --run-tool wire and picks what the
  *               child runs (run_tool.c). */
-typedef enum { EXEC_INLINE, EXEC_THREAD, EXEC_FILE, EXEC_SHELL, EXEC_JS } ExecVehicle;
+typedef enum { EXEC_INLINE, EXEC_THREAD, EXEC_FILE, EXEC_SHELL, EXEC_JS } ExecRunner;
 
-/* The vehicles that fork a --run-tool child. */
-static inline int vehicle_is_child(ExecVehicle v) {
-    return v == EXEC_FILE || v == EXEC_SHELL || v == EXEC_JS;
+/* The runners that fork a --run-tool child. */
+static inline int runner_is_child(ExecRunner r) {
+    return r == EXEC_FILE || r == EXEC_SHELL || r == EXEC_JS;
 }
 
-/* The child vehicles that reach the network through the egress proxy. */
-static inline int vehicle_has_network(ExecVehicle v) {
-    return v == EXEC_SHELL || v == EXEC_JS;
+/* The child runners that reach the network through the egress proxy. */
+static inline int runner_has_network(ExecRunner r) {
+    return r == EXEC_SHELL || r == EXEC_JS;
 }
 
 /* NULL-result protocol for EXEC_INLINE tools: a handler returning NULL means
@@ -70,7 +70,7 @@ static inline int vehicle_has_network(ExecVehicle v) {
 typedef enum { NULL_NONE = 0, NULL_ASYNC, NULL_PARK } ToolNullKind;
 
 typedef struct {
-    ExecVehicle  vehicle;
+    ExecRunner   runner;
     /* iff EXEC_THREAD: rebuilds the tool's ctx around the thread's own db +
      * agent_name (+ session_id for the few tools that need it) and runs the
      * handler. */
@@ -157,7 +157,7 @@ char *extension_config_json(sqlite3 *db, const char *extension);
 void tools_free(ToolRegistry *reg);
 
 /* Registered as the handler for sandboxed tools: the dispatcher never runs
- * those in-process (a child vehicle goes through the --run-tool broker,
+ * those in-process (a child runner goes through the --run-tool broker,
  * which consumes pre-extracted wire params), so any call here is a wiring
  * bug — fail loudly rather than parse arguments. */
 char *tool_sandboxed_stub(const char *arguments, void *user_data, int *is_error);

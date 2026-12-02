@@ -485,7 +485,7 @@ static int check_skills(sqlite3 *db, const char *manifest, const char *bundle_di
 }
 
 /* Verify every $.agents[] entry is a plausible agent definition: PascalCase
- * name, shipped containment, and an existing bundle-relative
+ * name, shipped sandbox, and an existing bundle-relative
  * system_prompt_file if declared. DB-dependent caps (grants subset, extension
  * visibility) are enforced at install time by agent_definition_validate. */
 static int check_agents(sqlite3 *db, const char *manifest, const char *bundle_dir,
@@ -496,7 +496,7 @@ static int check_agents(sqlite3 *db, const char *manifest, const char *bundle_di
     sqlite3_stmt *st;
     if (sqlite3_prepare_v2(db,
             "SELECT json_extract(value,'$.name'),"
-            "       json_extract(value,'$.containment'),"
+            "       json_extract(value,'$.sandbox'),"
             "       json_extract(value,'$.system_prompt_file') "
             "FROM json_each(COALESCE(json_extract(?1,'$.agents'),'[]'))",
             -1, &st, NULL) != SQLITE_OK)
@@ -512,11 +512,11 @@ static int check_agents(sqlite3 *db, const char *manifest, const char *bundle_di
             rc = -1; break;
         }
         /* A bundle travels between hosts, so it may name only a shipped
-         * containment, never a row one operator added on one box. */
+         * sandbox, never a row one operator added on one box. */
         size_t k = 0;
-        while (p && k < CONTAIN_SHIPPED_N && strcmp(p, CONTAIN_SHIPPED[k].name) != 0) k++;
-        if (p && k == CONTAIN_SHIPPED_N) {
-            xerr(err_out, "agents[] containment must be a shipped one:"
+        while (p && k < SANDBOX_SHIPPED_N && strcmp(p, SANDBOX_SHIPPED[k].name) != 0) k++;
+        if (p && k == SANDBOX_SHIPPED_N) {
+            xerr(err_out, "agents[] sandbox must be a shipped one:"
                  " standard, offline, basic-firewalled, basic or none");
             rc = -1; break;
         }
@@ -607,7 +607,7 @@ static int check_hook_events(sqlite3 *db, const char *manifest, char **err_out) 
  * (specs/turn-edit.md#input): an object of at most `history` ("none", "all"
  * or a positive count of turns), `history_results` (boolean) and
  * `max_bytes` (an integer from TURN_EDIT_INPUT_MIN_BYTES to what the hook
- * vehicle carries).
+ * runner carries).
  * Anything else is refused by name, so a typo cannot read as "use the
  * default". */
 #define HOOK_IN(path) "json_type(hj.value,'$.input" path "')"

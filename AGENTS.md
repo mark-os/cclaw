@@ -186,36 +186,36 @@ This is what CClaw *is for*, not an add-on. Agents extend themselves at runtime 
 
 ## Security Model
 
-See [specs/security.md](specs/security.md) for full details and [specs/trust.md](specs/trust.md) for the axis model (containment / authority / escalation / sensitivity).
+See [specs/security.md](specs/security.md) for full details and [specs/trust.md](specs/trust.md) for the axis model (sandbox / authority / escalation / sensitivity).
 
 - **Agent process**: trusted binary, unsandboxed. Tool egress is decided at the credential proxy (`host_decide()`, default-deny).
-- **Tool children** (`--run-tool`: the shell, js and file vehicles): untrusted. Each gets the plan the parent made for it: per level of its containment, the strongest enforcer this host has (namespace sandbox, or for file/js the path check and proxy-dialling curl in cclaw's own code), or the call is refused at dispatch. `setrlimit` caps per containment row. In the namespace the only route out is the egress proxy, reached through the `HTTP(S)_PROXY` variables (a program that ignores them has no network, or on kernel 5.19+ has its `connect()` tunnelled through the proxy too). See [specs/shell-networking.md](specs/shell-networking.md).
+- **Tool children** (`--run-tool`: the shell, js and file runners): untrusted. Each gets the plan the parent made for it: per level of its sandbox, the strongest enforcer this host has (namespace sandbox, or for file/js the path check and proxy-dialling curl in cclaw's own code), or the call is refused at dispatch. `setrlimit` caps per sandbox row. In the namespace the only route out is the egress proxy, reached through the `HTTP(S)_PROXY` variables (a program that ignores them has no network, or on kernel 5.19+ has its `connect()` tunnelled through the proxy too). See [specs/shell-networking.md](specs/shell-networking.md).
 - **Secrets**: encrypted in cclaw.db (ChaCha20-Poly1305). Decrypted at runtime in the parent, delivered to tool children by argument interpolation or `CCLAW_SECRET_*` env, never exposed to the model or logged.
 - **Secret scanner**: AC-based DLP scans all tool results and user messages for leaked credentials before they enter the context window. See [specs/security.md](specs/security.md#secret-scanner-ac-based-content-dlp).
 - **Secret interpolation**: LLMs reference secrets via `{{SECRET:name}}` — cclaw interpolates the real value before tool execution, the context never sees it.
-- **Containment**: `agents.containment` names a row of the `containments` table — a level for files (`private`/`confined`/`open`) and network (`none`/`firewalled`/`advisory`/`direct`) plus rlimits — and controls containment only; authority always lives in `grants`. A level no enforcer on this host can keep refuses the call at dispatch with the reason and a containment that would work; a child that cannot apply its plan exits 126; nothing is silently weakened, and a name with no row is refused. `contain_caps()` probes what the host has (`CCLAW_CONTAIN_CAPS_MASK` masks it for tests). What each kind of host gets is in [specs/portability.md](specs/portability.md). See [specs/containment.md](specs/containment.md).
+- **Sandbox**: `agents.sandbox` names a row of the `sandboxes` table — a level for files (`private`/`confined`/`open`) and network (`none`/`firewalled`/`advisory`/`direct`) plus rlimits — and controls the sandbox only; authority always lives in `grants`. A level no enforcer on this host can keep refuses the call at dispatch with the reason and a sandbox that would work; a child that cannot apply its plan exits 126; nothing is silently weakened, and a name with no row is refused. `sandbox_caps()` probes what the host has (`CCLAW_SANDBOX_CAPS_MASK` masks it for tests). What each kind of host gets is in [specs/portability.md](specs/portability.md). See [specs/sandbox.md](specs/sandbox.md).
 
-### Choosing a containment for new agents
+### Choosing a sandbox for new agents
 
-| Containment | files / network | Use for |
+| Sandbox | files / network | Use for |
 |-------|---|---------|
 | `standard` | private / firewalled | **The default.** Namespace sandbox, network via the proxy, workspace rw, no CWD — it cannot see the user's files or another agent's workspace without a grant. NPROC 256 as a fork-bomb backstop; no CPU cap. Needs unprivileged user namespaces. |
 | `offline` | private / none | Observer/audit agents — **no packets, ever** (no proxy socket in the child); still able to run real programs (workspace rw, NPROC 64, CPU 120 s). File grants remain legal. Needs user namespaces. |
 | `basic-firewalled` | confined / firewalled | `basic` with the network forced: js and file tools run on any host (js egress is forced through the proxy in code); the shell runs where the kernel can force its connections through the proxy — a network namespace, or connect() interception (kernel 5.19+: every TCP `connect()` tunnelled through the proxy, no UDP, and the host's own services closed too: no loopback port, no unix socket outside the agent's directories, no `listen()`) — and is refused elsewhere. |
 | `basic` | confined / advisory | Hosts **without** user namespaces (Docker, AppArmor-restricted Ubuntu). The shell's files are kept by Landlock (kernel 5.13+; refused without it); file tools and js check paths in cclaw's code, with Landlock beneath when present, and js egress is forced through the proxy in code. The shell's egress is advisory: forced by connect() interception where the kernel has it (5.19+), else proxy variables only. On a host with namespaces it runs in the sandbox like `standard`. |
-| `none` | open / direct | **No containment at all** — no namespace, no proxy (traffic goes direct, unfiltered). Use when the surrounding environment already provides isolation. `--no-containment` forces this. |
+| `none` | open / direct | **No sandbox at all** — no namespace, no proxy (traffic goes direct, unfiltered). Use when the surrounding environment already provides isolation. `--no-sandbox` forces this. |
 
 Widening what an agent can see is the `grants` + approval path, never a side
-effect of a looser containment. `cclaw.db` and `.cclaw_key` are out of reach
+effect of a looser sandbox. `cclaw.db` and `.cclaw_key` are out of reach
 under every files level but `open` and a path grant naming either
 (or a directory containing them) is refused at grant time — `db_query` is the
 sanctioned way for an agent to inspect state. `$HOME` is set under
-every containment (the agent workspace under any files enforcer, the real user
+every sandbox (the agent workspace under any files enforcer, the real user
 home under files `open`), `PATH` includes both system and workspace-local bin dirs, and `/tmp` is
 a bind of a persistent per-agent scratch dir on the host (so it inherits the
 host's own temp storage and cleaner, rather than a size policy of ours) — so
-`npm install`, `cargo build`, and `go build` work inside the sandbox. No containment sets `RLIMIT_AS`; see
-[specs/containment.md](specs/containment.md) for why.
+`npm install`, `cargo build`, and `go build` work inside the sandbox. No sandbox sets `RLIMIT_AS`; see
+[specs/sandbox.md](specs/sandbox.md) for why.
 
 ### Using secrets in tool calls
 

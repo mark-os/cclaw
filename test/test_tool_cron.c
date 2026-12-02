@@ -584,7 +584,7 @@ static void test_cron_register(void) {
     assert(set != NULL);
     /* cron_set runs inline: it can park an approval, which a worker thread
      * has no way to do. */
-    assert(set->recipe.vehicle == EXEC_INLINE);
+    assert(set->recipe.runner == EXEC_INLINE);
     assert(tools_lookup(&reg, "cron_list") != NULL);
     assert(tools_lookup(&reg, "cron_remove") != NULL);
     tools_free(&reg);

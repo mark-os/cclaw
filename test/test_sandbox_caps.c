@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "contain.h"
+#include "sandbox.h"
 #include <assert.h>
 #include <errno.h>
 #include <sched.h>
@@ -57,7 +57,7 @@ static unsigned caps_on_kernel_without_them(void) {
         unsigned c = 0xffffffffu;
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
             prctl(PR_SET_SECCOMP, 2 /* MODE_FILTER */, &prog, 0, 0) == 0)
-            c = contain_caps(NULL, 0);
+            c = sandbox_caps(NULL, 0);
         _exit(write(pfd[1], &c, sizeof(c)) == sizeof(c) ? 0 : 1);
     }
     unsigned c = 0;
@@ -73,39 +73,39 @@ int main(void) {
     /* First, before this process probes and caches. */
     unsigned without = caps_on_kernel_without_them();
     assert(without != 0xffffffffu);
-    assert(!(without & (CONTAIN_CAP_LANDLOCK | CONTAIN_CAP_SECCOMP | CONTAIN_CAP_NOTIF)));
+    assert(!(without & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP | SANDBOX_CAP_NOTIF)));
 
-    assert(contain_backend() && contain_backend()[0]);
+    assert(sandbox_backend() && sandbox_backend()[0]);
 
     char why[160] = "stale";
-    unsigned caps = contain_caps(why, sizeof(why));
-    int ok = (caps & CONTAIN_CAP_MOUNTNS) != 0;
-    if (strcmp(contain_backend(), "linux-ns") == 0)
+    unsigned caps = sandbox_caps(why, sizeof(why));
+    int ok = (caps & SANDBOX_CAP_MOUNTNS) != 0;
+    if (strcmp(sandbox_backend(), "linux-ns") == 0)
         assert(ok == really_contains());
     else
         assert(caps == 0);
     assert(ok ? why[0] == '\0' : why[0] != '\0');   /* a reason only on failure */
-    if (strcmp(contain_backend(), "linux-ns") == 0) {
-        assert(!!(caps & CONTAIN_CAP_LANDLOCK) == really_landlocks());
-        assert((caps & CONTAIN_CAP_LANDLOCK) ? contain_landlock_abi() >= 1
-                                             : contain_landlock_abi() == 0);
+    if (strcmp(sandbox_backend(), "linux-ns") == 0) {
+        assert(!!(caps & SANDBOX_CAP_LANDLOCK) == really_landlocks());
+        assert((caps & SANDBOX_CAP_LANDLOCK) ? sandbox_landlock_abi() >= 1
+                                             : sandbox_landlock_abi() == 0);
     }
-    printf("  backend=%s caps=%#x landlock_abi=%d%s%s\n", contain_backend(), caps,
-           contain_landlock_abi(),
+    printf("  backend=%s caps=%#x landlock_abi=%d%s%s\n", sandbox_backend(), caps,
+           sandbox_landlock_abi(),
            ok ? "" : " why=", ok ? "" : why);
 
     /* Cached, and the caller's own process is never changed by the probe. */
-    assert(contain_caps(NULL, 0) == caps);
+    assert(sandbox_caps(NULL, 0) == caps);
 
     /* The test/diagnostic mask only ever takes capabilities away. */
-    setenv("CCLAW_CONTAIN_CAPS_MASK", "0", 1);
-    assert(contain_caps(why, sizeof(why)) == 0);
-    assert(!ok || strstr(why, "CCLAW_CONTAIN_CAPS_MASK"));
-    setenv("CCLAW_CONTAIN_CAPS_MASK", "0x37", 1);   /* everything but Landlock */
-    assert(contain_caps(NULL, 0) == (caps & ~CONTAIN_CAP_LANDLOCK));
-    setenv("CCLAW_CONTAIN_CAPS_MASK", "0xffffffff", 1);
-    assert(contain_caps(NULL, 0) == caps);
-    unsetenv("CCLAW_CONTAIN_CAPS_MASK");
+    setenv("CCLAW_SANDBOX_CAPS_MASK", "0", 1);
+    assert(sandbox_caps(why, sizeof(why)) == 0);
+    assert(!ok || strstr(why, "CCLAW_SANDBOX_CAPS_MASK"));
+    setenv("CCLAW_SANDBOX_CAPS_MASK", "0x37", 1);   /* everything but Landlock */
+    assert(sandbox_caps(NULL, 0) == (caps & ~SANDBOX_CAP_LANDLOCK));
+    setenv("CCLAW_SANDBOX_CAPS_MASK", "0xffffffff", 1);
+    assert(sandbox_caps(NULL, 0) == caps);
+    unsetenv("CCLAW_SANDBOX_CAPS_MASK");
 
     return 0;
 }

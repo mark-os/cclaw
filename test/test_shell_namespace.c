@@ -87,12 +87,12 @@ static void test_agent_db_inaccessible(void) {
 
 /* Verify /etc/shadow inaccessible from shell child.
  *
- * This one is DAC, not containment: /etc is bind-mounted read-only, so the file
+ * This one is DAC, not the sandbox: /etc is bind-mounted read-only, so the file
  * is reachable in the mount tree and only its mode keeps it unreadable. The
  * sandbox identity-maps the invoking uid (uid_map "<uid> <uid> 1"), so when
  * cclaw itself runs as uid 0 the payload is root and CAP_DAC_OVERRIDE applies
  * to root-owned files — the read succeeds and this assertion cannot hold. That is
- * the real cost of running as root (see specs/security.md), not a containment
+ * the real cost of running as root (see specs/security.md), not a sandbox
  * failure: the read-only remounts and the empty netns hold either way. Skip
  * rather than fail, so a root-in-a-container dev box still gets a green suite. */
 static void test_etc_shadow_inaccessible(void) {

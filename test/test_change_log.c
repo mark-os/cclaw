@@ -150,7 +150,7 @@ static void test_grant_without_source_refused(void) {
 static void test_actions_and_noops(void) {
     sqlite3 *db = fresh();
     db_set_actor(db, "cli");
-    int64_t base = log_rows(db);                      /* the shipped containments */
+    int64_t base = log_rows(db);                      /* the shipped sandboxes */
     test_seed_agent(db, "Ann");                       /* agents insert: 1 row */
     assert(log_rows(db) == base + 1);
     db_set_context(db, "approval:41");

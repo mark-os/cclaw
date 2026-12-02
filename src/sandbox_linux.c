@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
-/* Containment backend: Linux namespaces. Everything that needs unshare,
- * mount, pivot_root or a network namespace lives here; the policy that decides
- * what a child may see lives in sandbox.c. */
-#include "contain.h"
+/* Sandbox backend: Linux namespaces, Landlock, seccomp. Everything that needs
+ * unshare, mount, pivot_root, Landlock or seccomp lives here; the policy that
+ * decides what a child may see lives in sandbox.c. */
+#include "sandbox.h"
 #include "log.h"
 #include "net_shim_blob.h"
 #include <arpa/inet.h>
@@ -30,12 +30,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-const char *contain_backend(void) { return "linux-ns"; }
+const char *sandbox_backend(void) { return "linux-ns"; }
 
 /* The widest set the sandbox ever asks for (the shell; the file and js
  * children omit the PID namespace). Probing a narrower set would call a host usable that
  * then refuses the shell. */
-#define CONTAIN_NS_FLAGS (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | \
+#define SANDBOX_NS_FLAGS (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | \
                           CLONE_NEWPID)
 
 /* One line into the probe's pipe: which step failed and why. */
@@ -78,13 +78,13 @@ static int probe_enforcer(unsigned cap) {
     if (pid == 0) {
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(1);
         int sp[2], fd;
-        if (cap == CONTAIN_CAP_LANDLOCK) {
-            static const SandboxMount devnull = { "/dev/null", CONTAIN_LL_DEV };
-            if (contain_landlock(&devnull, 1) != 0) _exit(1);
+        if (cap == SANDBOX_CAP_LANDLOCK) {
+            static const SandboxMount devnull = { "/dev/null", SANDBOX_LL_DEV };
+            if (sandbox_landlock(&devnull, 1) != 0) _exit(1);
             if ((fd = open("/dev/null", O_RDWR)) < 0) _exit(1);
             _exit(open("/", O_RDONLY | O_DIRECTORY) < 0 && errno == EACCES ? 0 : 1);
         }
-        if (contain_seccomp(CONTAIN_SC_NOSOCKET) != 0) _exit(1);
+        if (sandbox_seccomp(SANDBOX_SC_NOSOCKET) != 0) _exit(1);
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) _exit(1);
         _exit(socket(AF_UNIX, SOCK_STREAM, 0) < 0 && errno == EACCES ? 0 : 1);
     }
@@ -114,7 +114,7 @@ static int probe_notif(void) {
     if (pid < 0) { close(sp[0]); close(sp[1]); return 0; }
     if (pid == 0) {
         int l = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                ? contain_seccomp(CONTAIN_SC_CONNECT) : -1;
+                ? sandbox_seccomp(SANDBOX_SC_CONNECT) : -1;
         char c;
         if (write(sp[1], &l, sizeof(l)) == sizeof(l) && read(sp[1], &c, 1) == 1) _exit(0);
         _exit(1);
@@ -204,33 +204,33 @@ static int probe(int flags, int mount_step, char *why, size_t cap) {
     return 0;
 }
 
-unsigned contain_caps(char *why, size_t cap) {
+unsigned sandbox_caps(char *why, size_t cap) {
     static int probed;
     static unsigned caps;
     static char reason[160];
     if (!probed) {
-        caps = CONTAIN_CAP_SHIM;
-        if (probe(CONTAIN_NS_FLAGS, 1, reason, sizeof(reason))) caps |= CONTAIN_CAP_MOUNTNS;
-        if (probe(CLONE_NEWUSER | CLONE_NEWNET, 0, NULL, 0)) caps |= CONTAIN_CAP_NETNS;
-        if (probe_enforcer(CONTAIN_CAP_LANDLOCK)) {
-            caps |= CONTAIN_CAP_LANDLOCK;
+        caps = SANDBOX_CAP_SHIM;
+        if (probe(SANDBOX_NS_FLAGS, 1, reason, sizeof(reason))) caps |= SANDBOX_CAP_MOUNTNS;
+        if (probe(CLONE_NEWUSER | CLONE_NEWNET, 0, NULL, 0)) caps |= SANDBOX_CAP_NETNS;
+        if (probe_enforcer(SANDBOX_CAP_LANDLOCK)) {
+            caps |= SANDBOX_CAP_LANDLOCK;
             g_landlock_abi = (int)landlock_abi_now();
         }
-        if (probe_enforcer(CONTAIN_CAP_SECCOMP)) caps |= CONTAIN_CAP_SECCOMP;
-        if ((caps & CONTAIN_CAP_SECCOMP) && probe_notif()) caps |= CONTAIN_CAP_NOTIF;
+        if (probe_enforcer(SANDBOX_CAP_SECCOMP)) caps |= SANDBOX_CAP_SECCOMP;
+        if ((caps & SANDBOX_CAP_SECCOMP) && probe_notif()) caps |= SANDBOX_CAP_NOTIF;
         probed = 1;
     }
     unsigned out = caps;
-    const char *mask = getenv("CCLAW_CONTAIN_CAPS_MASK");
+    const char *mask = getenv("CCLAW_SANDBOX_CAPS_MASK");
     if (mask && mask[0]) out &= (unsigned)strtoul(mask, NULL, 0);
     if (why && cap)
-        snprintf(why, cap, "%s", (out & CONTAIN_CAP_MOUNTNS) ? ""
-                 : (caps & CONTAIN_CAP_MOUNTNS) ? "masked by CCLAW_CONTAIN_CAPS_MASK"
+        snprintf(why, cap, "%s", (out & SANDBOX_CAP_MOUNTNS) ? ""
+                 : (caps & SANDBOX_CAP_MOUNTNS) ? "masked by CCLAW_SANDBOX_CAPS_MASK"
                  : reason);
     return out;
 }
 
-int contain_landlock_abi(void) { contain_caps(NULL, 0); return g_landlock_abi; }
+int sandbox_landlock_abi(void) { sandbox_caps(NULL, 0); return g_landlock_abi; }
 
 /* A sysctl's integer value, or -1 when this kernel does not have it. */
 static long sysctl_long(const char *path) {
@@ -244,7 +244,7 @@ static long sysctl_long(const char *path) {
 
 /* The switches distributions use to turn unprivileged user namespaces off,
  * most specific first. Each is named only when it is set against us. */
-void contain_hint(char *out, size_t cap) {
+void sandbox_hint(char *out, size_t cap) {
     if (!out || !cap) return;
     out[0] = '\0';
     if (sysctl_long("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == 1)
@@ -296,8 +296,8 @@ void contain_hint(char *out, size_t cap) {
  *          secret in the DB, including system-scope ones and other agents'. A
  *          grant made on one agent's behalf must not confer authority over
  *          agents that never consented.
- *   DB   — it is the policy store for the mechanism doing the containment
- *          (`grants`, `agents.containment`), so reading it is
+ *   DB   — it is the policy store for the sandbox itself
+ *          (`grants`, `agents.sandbox`), so reading it is
  *          reconnaissance and writing it *is* escalation. It is also not one
  *          agent's state: it holds every agent's sessions, entries, grants and
  *          approvals. Nothing breaks — db_query is the sanctioned read path
@@ -548,6 +548,37 @@ static void bind_path_into(const char *newroot, const char *abspath, int ro) {
     if (ro) sandbox_remount_ro(dst);
 }
 
+/* Resolve a symlink target relative to / or /etc without letting ".." climb
+ * above the root, so concatenating onto newroot never escapes it. */
+static void normalize_in_root(const char *base, const char *link, char *out, size_t cap) {
+    char tmp[512];
+    if (link[0] == '/') snprintf(tmp, sizeof(tmp), "%s", link);
+    else snprintf(tmp, sizeof(tmp), "%s/%s", base, link);
+    size_t len = 0;
+    out[0] = '\0';
+    for (const char *p = tmp; *p; ) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t n = (size_t)(q - p);
+        if (n == 2 && p[0] == '.' && p[1] == '.') {
+            while (len > 0 && out[len - 1] != '/') len--;
+            if (len > 0) len--;
+            out[len] = '\0';
+        } else if (!(n == 1 && p[0] == '.')) {
+            if (len + 1 + n < cap) {
+                out[len++] = '/';
+                memcpy(out + len, p, n);
+                len += n;
+                out[len] = '\0';
+            }
+        }
+        p = q;
+    }
+    if (len == 0 && cap >= 2) { out[0] = '/'; out[1] = '\0'; }
+}
+
 /* Transparent: point the namespace's resolver at the DNS stub on
  * 127.0.0.1:53. /etc is the host's, read-only; resolv.conf is replaced by a
  * bind of our own file — or, when it is a symlink (systemd-resolved's
@@ -556,13 +587,14 @@ static void bind_path_into(const char *newroot, const char *abspath, int ro) {
  * name simply does not resolve, as without the stub. */
 static void stub_resolv_conf(const char *newroot) {
     static const char text[] = "nameserver 127.0.0.1\n";
-    char conf[256], link[256], dst[512], own[256];
+    char conf[256], link[256], norm[256], dst[512], own[256];
     snprintf(conf, sizeof(conf), "%s/etc/resolv.conf", newroot);
     snprintf(own, sizeof(own), "%s/.cclaw_resolv.conf", newroot);
     ssize_t ln = readlink(conf, link, sizeof(link) - 1);
     if (ln > 0) {
         link[ln] = '\0';   /* resolved inside the new root, never the host's */
-        snprintf(dst, sizeof(dst), "%s%s%s", newroot, link[0] == '/' ? "" : "/etc/", link);
+        normalize_in_root("/etc", link, norm, sizeof(norm));
+        snprintf(dst, sizeof(dst), "%s%s", newroot, norm);
     } else {
         snprintf(dst, sizeof(dst), "%s", conf);
     }
@@ -590,7 +622,7 @@ fail:
  * unshare(USER|MNT|PID|NET), write uid/gid maps, pivot_root into minimal fs.
  * System dirs mounted ro, workspace rw.
  * Returns 0 on success, -1 on failure. */
-int contain_enter(const char *workspace, const char *db_path,
+int sandbox_enter(const char *workspace, const char *db_path,
                   const SandboxConfig *full_cfg) {
     uid_t uid = getuid();
     gid_t gid = getgid();
@@ -875,7 +907,7 @@ static int sandbox_setup_proxy(const char *uds_path, int in_ns) {
          * exits — without this, the shim orphans to init and lingers forever.
          * PDEATHSIG doesn't survive fork(), so it must be set here, not
          * inherited from the process that forked us (same reasoning as the
-         * PID-ns init's re-arm, contain_enter above). */
+         * PID-ns init's re-arm, sandbox_enter above). */
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         /* The signal is sent when the parent dies, so arming it after the
          * parent is already gone arms nothing. A trivial script finishes
@@ -946,10 +978,10 @@ static void write_connect_shim(const SandboxConfig *cfg, int mounted) {
 }
 
 /* Give the child its route out: the broker's proxy socket — bound at a fixed
- * in-boundary path by contain_enter (the mount namespace), or at its real
+ * in-boundary path by sandbox_enter (the mount namespace), or at its real
  * path in the agent folder (NE_ENV, and a network namespace with no mount
  * namespace). Runs after the env scrub. */
-int contain_egress(const SandboxConfig *cfg) {
+int sandbox_egress(const SandboxConfig *cfg) {
     int in_ns = cfg->plan.ne == NE_NETNS, mounted = cfg->plan.fe == FE_MOUNTNS;
     const char *uds = mounted ? SANDBOX_PROXY_SOCK_PATH : cfg->proxy_sock;
     setenv("CCLAW_PROXY_SOCK", uds, 1);
@@ -967,9 +999,9 @@ int contain_egress(const SandboxConfig *cfg) {
     return port;
 }
 
-const char *contain_llm_sock_path(void) { return SANDBOX_LLM_SOCK_PATH; }
+const char *sandbox_llm_sock_path(void) { return SANDBOX_LLM_SOCK_PATH; }
 
-int contain_enter_net(void) {
+int sandbox_enter_net(void) {
     uid_t uid = getuid();
     gid_t gid = getgid();
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0 || map_identity(uid, gid) != 0)
@@ -1007,7 +1039,7 @@ static long landlock_abi_now(void) {
 
 /* Only rights this ABI knows are asked for: a newer one is refused (EINVAL)
  * by an older kernel. The network rights (ABI 4) are not used: port-only. */
-int contain_landlock(const SandboxMount *rules, size_t n) {
+int sandbox_landlock(const SandboxMount *rules, size_t n) {
     long abi = landlock_abi_now();
     if (abi < 1) { errno = ENOSYS; return -1; }
     uint64_t all = LL_ABI1 | (abi >= 2 ? LL_REFER : 0) | (abi >= 3 ? LL_TRUNCATE : 0) |
@@ -1018,8 +1050,8 @@ int contain_landlock(const SandboxMount *rules, size_t n) {
     if (rs < 0) return -1;
     int rc = 0;
     for (size_t i = 0; i < n && rc == 0; i++) {
-        uint64_t acc = rules[i].ro == CONTAIN_LL_RW ? all
-                     : rules[i].ro == CONTAIN_LL_RO ? LL_EXECUTE | LL_READ | LL_READ_DIR
+        uint64_t acc = rules[i].ro == SANDBOX_LL_RW ? all
+                     : rules[i].ro == SANDBOX_LL_RO ? LL_EXECUTE | LL_READ | LL_READ_DIR
                      : LL_READ | LL_WRITE | LL_TRUNCATE | LL_IOCTL_DEV;
         int fd = open(rules[i].path, O_PATH | O_CLOEXEC);
         if (fd < 0) continue;  /* absent: nothing to allow */
@@ -1142,7 +1174,7 @@ static void sc_inet_stream(struct sc_insn *f, unsigned *k) {
 #endif
 #endif
 
-int contain_seccomp(unsigned flags) {
+int sandbox_seccomp(unsigned flags) {
 #ifndef SC_ARCH
     (void)flags;
     errno = ENOSYS;
@@ -1162,31 +1194,32 @@ int contain_seccomp(unsigned flags) {
     sc_deny(f, &k, __NR_io_uring_enter, ENOSYS);
     sc_deny(f, &k, __NR_io_uring_register, ENOSYS);
 #ifdef __NR_socket
-    if (flags & CONTAIN_SC_NOSOCKET) sc_deny(f, &k, __NR_socket, EACCES);
+    if (flags & SANDBOX_SC_NOSOCKET) sc_deny(f, &k, __NR_socket, EACCES);
 #endif
-    if (flags & CONTAIN_SC_NOTRACE) {
+    if (flags & SANDBOX_SC_NOTRACE) {
         sc_deny(f, &k, __NR_ptrace, EPERM);
         sc_deny(f, &k, __NR_process_vm_readv, EPERM);
         sc_deny(f, &k, __NR_process_vm_writev, EPERM);
+        sc_deny(f, &k, __NR_pidfd_getfd, EPERM);
     }
 #ifdef __arm__
     /* EABI programs make the socket calls directly, but the old multiplexer
      * (102) still answers: refused whole wherever sockets are filtered. */
-    if (flags & (CONTAIN_SC_NOSOCKET | CONTAIN_SC_CONNECT | CONTAIN_SC_INETSTREAM))
+    if (flags & (SANDBOX_SC_NOSOCKET | SANDBOX_SC_CONNECT | SANDBOX_SC_INETSTREAM))
         sc_deny(f, &k, 102, ENOSYS);
 #endif
 #ifdef SC_MUX
     /* i386's multiplexer: its first argument is the call, 1 = socket. */
-    if (flags & CONTAIN_SC_NOSOCKET) sc_deny_arg0(f, &k, SC_MUX, SC_JEQ, 1, EACCES);
+    if (flags & SANDBOX_SC_NOSOCKET) sc_deny_arg0(f, &k, SC_MUX, SC_JEQ, 1, EACCES);
     /* Socket arguments live in memory there: no connect filter can be written. */
-    if (flags & (CONTAIN_SC_CONNECT | CONTAIN_SC_INETSTREAM)) { errno = ENOSYS; return -1; }
+    if (flags & (SANDBOX_SC_CONNECT | SANDBOX_SC_INETSTREAM)) { errno = ENOSYS; return -1; }
 #else
-    if (flags & CONTAIN_SC_NOLISTEN) sc_deny(f, &k, __NR_listen, EACCES);
-    if (flags & CONTAIN_SC_CONNECT) {
+    if (flags & SANDBOX_SC_NOLISTEN) sc_deny(f, &k, __NR_listen, EACCES);
+    if (flags & SANDBOX_SC_CONNECT) {
         f[k++] = SC_INSN(SC_JEQ, 0, 1, __NR_connect);
         f[k++] = SC_RET(SC_NOTIF);
     }
-    if (flags & CONTAIN_SC_INETSTREAM) {
+    if (flags & SANDBOX_SC_INETSTREAM) {
         sc_deny_fastopen(f, &k, __NR_sendto, 3);
         sc_deny_fastopen(f, &k, __NR_sendmsg, 2);
         sc_deny_fastopen(f, &k, __NR_sendmmsg, 3);
@@ -1195,7 +1228,7 @@ int contain_seccomp(unsigned flags) {
 #endif
     f[k++] = SC_RET(SC_ALLOW);
     struct sc_prog prog = { .len = (unsigned short)k, .filter = f };
-    if (!(flags & CONTAIN_SC_CONNECT))
+    if (!(flags & SANDBOX_SC_CONNECT))
         return prctl(PR_SET_SECCOMP, 2 /* SECCOMP_MODE_FILTER */, &prog, 0, 0) == 0 ? 0 : -1;
 #ifndef __NR_seccomp
     errno = ENOSYS;
@@ -1221,11 +1254,11 @@ static int dns_socket(void) {
     return fd;
 }
 
-int contain_intercept(const SandboxConfig *cfg, unsigned sc, int port) {
-    /* The stub only where resolv.conf could be pointed at it (contain_enter). */
+int sandbox_intercept(const SandboxConfig *cfg, unsigned sc, int port) {
+    /* The stub only where resolv.conf could be pointed at it (sandbox_enter). */
     int dns = cfg->plan.transparent && cfg->plan.fe == FE_MOUNTNS && port > 0
               ? dns_socket() : -1;
-    int l = cfg->notif_sock > 0 ? contain_seccomp(sc | CONTAIN_SC_CONNECT) : -1;
+    int l = cfg->notif_sock > 0 ? sandbox_seccomp(sc | SANDBOX_SC_CONNECT) : -1;
     if (l < 0) {
         if (dns >= 0) close(dns);
         return -1;

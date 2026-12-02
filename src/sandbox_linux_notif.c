@@ -440,8 +440,9 @@ static void *sup_main(void *arg) {
             struct sn_notif spare;
             memset(&spare, 0, sizeof(spare));
             if (ioctl(s->listener, SN_RECV, c ? &c->n : &spare) != 0) {
+                int e = errno;   /* free() may clobber it on older libcs */
                 free(c);
-                if (errno == EINTR || errno == ENOENT) continue;   /* caller gone */
+                if (e == EINTR || e == ENOENT) continue;   /* caller gone */
                 break;
             }
             pthread_t t;

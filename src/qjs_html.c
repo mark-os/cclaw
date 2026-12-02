@@ -35,6 +35,9 @@ char *html_to_markdown(const char *html, size_t html_len) {
     Buf buf = {0};
     size_t i = 0;
     int in_script = 0, in_style = 0, last_was_newline = 0, consec_nl = 0;
+    /* Once no '>' follows some '<', none follows any later one: searching
+     * again from every '<' is quadratic on a page of unclosed '<'. */
+    int no_more_gt = 0;
     char *active_href = NULL;
 
     static const char *blocks[] = {
@@ -46,8 +49,8 @@ char *html_to_markdown(const char *html, size_t html_len) {
 
     while (i < html_len) {
         if (html[i] == '<') {
-            const char *end_bracket = memchr(html + i, '>', html_len - i);
-            if (!end_bracket) { i++; continue; }
+            const char *end_bracket = no_more_gt ? NULL : memchr(html + i, '>', html_len - i);
+            if (!end_bracket) { no_more_gt = 1; i++; continue; }
 
             size_t tag_len_total = (size_t)(end_bracket - (html + i)) + 1;
             const char *tag_content = html + i + 1;

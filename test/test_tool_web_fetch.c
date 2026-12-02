@@ -61,6 +61,22 @@ static void test_html_to_markdown_table(void) {
         if (!ok) { printf("    row %zu: \"%s\"\n", i, out); assert(0); }
         free(out);
     }
+
+    /* A run of '<' that never closes, then text: the text still converts.
+     * Before the fix every '<' re-searched the rest of the page for '>', so
+     * this ran for minutes and the suite's timeout killed it; now it is linear.
+     * The size is set so no machine finishes the quadratic version within the
+     * timeout. */
+    size_t n = 8u << 20;
+    const char *tail = "tail &amp; text";
+    char *page = malloc(n + strlen(tail) + 1);
+    assert(page);
+    memset(page, '<', n);
+    strcpy(page + n, tail);
+    char *out = html_to_markdown(page, strlen(page));
+    assert(out && strcmp(out, "tail & text") == 0);
+    free(out);
+    free(page);
 }
 
 /* The denied-host hint: names the bare host (no port, no userinfo) and the

@@ -398,12 +398,15 @@ static void mountinfo_unescape(char *s) {
  *
  * autofs mount points are skipped: only their daemon can create entries in
  * one, and touching an untriggered one would ask a daemon in another mount
- * namespace to mount it. Returns 0, or -1 if any remount failed. */
+ * namespace to mount it. The bind at `dst` itself must be listed too: it was
+ * just made, so not finding it means dst is not spelled the way the kernel
+ * reports mount points and no submount could have matched either.
+ * Returns 0, or -1 if any remount failed or dst was not found. */
 static int sandbox_lock_submounts(const char *dst) {
     FILE *f = fopen("/proc/self/mountinfo", "re");
     if (!f) return -1;
     size_t dlen = strlen(dst);
-    int rc = 0;
+    int rc = 0, seen_top = 0;
     char line[4096];
     while (fgets(line, sizeof(line), f)) {
         /* id parent maj:min root mountpoint options [optional...] - fstype ... */
@@ -412,6 +415,7 @@ static int sandbox_lock_submounts(const char *dst) {
         const char *sep = strstr(line, " - ");
         if (!sep || sscanf(sep + 3, "%63s", fstype) != 1) continue;
         mountinfo_unescape(mp);
+        if (strcmp(mp, dst) == 0) seen_top = 1;
         if (strncmp(mp, dst, dlen) != 0 || mp[dlen] != '/') continue;
         if (strcmp(fstype, "autofs") == 0) continue;
         if (sandbox_remount_ro(mp) != 0) {
@@ -420,6 +424,10 @@ static int sandbox_lock_submounts(const char *dst) {
         }
     }
     fclose(f);
+    if (!seen_top) {
+        LOG_INFO_("sandbox submount_top_missing path=%s", dst);
+        return -1;
+    }
     return rc;
 }
 
@@ -684,6 +692,17 @@ int sandbox_enter(const char *workspace, const char *db_path,
         if (!mkdtemp(newroot))
             return -1;
     }
+    /* Canonical from here on: mountinfo reports canonical mount points, and
+     * sandbox_lock_submounts matches them against paths built on newroot. A
+     * symlink in the scratch path (tmp_root=/var/tmp linking to /tmp, /home
+     * linking to /var/home) matched nothing and left every submount of the
+     * system binds writable. */
+    char real_root[PATH_MAX];
+    if (!realpath(newroot, real_root) || strlen(real_root) >= sizeof(newroot)) {
+        rmdir(newroot);
+        return -1;
+    }
+    memcpy(newroot, real_root, strlen(real_root) + 1);
     /* 4m, not 1m: this root holds mountpoint stubs *and* a copy of net_shim
      * (SANDBOX_CONNECT_PATH; ~1 MB when statically linked). */
     if (mount("none", newroot, "tmpfs", MS_NOSUID | MS_NODEV, "size=4m") != 0)

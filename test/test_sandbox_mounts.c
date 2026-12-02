@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "test_run_tool_shell.h"
 #include <limits.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include "test_util.h"
 
@@ -281,6 +283,96 @@ static void test_home_follows_resolved_workspace(void) {
     free(res);
 }
 
+/* Write "deny" / an identity map line to a /proc/self file. */
+static int write_proc(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, s, strlen(s));
+    close(fd);
+    return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+
+/* A host submount under a bound system directory comes out read-only even
+ * when the scratch root is reached through a symlink. The namespace root is
+ * built from the scratch path as given, mountinfo reports canonical paths,
+ * and the string-prefix match in sandbox_lock_submounts matched nothing: the
+ * submount kept the host's read-write flags and the fail-closed check passed
+ * having done nothing (fails on 5115196).
+ *
+ * The submount is made for the test: a helper enters a user + mount namespace
+ * of its own, mounts a tmpfs on a directory under /etc or /usr there, and runs
+ * the real child inside it. Row 0 is the positive control (scratch named
+ * directly); row 1 is the symlink. */
+static void test_submount_locked_through_symlinked_scratch(void) {
+    static const char *const targets[] = {
+        "/etc/default", "/usr/share/doc", "/usr/share/man", "/usr/local", NULL
+    };
+    const char *target = NULL;
+    struct stat st;
+    for (int i = 0; targets[i]; i++)
+        if (stat(targets[i], &st) == 0 && S_ISDIR(st.st_mode)) { target = targets[i]; break; }
+    if (!target) {
+        printf("  SKIP submount lock (no candidate directory under /etc or /usr)\n");
+        return;
+    }
+
+    char real_scr[256], link_scr[256], p[512];
+    snprintf(real_scr, sizeof(real_scr), "/tmp/cclaw_mnt_test_%d_scr", getpid());
+    snprintf(link_scr, sizeof(link_scr), "/tmp/cclaw_mnt_test_%d_scrlink", getpid());
+    mkdir(real_scr, 0700);
+    snprintf(p, sizeof(p), "%s/.ns", real_scr);
+    mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/Agent", real_scr);
+    mkdir(p, 0700);
+    unlink(link_scr);
+    assert(symlink(real_scr, link_scr) == 0);
+
+    const char *roots[] = { real_scr, link_scr };
+    for (int row = 0; row < 2; row++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            char map[64];
+            uid_t uid = getuid();
+            gid_t gid = getgid();
+            if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) _exit(77);
+            snprintf(map, sizeof(map), "%u %u 1\n", (unsigned)uid, (unsigned)uid);
+            if (write_proc("/proc/self/uid_map", map) != 0) _exit(77);
+            write_proc("/proc/self/setgroups", "deny\n");
+            snprintf(map, sizeof(map), "%u %u 1\n", (unsigned)gid, (unsigned)gid);
+            if (write_proc("/proc/self/gid_map", map) != 0) _exit(77);
+            if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) _exit(77);
+            if (mount("none", target, "tmpfs", 0, "size=64k,mode=0777") != 0) _exit(77);
+
+            char tmp[512], cmd[1024];
+            snprintf(tmp, sizeof(tmp), "%s/Agent", roots[row]);
+            snprintf(cmd, sizeof(cmd),
+                     "touch %s/cclaw_probe && echo PROBE_WROTE || echo PROBE_REFUSED",
+                     target);
+            ShellToolReq r = SHELL_REQ_DEFAULTS;
+            r.workspace = workspace;
+            r.tmp_dir = tmp;
+            r.command = cmd;
+            char *res = run_tool_shell(&r);
+            int rc = !res ? 3 : strstr(res, "PROBE_REFUSED") ? 0 :
+                     strstr(res, "PROBE_WROTE") ? 1 : 2;
+            if (rc) printf("  row %d (%s): %s\n", row, roots[row], res ? res : "(null)");
+            fflush(stdout);
+            _exit(rc);
+        }
+        int status;
+        waitpid(pid, &status, 0);
+        assert(WIFEXITED(status));
+        if (WEXITSTATUS(status) == 77) {
+            printf("  SKIP submount lock (cannot mount a tmpfs on %s in a user namespace)\n",
+                   target);
+            break;
+        }
+        assert(WEXITSTATUS(status) == 0);
+    }
+    unlink(link_scr);
+}
+
 int main(void) {
     TEST_INIT();
     printf("test_sandbox_mounts:\n");
@@ -295,6 +387,7 @@ int main(void) {
         RUN(test_file_write_grant_persists);
         RUN(test_nested_file_grant_is_loud);
         RUN(test_home_follows_resolved_workspace);
+        RUN(test_submount_locked_through_symlinked_scratch);
     }
     cleanup();
     return 0;

@@ -1127,7 +1127,9 @@ static const char *dispatch_scratch_dir(const char *agent_name,
  * is a model tool call or a scheduled cron script; only the params and the
  * egress key differ, so those come in as arguments. `params` is consumed
  * (wiped and freed) either way. Returns the blob (caller wipes + frees) with
- * *out_len set, or NULL if it exceeds the wire cap. */
+ * *out_len set, or NULL with the reason in `why` — and *refused set when that
+ * reason is the sandbox planner's refusal rather than the wire cap (a cron
+ * script has no tool call to tag, so it passes NULL). */
 static char *js_request_serialize(JsEvalCtx *jc, const char *agent_name,
                                   const char *egress_tool, const char *egress_args,
                                   const char *sens_host,
@@ -1137,12 +1139,15 @@ static char *js_request_serialize(JsEvalCtx *jc, const char *agent_name,
                                   const char *llm_source,
                                   int64_t session_id, int64_t iteration_id,
                                   LlmBridge **out_bridge,
-                                  size_t *out_len, char *why, size_t why_cap) {
+                                  size_t *out_len, int *refused,
+                                  char *why, size_t why_cap) {
     if (out_bridge) *out_bridge = NULL;
+    if (refused) *refused = 0;
     RunToolReq req;
     if (run_tool_req_init(&req, EXEC_JS, "js_eval",
                           &jc->sb, jc->workspace, jc->cwd_path, jc->db_path,
                           why, why_cap) != 0) {
+        if (refused) *refused = 1;
         tool_wire_args_wipe_free(params, param_n);
         return NULL;
     }
@@ -1657,15 +1662,17 @@ static int dispatch_tool_inner(int64_t session_id, const char *agent_name,
         snprintf(llm_source, sizeof(llm_source), "js:%s", tc->name);
         LlmBridge *bridge = NULL;
         char why[640];
+        int refused;
         char *blob = js_request_serialize(jc, agent_name, tc->name, tc->arguments,
                                           sens_once ? sens_host : NULL,
                                           secrets, secret_count,
                                           params, param_n, spill_p, js_timeout,
                                           llm_source, session_id,
                                           tc->iteration_id, &bridge,
-                                          &blob_len, why, sizeof(why));
+                                          &blob_len, &refused, why, sizeof(why));
         if (!blob)
-            return tool_inline_error(session_id, tc, why, NULL);
+            return tool_inline_error(session_id, tc, why,
+                                     refused ? "sandbox_refused" : NULL);
         ChildProc *cp = spawn_run_tool_child(session_id, agent_name,
                      tc->call_id, tc->name, tc->arguments,
                      tc->iteration_id, tc->entry_id, blob, blob_len,
@@ -1908,7 +1915,7 @@ static ChildProc *script_child_spawn(ChildType type, const char *agent_name,
                                       NULL, ok, ok_n, params, param_n, NULL,
                                       js_timeout,
                                       llm_source, session_id, 0, &bridge,
-                                      &blob_len, err, err_len);
+                                      &blob_len, NULL, err, err_len);
     free(ok);
     secrets_snapshot_free(snap, snap_n);
     if (!blob) {

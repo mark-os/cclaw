@@ -286,6 +286,29 @@ static void test_request_config_answers_for_the_caller(void) {
                          eve_sid, -1) == 1);
 }
 
+/* A call the host cannot sandbox is refused at dispatch and recorded as a
+ * sandbox refusal whichever runner it was for — js (web_fetch) used to be
+ * recorded untyped while the shell's was tagged. */
+static void test_sandbox_refusal_tagged(void) {
+    setenv("CCLAW_SANDBOX_CAPS_MASK", "0", 1);   /* 'standard' needs userns */
+    const char *calls[][2] = {
+        {"shell_exec", "{\"command\":\"true\"}"},
+        {"web_fetch",  "{\"url\":\"http://127.0.0.1:1/x\"}"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        assert(run_call(calls[i][0], calls[i][1], NULL) == 1);
+        char q[160];
+        snprintf(q, sizeof(q), "SELECT resolved_by FROM tool_calls"
+                 " WHERE call_id='call_%d'", g_call_seq);
+        char *by = test_qs(g_db, q);
+        if (!by || strcmp(by, "sandbox_refused") != 0)
+            printf("    %s: resolved_by=%s\n", calls[i][0], by ? by : "NULL");
+        assert(by && strcmp(by, "sandbox_refused") == 0);
+        free(by);
+    }
+    unsetenv("CCLAW_SANDBOX_CAPS_MASK");
+}
+
 int main(int argc, char *argv[]) {
     /* The positive control re-execs this binary as the --run-tool broker. */
     if (argc >= 2 && strcmp(argv[1], "--run-tool") == 0)
@@ -325,6 +348,7 @@ int main(int argc, char *argv[]) {
     proc_set_tool_setup(&setup);
 
     RUN(test_ungranted_secret_refused);
+    RUN(test_sandbox_refusal_tagged);
     /* From here on the agent may use both: the binding rule is what's left. */
     assert(agent_config_grant(g_db, "bot", "secret", "ALPACA_KEY", 0,
                               GRANT_ORIGIN("operator", 0)) == 0);

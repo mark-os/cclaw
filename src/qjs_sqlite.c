@@ -38,6 +38,10 @@
 #define SQL_TEXT_MAX     (256 * 1024)      /* statement text */
 #define SQL_VALUE_MAX    (2 * 1024 * 1024) /* one string or blob */
 #define SQL_DB_BYTES     (64LL << 20)      /* the most a database grows to */
+/* A rollback journal holds each page it saves plus 8 bytes (1/64 of the
+ * smallest page) and a header per sector: a whole capped database fits. */
+#define SQL_JOURNAL_BYTES (SQL_DB_BYTES + SQL_DB_BYTES / 32)
+#define SQL_TEMP_BYTES   (4 * SQL_DB_BYTES) /* all temporary files of the process, live */
 #define SQL_BUSY_MS      5000
 #define SQL_PROGRESS_OPS 10000             /* VM steps between deadline checks */
 #define SQL_TEMP_PREFIX  "cclaw-sql-"
@@ -48,6 +52,108 @@ static sqlite3_vfs *g_unix;   /* the real one, which does the I/O */
 static sqlite3_vfs g_vfs;
 static int g_child;           /* the --run-tool child: process-wide settings are ours */
 static int g_ready;           /* 1 set up, -1 failed */
+static sqlite3_int64 g_temp_bytes;   /* what the live temporary files hold */
+
+/* Every file the VFS opens is this header with the unix VFS's file object
+ * after it (and, for a temporary file, its name after that). The header's
+ * methods pass each call through, except that a write or truncate past the
+ * file's cap is SQLITE_FULL: the byte cap holds whatever SQLite's own page
+ * count says, which a page size changed under the handle or a hot journal's
+ * page count can lift. A file already past its cap opens and reads; it
+ * cannot grow. Temporary files share one cap for the process. */
+typedef struct {
+    sqlite3_file base;
+    sqlite3_int64 cap;     /* a named file: the most it grows to */
+    sqlite3_int64 size;    /* a temporary file: its extent, in g_temp_bytes */
+    int temp;
+} SbFile;
+
+#define SB_HDR (((sizeof(SbFile) + 7) / 8) * 8)
+#define REAL(f) ((sqlite3_file *)((char *)(f) + SB_HDR))
+
+static int sb_grow(sqlite3_file *f, sqlite3_int64 end) {
+    SbFile *s = (SbFile *)f;
+    if (s->temp) {
+        if (end <= s->size) return SQLITE_OK;
+        if (g_temp_bytes + (end - s->size) > SQL_TEMP_BYTES) return SQLITE_FULL;
+        g_temp_bytes += end - s->size;
+        s->size = end;
+        return SQLITE_OK;
+    }
+    if (end <= s->cap) return SQLITE_OK;
+    sqlite3_int64 now = 0;
+    int rc = REAL(f)->pMethods->xFileSize(REAL(f), &now);
+    if (rc != SQLITE_OK) return rc;
+    return end <= now ? SQLITE_OK : SQLITE_FULL;
+}
+
+static int sb_close(sqlite3_file *f) {
+    SbFile *s = (SbFile *)f;
+    if (s->temp) g_temp_bytes -= s->size;
+    s->size = 0;
+    return REAL(f)->pMethods->xClose(REAL(f));
+}
+static int sb_read(sqlite3_file *f, void *b, int n, sqlite3_int64 off) {
+    return REAL(f)->pMethods->xRead(REAL(f), b, n, off);
+}
+static int sb_write(sqlite3_file *f, const void *b, int n, sqlite3_int64 off) {
+    int rc = sb_grow(f, off + n);
+    return rc != SQLITE_OK ? rc : REAL(f)->pMethods->xWrite(REAL(f), b, n, off);
+}
+static int sb_truncate(sqlite3_file *f, sqlite3_int64 size) {
+    SbFile *s = (SbFile *)f;
+    int rc = sb_grow(f, size);
+    if (rc == SQLITE_OK) rc = REAL(f)->pMethods->xTruncate(REAL(f), size);
+    if (rc == SQLITE_OK && s->temp && size < s->size) {
+        g_temp_bytes -= s->size - size;
+        s->size = size;
+    }
+    return rc;
+}
+static int sb_sync(sqlite3_file *f, int flags) { return REAL(f)->pMethods->xSync(REAL(f), flags); }
+static int sb_file_size(sqlite3_file *f, sqlite3_int64 *n) {
+    return REAL(f)->pMethods->xFileSize(REAL(f), n);
+}
+static int sb_lock(sqlite3_file *f, int l) { return REAL(f)->pMethods->xLock(REAL(f), l); }
+static int sb_unlock(sqlite3_file *f, int l) { return REAL(f)->pMethods->xUnlock(REAL(f), l); }
+static int sb_reserved(sqlite3_file *f, int *out) {
+    return REAL(f)->pMethods->xCheckReservedLock(REAL(f), out);
+}
+/* A size hint can extend a file (the unix VFS's chunked growth): it is
+ * advisory, so it is dropped rather than checked. */
+static int sb_file_control(sqlite3_file *f, int op, void *arg) {
+    if (op == SQLITE_FCNTL_SIZE_HINT) return SQLITE_OK;
+    return REAL(f)->pMethods->xFileControl(REAL(f), op, arg);
+}
+static int sb_sector_size(sqlite3_file *f) { return REAL(f)->pMethods->xSectorSize(REAL(f)); }
+static int sb_device(sqlite3_file *f) { return REAL(f)->pMethods->xDeviceCharacteristics(REAL(f)); }
+
+/* Version 1: no shared memory (no WAL) and no memory-mapped pages. */
+static const sqlite3_io_methods g_io = {
+    .iVersion = 1,
+    .xClose = sb_close, .xRead = sb_read, .xWrite = sb_write, .xTruncate = sb_truncate,
+    .xSync = sb_sync, .xFileSize = sb_file_size, .xLock = sb_lock, .xUnlock = sb_unlock,
+    .xCheckReservedLock = sb_reserved, .xFileControl = sb_file_control,
+    .xSectorSize = sb_sector_size, .xDeviceCharacteristics = sb_device,
+};
+
+/* The unix VFS's open of REAL(f), wrapped. */
+static int sb_open_real(const char *name, sqlite3_file *f, int flags, int *out, int temp,
+                        sqlite3_int64 cap) {
+    SbFile *s = (SbFile *)f;
+    int got = 0;
+    int rc = g_unix->xOpen(g_unix, name, REAL(f), flags, &got);
+    if (rc != SQLITE_OK) {
+        if (REAL(f)->pMethods) REAL(f)->pMethods->xClose(REAL(f));
+        return rc;
+    }
+    s->cap = cap;
+    s->size = 0;
+    s->temp = temp;
+    if (out) *out = got;
+    f->pMethods = &g_io;
+    return SQLITE_OK;
+}
 
 /* A path SQLite may open or delete: a regular file, or nothing yet. */
 static int regular_or_missing(const char *p) {
@@ -83,15 +189,16 @@ static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int f
     if (type == SQLITE_OPEN_WAL || type == SQLITE_OPEN_SUPER_JOURNAL) return SQLITE_CANTOPEN;
     if (!name) {
         if (!(flags & SQLITE_OPEN_DELETEONCLOSE) || !(flags & SQLITE_OPEN_CREATE)) return SQLITE_CANTOPEN;
-        char *tmp = (char *)f + g_unix->szOsFile;
+        char *tmp = (char *)REAL(f) + g_unix->szOsFile;
         if (temp_name(tmp, (size_t)g_unix->mxPathname + 8) != 0) return SQLITE_CANTOPEN;
         /* O_EXCL: never an existing file, never through a link */
-        return g_unix->xOpen(g_unix, tmp, f, flags | SQLITE_OPEN_EXCLUSIVE, out);
+        return sb_open_real(tmp, f, flags | SQLITE_OPEN_EXCLUSIVE, out, 1, 0);
     }
     if (sandbox_path_check(name, (flags & SQLITE_OPEN_READWRITE) != 0) != 0 ||
         !regular_or_missing(name))
         return SQLITE_CANTOPEN;
-    return g_unix->xOpen(g_unix, name, f, flags, out);
+    return sb_open_real(name, f, flags, out, 0,
+                        type == SQLITE_OPEN_MAIN_DB ? SQL_DB_BYTES : SQL_JOURNAL_BYTES);
 }
 
 static int sb_delete(sqlite3_vfs *v, const char *name, int sync_dir) {
@@ -155,7 +262,7 @@ static int sb_init(JSContext *ctx) {
     if (!g_unix || g_unix->iVersion < 2 || !g_unix->xCurrentTimeInt64) return -1;
     g_vfs = (sqlite3_vfs){
         .iVersion = 2,   /* no xSetSystemCall: nothing may swap the syscalls */
-        .szOsFile = g_unix->szOsFile + g_unix->mxPathname + 8,
+        .szOsFile = (int)SB_HDR + g_unix->szOsFile + g_unix->mxPathname + 8,
         .mxPathname = g_unix->mxPathname,
         .zName = "cclaw_sandbox",
         .xOpen = sb_open,
@@ -351,7 +458,9 @@ static JSValue sql_error(JSContext *ctx, SqlDb *d, const char *who, int rc) {
     }
     case SQLITE_FULL:
         return throw_error(ctx, "%s: database or disk is full (a database grows to at most"
-                           " %lld MiB here)", who, (long long)(SQL_DB_BYTES >> 20));
+                           " %lld MiB here, and the temporary files of sorts and temp tables to"
+                           " %lld MiB together)", who, (long long)(SQL_DB_BYTES >> 20),
+                           (long long)(SQL_TEMP_BYTES >> 20));
     case SQLITE_TOOBIG:
         return throw_error(ctx, "%s: string or blob too big (one value holds at most %d MiB"
                            " here)", who, SQL_VALUE_MAX >> 20);
@@ -418,15 +527,22 @@ static sqlite3_int64 pragma_int(sqlite3 *db, const char *sql) {
     return v;
 }
 
-/* max_page_count is in pages: a file made with 64 KiB pages would
- * otherwise grow sixteen times as far. */
+/* max_page_count gives the clean, early error; the VFS's byte cap is the
+ * guard (a page size changed under the handle, or a hot journal's page
+ * count, lifts this one). It is in pages: a file made with 64 KiB pages
+ * would otherwise grow sixteen times as far. SQLite never sets it below the
+ * pages a file has, so a file already past the cap keeps its size. */
 static int cap_pages(sqlite3 *db, const char *schema) {
     char sql[96];
     snprintf(sql, sizeof sql, "PRAGMA %s.page_size", schema);
     sqlite3_int64 ps = pragma_int(db, sql);
     if (ps < 512) return 0;
-    snprintf(sql, sizeof sql, "PRAGMA %s.max_page_count = %lld", schema, SQL_DB_BYTES / ps);
-    return pragma_int(db, sql) > 0;
+    sqlite3_int64 want = SQL_DB_BYTES / ps;
+    snprintf(sql, sizeof sql, "PRAGMA %s.max_page_count = %lld", schema, want);
+    sqlite3_int64 got = pragma_int(db, sql);
+    if (got == want) return 1;
+    snprintf(sql, sizeof sql, "PRAGMA %s.page_count", schema);
+    return got > want && got == pragma_int(db, sql);
 }
 
 /* readfile(path), named after the sqlite3 shell's function and returning

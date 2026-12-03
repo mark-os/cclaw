@@ -79,7 +79,7 @@ Landlock and the mount namespace add a kernel wall beneath them.
 | The rollback journal (`-journal`) | The `xOpen`, `xAccess` and `xDelete` checks above. A journal that is a symlink, a FIFO, or a hard link to the DB or key makes the open fail. |
 | WAL (`-wal`, `-shm`) | `unixOpenSharedMemory` opens `-shm` with `open(2)`, out of reach of the VFS. So the VFS refuses `SQLITE_OPEN_WAL`, and `-shm` is never reached. A WAL header (byte 18 or 19 = 2, in at least 20 bytes) is refused by name in `pre_open`. `PRAGMA journal_mode = ...` is refused, and the journal mode is set to `DELETE` at open. A stray `-wal` beside a file with a rollback-mode header (SQLite would open it) makes the open fail. |
 | The super-journal | Refused in `xOpen`. It exists only with ATTACH, which is refused. |
-| Temporary files (sorter spill, temp tables, statement journals) | The VFS names the file itself: `$TMPDIR/cclaw-sql-<16 hex>`. `TMPDIR` is the scratch directory under `FE_CODE` and `FE_LANDLOCK`, and `/tmp` (the scratch bind) in the namespace. The name passes the path check and is opened with `O_EXCL`. SQLite's own search, which falls back to `/var/tmp`, `/usr/tmp`, `/tmp` and `.`, is never used. If `TMPDIR` is unusable or not absolute, no file is made and the statement fails. The name lives in the tail of the file object, ended by four NULs, for the file's whole life (D14). `temp_store` and `temp_store_directory` stay refused. |
+| Temporary files (sorter spill, temp tables, statement journals) | The VFS names the file itself: `$TMPDIR/cclaw-sql-<16 hex>`. `TMPDIR` is the scratch directory under `FE_CODE` and `FE_LANDLOCK`, and `/tmp` (the scratch bind) in the namespace. The name passes the path check and is opened with `O_EXCL`. SQLite's own search, which falls back to `/var/tmp`, `/usr/tmp`, `/tmp` and `.`, is never used. If `TMPDIR` is unusable or not absolute, no file is made and the statement fails. The name lives in the tail of the file object, ended by four NULs, for the file's whole life (D14). `temp_store` and `temp_store_directory` stay refused. The temporary files of the process hold at most 256 MiB together (Bounds). |
 | URI file names (`file:x?vfs=unix`) | `SQLITE_CONFIG_URI` is off in the child, `SQLITE_OPEN_URI` is never passed, and a path starting with `file:` is refused. |
 | Another VFS | `cclaw_sandbox` is the default VFS in the child, and only it is named at open. It has no `xDlOpen` and no `xSetSystemCall` (`iVersion` 2). |
 | `ATTACH`, `DETACH`, `VACUUM`, `VACUUM INTO` | The authorizer denies `SQLITE_ATTACH`/`DETACH`; `VACUUM` runs an ATTACH of its own, so it is stopped too. `SQLITE_LIMIT_ATTACHED` is 0, and `ATTACH_CREATE`/`ATTACH_WRITE` are 0. |
@@ -95,7 +95,8 @@ Landlock and the mount namespace add a kernel wall beneath them.
 |---|---|---|
 | SQLite's heap | soft = `js_heap_mb`, hard = 2 × `js_heap_mb` | `sqlite3_soft/hard_heap_limit64`, process-wide, set only in the `--run-tool` child (D13). Running out is a `NOMEM` whose message names an index or a LIMIT. |
 | Page cache | 2 MiB per handle (main and temp) | `cache_size = -2000` |
-| File size | 64 MiB per database (main and temp) | `max_page_count` = 64 MiB / page size, so a file with 64 KiB pages grows no further |
+| File size | 64 MiB per database file, a little more for its rollback journal (64 MiB + 1/32, room for a copy of every page) | The VFS: a write or truncate that would take the file past its cap is `SQLITE_FULL`, whatever SQLite's page count says (a page size changed under the handle or a hot journal's page count lifts that). A file already past the cap opens and reads, and cannot grow. `max_page_count` = 64 MiB / page size (main and temp) gives the same error earlier. |
+| Temporary files | 256 MiB live, all of them in the process together (4 × the database cap) | The VFS counts each temporary file's extent (sorter spill, temp tables, statement journals, the transient tables of `DISTINCT`, `UNION` and `GROUP BY`) and refuses a write past the total with `SQLITE_FULL`; a closed file gives its share back |
 | One value | 2 MiB | `SQLITE_LIMIT_LENGTH` |
 | Statement text | 256 KiB | `SQLITE_LIMIT_SQL_LENGTH` |
 | Rows returned | 1000, at most 5000; 2 MiB of values | checked in `collect_rows` |
@@ -114,10 +115,13 @@ Landlock and the mount namespace add a kernel wall beneath them.
   and the `open(2)` are two steps. A concurrent call by the same agent that
   swaps a symlink in between can pass the check. Landlock closes this
   (`FE_LANDLOCK`).
-- **Temporary files have no size cap.** Sorter spill and statement journals
-  in the scratch directory are bounded only by the deadline (the same class
-  as `fs.appendFile`). The 64 MiB cap is per database, not per workspace.
-  A rollback journal can transiently be as large as the database.
+- **Disk is bounded per handle and per process, not per workspace.** Four
+  handles may each fill a 64 MiB database (and its journal, while a
+  transaction is open) besides the 256 MiB of temporary files, and the next
+  call starts again; `fs.appendFile` has the same reach. The temporary-file
+  cap (D14, which first left them to the deadline alone) keeps one call
+  from filling the scratch disk, which on a one-partition host is the
+  daemon's disk too.
 - **A hard link to the key or DB placed in the workspace from outside** is
   readable in the mount namespace, which masks by path. The path check's
   inode match refuses it under `FE_CODE` and `FE_LANDLOCK`. The child

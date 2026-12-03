@@ -140,6 +140,10 @@ static void test_caps(void) {
             "[e, typeof sqlite(':memory:').query].join('|')",
           "RangeError: sqlite: at most 4 databases open at once in one call — db.close() one you are done with|function", 0, 0 },
         { M "m(() => d.query('select ' + '1+'.repeat(140000) + '1'))", "RangeError: db.query(sql, params?, {limit}?): the SQL is longer than 256 KiB", 1, 0 },
+        /* the page caps, main and temp, in 4 KiB pages: 64 MiB. The VFS's
+         * byte cap gives the same FULL, so only their value shows them */
+        { M "var f = sqlite('caps.db'); [f.query('pragma max_page_count')[0].max_page_count,"
+            " f.query('pragma temp.max_page_count')[0].max_page_count].join()", "16384,16384", 0, 0 },
     };
     rows(t, sizeof(t) / sizeof(t[0]), "caps");
 }

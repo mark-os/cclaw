@@ -19,7 +19,11 @@
  *    temp_name(), the watch sees an etilqs_ file.
  *  - deadline: without the progress handler the CTE runs to the broker's
  *    kill at 2 s, and the message is the broker's.
- *  - disk: without max_page_count all 80 MiB of inserts commit.
+ *  - disk: without the VFS's byte cap all 80 MiB of inserts commit (the
+ *    file's pages became 64 KiB under the handle); a hot journal grows its
+ *    database past the cap; a sort spills past the temporary-file cap.
+ *    max_page_count gives the same error for an honest file, so no row
+ *    here can tell it from the byte cap: test_qjs_sqlite reads its value.
  *  - heap: without the hard heap limit the :memory: fill runs to the 64 MiB
  *    page cap (FULL, not NOMEM).
  * Rows held by two layers, where removing one changes only the message:
@@ -134,6 +138,9 @@ static void setup(void) {
     wsp(p, sizeof p, "fifo.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('fifo')");
     wsp(p, sizeof p, "fifo.db-journal");  assert(mkfifo(p, 0600) == 0);
     wsp(p, sizeof p, "big.db");           sql(p, "CREATE TABLE t(r, b)");
+    wsp(p, sizeof p, "img64k.db");        sql(p, "PRAGMA page_size = 65536; CREATE TABLE f(b)");
+    wsp(p, sizeof p, "hot2.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot2')");
+    wsp(p, sizeof p, "hot3.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot3')");
     make_wal();
 }
 
@@ -369,24 +376,71 @@ static void deadline_row(void) {
 }
 
 /* Disk: a database grows to 64 MiB and no further; the transaction rolls
- * back and the file is back to its size. 80 MiB of inserts are offered. */
+ * back and the file is back to its size. 80 MiB of inserts are offered.
+ * The file the handle opened empty becomes, under it, a database with 64
+ * KiB pages (the same inode): max_page_count, fixed in 4 KiB pages at the
+ * open, would then allow 1 GiB, and before the VFS's byte cap all 80 MiB
+ * committed (F2). Inserts still in the page cache succeed before the file
+ * reaches the cap, so a few more than 64 do. */
 static void disk_row(void) {
     RunToolReq req = plan("basic", FE_CODE, scratch);
     int status;
     char *r = js(&req,
-        "var d = sqlite('fill.db'); d.exec('create table f(b)'); var n = 0, err = '';"
+        "var d = sqlite('fill.db'); fs.appendFileSync('fill.db', fs.readFileSync('img64k.db', {bytes: true}));"
+        "var n = 0, err = '';"
         "try { d.transaction(() => { for (; n < 80; n++) d.exec('insert into f values (zeroblob(1048576))'); }); }"
         " catch (x) { err = x.message }"
-        "n + '|' + err + '|' + d.query('select count(*) c from f')[0].c", NULL, &status);
+        "n + '|' + err + '|' + d.query('select count(*) c from f')[0].c + '|' + d.query('pragma page_size')[0].page_size",
+        NULL, &status);
     char p[300];
     struct stat st = { 0 };
     wsp(p, sizeof p, "fill.db");
-    int ok = r && status == 0 && strstr(r, "|db.exec: database or disk is full (a database grows to at most 64 MiB here)|0") &&
-             atoi(r) >= 55 && atoi(r) < 64 && stat(p, &st) == 0 && st.st_size < (1 << 20);
+    int ok = r && status == 0 && strstr(r, "|db.exec: database or disk is full (a database grows to at most 64 MiB here")
+             && strstr(r, "|0|65536") && atoi(r) >= 55 && atoi(r) < 80 && stat(p, &st) == 0 &&
+             st.st_size < (1 << 20);
     if (!ok) printf("    disk: status=%d size=%lld %s\n", status, (long long)st.st_size, r ? r : "(null)");
     assert(ok);
     free(r);
     unlink(p);
+}
+
+/* The byte caps the page count cannot lift. A hot journal's page count is
+ * applied when SQLite rolls it back: at the open, and mid-session at the
+ * next read. Before the VFS cap the open grew hot2.db to a 16 GB sparse
+ * file and hot3.db took 30000 pages past its cap (F3). Temporary files
+ * share 256 MiB: before that cap the sort spilled 300 MB and returned its
+ * row (V4); even a :memory: database spills to them. */
+static void cap_rows(void) {
+    RunToolReq req = plan("basic", FE_CODE, scratch);
+    int status;
+    char *r = js(&req,
+        "function m(f){try{return 'ok:' + f()}catch(x){return x.message}}"
+        "function hot(p, pages){var h = new Uint8Array(512), v = new DataView(h.buffer);"
+        " [0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7].forEach((b, i) => h[i] = b);"
+        " v.setUint32(16, pages); v.setUint32(20, 512); v.setUint32(24, 4096); fs.writeFileSync(p + '-journal', h)}"
+        "var a = m(() => { hot('hot2.db', 4000000); return sqlite('hot2.db').query('select v from s')[0].v });"
+        "var d = sqlite('hot3.db'); hot('hot3.db', d.query('pragma page_count')[0].page_count + 30000);"
+        "var b = m(() => d.query('select v from s')[0].v);"
+        "var c = m(() => sqlite(':memory:').query(\"with recursive c(n) as (select 1 union all select n+1 from c"
+        " limit 30000) select length(b) l from (select n, zeroblob(10000) || n b from c order by -n limit 1 offset 29999)\")[0].l);"
+        "[a, b, c].join('\\n')", NULL, &status);
+    char p2[300], p3[300];
+    struct stat s2 = { 0 }, s3 = { 0 };
+    wsp(p2, sizeof p2, "hot2.db");
+    wsp(p3, sizeof p3, "hot3.db");
+    stat(p2, &s2);
+    stat(p3, &s3);
+    char *b = r ? strchr(r, '\n') : NULL, *c = b ? strchr(b + 1, '\n') : NULL;
+    if (c) *b++ = '\0', *c++ = '\0';
+    int ok = r && status == 0 && c && strstr(r, "database or disk is full") &&
+             strstr(b, "database or disk is full") &&
+             strstr(c, "temporary files of sorts and temp tables to 256 MiB") &&
+             s2.st_size < (1 << 20) && s3.st_size < (1 << 20);
+    if (!ok) printf("    caps: status=%d hot2=%lld hot3=%lld\n      %s\n      %s\n      %s\n", status,
+                    (long long)s2.st_size, (long long)s3.st_size, r ? r : "(null)", b ? b : "",
+                    c ? c : "");
+    assert(ok);
+    free(r);
 }
 
 /* D13: SQLite's heap in the child is capped at twice js_heap_mb, so a
@@ -425,6 +479,7 @@ int main(void) {
     spill_rows("basic", FE_CODE, 1);
     deadline_row();
     disk_row();
+    cap_rows();
     heap_rows();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=

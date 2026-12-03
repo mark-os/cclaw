@@ -66,6 +66,8 @@ int fs_read_all(int fd, size_t cap, char **out, size_t *len);
 typedef struct {
     int fd;               /* borrowed */
     size_t max;           /* longest line kept, not counting "\n" or "\r\n" */
+    int clip;             /* set by the caller: a longer line is cut, not refused */
+    int clipped;          /* the line just returned was cut to its first max bytes */
     size_t lineno;        /* lines read so far: the last one returned */
     unsigned chunks;      /* reads done; a caller checks its deadline when this moves */
     size_t pos, len;
@@ -79,7 +81,10 @@ FsLines *fs_lines_open(int fd, size_t max);   /* NULL when out of memory */
 /* The next line. keep: *line and *len are the line as it is in the file, its
  * "\n" (or "\r\n") included, valid until the next call; otherwise it is
  * only counted (NULL, 0) and never held. 1, 0 at EOF, or a negative code:
- * FS_ELONG for a kept line over max (lineno is that line), or -errno. */
+ * FS_ELONG for a kept line over max (lineno is that line), or -errno. With
+ * clip set, a line over max is not an error: it comes back as its first max
+ * bytes, without its newline, clipped set, and the rest of it is read past
+ * without being held. */
 int fs_lines_next(FsLines *r, int keep, const char **line, size_t *len);
 
 void fs_lines_close(FsLines *r);
@@ -174,15 +179,17 @@ struct FsWalk {
  * negative code when root itself cannot be opened. */
 int fs_walk(FsWalk *w, const char *root);
 
-/* Lines matching a pattern in one file or a tree of them. A file over
- * max_size, an empty one, or one with a NUL in its first 512 bytes is
- * skipped in a tree; named alone it is FS_ETOOBIG or FS_EBINARY (an empty
- * one has nothing to match). Files are read through fs_open_read, a line at
- * a time, and stop() is polled once per 64 KiB read as well. */
+/* Lines matching a pattern in one file or a tree of them, of any size. An
+ * empty file, or one with a NUL in its first 512 bytes, is skipped in a
+ * tree; named alone the second is FS_EBINARY (an empty one has nothing to
+ * match). Files are read through fs_open_read, a line at a time in fixed
+ * memory, and stop() is polled once per 64 KiB read as well. A line over
+ * FS_GREP_MAX_LINE is searched in its first FS_GREP_MAX_LINE bytes, and the
+ * search goes on with the next line. */
+#define FS_GREP_MAX_LINE (1024 * 1024)
 typedef struct FsGrep FsGrep;
 struct FsGrep {
     FsWalk walk;         /* glob, max_depth, stop, u: the caller's; fs_grep sets emit and dirs */
-    size_t max_size;
     /* line is as it is in the file, its newline included, with a NUL after
      * it. 1 when it matches, with [*ms, *me) the match within it; 0 when not;
      * a negative code ends the search, and fs_grep returns it. */

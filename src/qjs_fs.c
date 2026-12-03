@@ -17,7 +17,6 @@
 #define GREP_LIMIT_DEFAULT 200
 #define GREP_LIMIT_MAX     1000
 #define WALK_DEPTH_DEFAULT 16
-#define GREP_MAX_FILE      (2u << 20)
 #define GREP_TEXT_MAX      512
 
 /* Why a walk stopped, besides fs_ops' own codes and a limit reached (1). */
@@ -134,10 +133,6 @@ static JSValue walk_end(JSContext *ctx, int rc, const char *fn, const char *path
     if (rc == STOP_TIMEOUT) return qjs_throw_timeout(ctx, fn);
     if (rc == STOP_JS) return JS_EXCEPTION;
     if (rc == -ENOMEM) return JS_ThrowOutOfMemory(ctx);
-    if (rc == FS_ETOOBIG)
-        return JS_ThrowRangeError(ctx, "%s('%.200s'): over the %u MiB it searches — go"
-                                  " through it with fs.eachLine(path, fn)", fn, path,
-                                  GREP_MAX_FILE >> 20);
     return throw_fs(ctx, fn, path, rc);
 }
 
@@ -450,7 +445,6 @@ static JSValue js_fs_grep(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     if (!(path = arg_path(ctx, argc, argv, 1, "fs.grep(pattern, path, opts)"))) goto done;
     a.list = JS_NewArray(ctx);
     a.g.walk = (FsWalk){ .glob = glob ? &g : NULL, .max_depth = depth, .stop = walk_stop, .u = ctx };
-    a.g.max_size = GREP_MAX_FILE;
     a.g.match = grep_match;
     a.g.emit = grep_emit;
     int rc = fs_grep(&a.g, path);

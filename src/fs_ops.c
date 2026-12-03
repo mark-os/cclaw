@@ -102,6 +102,7 @@ FsLines *fs_lines_open(int fd, size_t max) {
 int fs_lines_next(FsLines *r, int keep, const char **line, size_t *len) {
     int have = 0;
     r->line.len = 0;
+    r->clipped = 0;
     *line = NULL;
     *len = 0;
     for (;;) {
@@ -120,21 +121,29 @@ int fs_lines_next(FsLines *r, int keep, const char **line, size_t *len) {
         size_t take = nl ? (size_t)(nl - s) + 1 : r->len - r->pos;
         r->pos += take;
         have = 1;
-        if (keep) {
-            /* +2: room for the "\r\n"; never hold more than that */
-            if (r->line.len + take > r->max + 2) { r->lineno++; return FS_ELONG; }
+        /* +2: room for the "\r\n"; never hold more than that */
+        if (keep && !r->clipped && r->line.len + take > r->max + 2) {
+            if (!r->clip) { r->lineno++; return FS_ELONG; }
+            if (r->line.len < r->max) buf_append(&r->line, s, r->max - r->line.len);
+            r->clipped = 1;
+        } else if (keep && !r->clipped) {
             buf_append(&r->line, s, take);
-            if (r->line.oom) return -ENOMEM;
         }
+        if (keep && r->line.oom) return -ENOMEM;
         if (nl) break;
     }
     if (!have) return 0;
     r->lineno++;
     if (!keep) return 1;
     size_t n = r->line.len;
-    if (n && r->line.data[n - 1] == '\n') n--;
-    if (n && r->line.data[n - 1] == '\r') n--;
-    if (n > r->max) return FS_ELONG;
+    if (!r->clipped && n && r->line.data[n - 1] == '\n') n--;
+    if (!r->clipped && n && r->line.data[n - 1] == '\r') n--;
+    if (n > r->max) {
+        if (!r->clip) return FS_ELONG;
+        r->line.len = r->max;
+        r->line.data[r->max] = '\0';
+        r->clipped = 1;
+    }
     *line = r->line.data;
     *len = r->line.len;
     return 1;
@@ -436,10 +445,9 @@ int fs_walk(FsWalk *w, const char *root) {
     return rc;
 }
 
-/* Whether a file is one to search: 0, or why not (FS_ETOOBIG, FS_EBINARY,
- * 1 for empty, -errno), with fd at its start. */
-static int grep_probe(int fd, const struct stat *st, size_t max_size) {
-    if ((uint64_t)st->st_size > max_size) return FS_ETOOBIG;
+/* Whether a file is one to search: 0, or why not (FS_EBINARY, 1 for
+ * empty, -errno), with fd at its start. */
+static int grep_probe(int fd, const struct stat *st) {
     if (st->st_size == 0) return 1;
     char probe[512];
     ssize_t n = fs_read_upto(fd, probe, sizeof(probe));
@@ -454,13 +462,14 @@ static int grep_file(FsGrep *g, const char *abs, const char *rel, int alone) {
     struct stat st;
     int fd = fs_open_read(abs, &st);
     if (fd < 0) return alone ? fd : 0;
-    int rc = grep_probe(fd, &st, g->max_size);
+    int rc = grep_probe(fd, &st);
     if (rc) {
         close(fd);
         return alone && rc < 0 ? rc : 0;
     }
-    FsLines *L = fs_lines_open(fd, g->max_size);
+    FsLines *L = fs_lines_open(fd, FS_GREP_MAX_LINE);
     if (!L) rc = -ENOMEM;
+    else L->clip = 1;
     unsigned seen = 0;
     while (L) {
         const char *line;
@@ -470,7 +479,7 @@ static int grep_file(FsGrep *g, const char *abs, const char *rel, int alone) {
             (rc = g->walk.stop(&g->walk)) != 0)
             break;
         if (r == -ENOMEM) rc = r;
-        if (r <= 0) break;   /* EOF, a read error, or a line past max_size: the file grew */
+        if (r <= 0) break;   /* EOF or a read error */
         if ((r = g->match(g, line, len, &ms, &me)) < 0) { rc = r; break; }
         if (r && (rc = g->emit(g, rel, L->lineno, line, len, ms, me)) != 0) break;
     }

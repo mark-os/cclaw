@@ -70,7 +70,7 @@ var API_SPEC = {
         aliases: { context: "fs.readFile(path, {lines: [line - 2, line + 2]}) around a match",
                    i: "ignoreCase", flags: "a RegExp: fs.grep(/x/i, path)", include: "glob",
                    fixed: "literal", regex: "the pattern itself (a string or a RegExp)" },
-        doc: "Lines matching a JS regex (a string or a RegExp; literal:true matches the string as it is) in one file, or in every file under a directory (default '.'; paths relative to it). line counts from 1; text is the line without its newline, cut to 512 bytes around the match (marked …), invalid UTF-8 as U+FFFD. Skips binary files and files over 2 MiB; glob and maxDepth as for fs.find; limit default 200, max 1000, and truncated is true when matches were left out. A pattern that backtracks without end stops at the call's timeout."
+        doc: "Lines matching a JS regex (a string or a RegExp; literal:true matches the string as it is) in one file, or in every file under a directory (default '.'; paths relative to it). line counts from 1; text is the line without its newline, cut to 512 bytes around the match (marked …), invalid UTF-8 as U+FFFD. Reads files of any size a line at a time (a line over 1 MiB is searched in its first 1 MiB) and skips binary ones; glob and maxDepth as for fs.find; limit default 200, max 1000, and truncated is true when matches were left out. A pattern that backtracks without end stops at the call's timeout."
     },
     "fs.edit": {
         sig: "fs.edit(path, oldText, newText) or fs.edit(path, [{oldText, newText}, ...]) -> {edits, bytes}",

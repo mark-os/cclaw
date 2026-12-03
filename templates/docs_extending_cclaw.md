@@ -230,10 +230,11 @@ an unknown option throws an error that names the right one.
   under a directory. `text` is the line without its newline, cut to 512
   bytes around the match; `limit` defaults to 200 (max 1000). Both skip
   `.git` and `node_modules`, enter a symlinked directory once (a loop is not
-  followed), and follow no link out of what you may read; `fs.grep` skips
-  binary files and files over 2 MiB (named alone, they throw: `fs.eachLine`
-  reads any size). A pattern that backtracks without end stops at the
-  call's timeout. Neither takes a callback.
+  followed), and follow no link out of what you may read; `fs.grep` reads a
+  file of any size a line at a time (a line over 1 MiB is searched in its
+  first 1 MiB) and skips binary files (named alone, one throws). A pattern
+  that backtracks without end stops at the call's timeout. Neither takes a
+  callback.
   `fs.edit(path, oldText, newText)`, or `fs.edit(path, [{oldText, newText},
   ...])` for several at once, changes a file without reading it into your
   script and returns `{edits, bytes}` (the new size). As with `file_edit`,

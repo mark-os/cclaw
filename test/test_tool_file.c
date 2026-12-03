@@ -122,10 +122,12 @@ static void test_find_grep_output(void) {
         { "file_find", "{\"pattern\":\"*.c\",\"path\":\"fg/missing\"}", "No files found matching pattern" },
         { "file_find", "{\"pattern\":\"z.c\",\"path\":\"fg\",\"limit\":1}",
           "sub/deep/z.c\n\n[1 results limit reached]" },
+        /* big.c (1.1 MB, one line over 1 MiB) was skipped for its size on
+         * 34eb4fd; it is searched now */
         { "file_grep", "{\"pattern\":\"foo\",\"path\":\"fg\"}",
-          "a.c:2:foo1\nsub/deep/z.c:1:foo2\nsub/n.txt:1:foo txt" },
+          "a.c:2:foo1\nbig.c:1:foo big\nsub/deep/z.c:1:foo2\nsub/n.txt:1:foo txt" },
         { "file_grep", "{\"pattern\":\"foo\",\"path\":\"fg\",\"glob\":\"*.c\"}",
-          "a.c:2:foo1\nsub/deep/z.c:1:foo2" },
+          "a.c:2:foo1\nbig.c:1:foo big\nsub/deep/z.c:1:foo2" },
         { "file_grep", "{\"pattern\":\"abc$\",\"path\":\"fg\"}", "sub/deep/z.c:2:abc" },
         { "file_grep", "{\"pattern\":\"^[a-z]+[0-9]$\",\"path\":\"fg/sub\"}", "deep/z.c:1:foo2" },
         { "file_grep", "{\"pattern\":\"foo\",\"path\":\"fg\",\"glob\":\"sub/*.txt\"}", "No matches found" },

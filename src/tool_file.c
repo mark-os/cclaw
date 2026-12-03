@@ -525,7 +525,6 @@ int tool_file_edit_register(ToolRegistry *reg, FileReadCtx *ctx) {
 /* ── file_grep (content search) ───────────────────────────────────────── */
 
 #define GREP_DEFAULT_LIMIT 1000
-#define GREP_MAX_FILE_SIZE (1024 * 1024)
 
 static const char *GREP_PARAMS_JSON =
     "{\"type\":\"object\",\"properties\":{"
@@ -595,7 +594,6 @@ static char *file_grep_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     snprintf(glob.pat, sizeof(glob.pat), "%s", glob_buf);
     GrepAcc a = {.b = {0}, .count = 0, .limit = limit, .re = re};
     a.g.walk = (FsWalk){.glob = glob_buf[0] ? &glob : NULL, .max_depth = FS_WALK_MAX_DEPTH};
-    a.g.max_size = GREP_MAX_FILE_SIZE;
     a.g.match = grep_match;
     a.g.emit = grep_emit_line;
     (void)fs_grep(&a.g, resolved);   /* nothing searchable finds nothing */

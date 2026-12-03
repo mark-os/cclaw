@@ -96,9 +96,9 @@ static void test_find(void) {
 }
 
 /* JS regex syntax over lines read in C: \d, (?:), flags from a RegExp or
- * ignoreCase; literal; the glob; binary and oversized files skipped in a
- * walk and refused when named; a long line clipped around its match on
- * character boundaries; a non-ASCII line matched as JS sees it; invalid
+ * ignoreCase; literal; the glob; binary files skipped in a walk and
+ * refused when named; a long line clipped around its match on character
+ * boundaries; a non-ASCII line matched as JS sees it; invalid
  * UTF-8 shown as U+FFFD. None of it existed on 680ac69. */
 static void test_grep(void) {
     sh("mkdir -p %s/g/sub %s/g/.git", W, W);
@@ -107,11 +107,6 @@ static void test_grep(void) {
     PUT("g/.git/c.txt", "alpha 9\n");
     PUT("g/bin.dat", "alpha\0\n");
     PUT("g/u.txt", "na\xc3\xafve caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\n bad \xff zz\n");
-    size_t big = (2u << 20) + 10;
-    char *b = malloc(big);
-    memset(b, 'q', big);
-    memcpy(b, "alpha\n", 6);
-    put("g/big.log", b, big);
     /* one line: 1000 two-byte characters, NEEDLE, 1000 more */
     char *l = malloc(4100), *p = l;
     for (int i = 0; i < 1000; i++) { memcpy(p, "\xc3\xa9", 2); p += 2; }
@@ -143,7 +138,6 @@ static void test_grep(void) {
           " [t.indexOf('NEEDLE') > 0, t[0], t[t.length - 1], t.indexOf('\\ufffd'),"
           " t.length < 270].join()", "true,…,…,-1,true", 0 },
         { "fs.grep('alpha', G + '/bin.dat')", "binary file", 1 },
-        { "fs.grep('alpha', G + '/big.log')", "fs.eachLine(path, fn)", 1 },
         { "fs.grep('(', G)", "invalid regular expression", 1 },
         { "fs.grep(/x/, G, {literal: true})", "literal:true takes a string", 1 },
         { "fs.grep('x', G + '/missing')", "missing'): No such file or directory", 1 },
@@ -163,7 +157,46 @@ static void test_grep(void) {
         rows[i].code = codes[i];
     }
     run_rows(rows, sizeof(rows) / sizeof(rows[0]), 10);
+}
+
+/* Size is no reason to skip a file: under a 1 MB heap, a 3 MiB log with its
+ * match on the last line is found by name and in a walk, and a line of
+ * 1.5 MiB is searched in its first 1 MiB without stopping the lines after
+ * it. On 34eb4fd the log was refused by name and skipped in the walk. */
+static void test_grep_large(void) {
+    sh("mkdir -p %s/h", W);
+    size_t n = 3u << 20, i;
+    char *b = malloc(n + 64);
+    for (i = 0; i + 64 <= n; i += 64) { memset(b + i, 'q', 63); b[i + 63] = '\n'; }
+    i += (size_t)sprintf(b + i, "tail TARGET\n");
+    put("h/big.log", b, i);
+    size_t L = 3u << 19;   /* 1.5 MiB */
+    i = (size_t)sprintf(b, "first\nearly");
+    memset(b + i, 'y', L);
+    i += L;
+    i += (size_t)sprintf(b + i, "late\nafter TARGET\n");
+    put("h/wide.txt", b, i);
     free(b);
+    static const Row t[] = {
+        { "hits(fs.grep('TARGET', H))", "big.log:49153,wide.txt:3", 0 },
+        { "hits(fs.grep('TARGET', H + '/big.log'))", "49153", 0 },
+        { "hits(fs.grep('^early', H))", "wide.txt:2", 0 },
+        { "hits(fs.grep('late', H))", "", 0 },
+        { "fs.grep('^early', H).matches[0].text.length < 600", "true", 0 },
+    };
+    Row rows[sizeof(t) / sizeof(t[0])];
+    char codes[sizeof(t) / sizeof(t[0])][512];
+    for (size_t k = 0; k < sizeof(t) / sizeof(t[0]); k++) {
+        snprintf(codes[k], sizeof(codes[k]),
+                 "var H = W + '/h'; function hits(r) { return r.matches.map(function (m) {"
+                 " return (m.path.indexOf('/') < 0 ? m.path + ':' : '') + m.line; })"
+                 ".sort().join(); } %s", t[k].code);
+        rows[k] = t[k];
+        rows[k].code = codes[k];
+    }
+    setenv("CCLAW_JS_HEAP_MB", "1", 1);
+    run_rows(rows, sizeof(rows) / sizeof(rows[0]), 10);
+    unsetenv("CCLAW_JS_HEAP_MB");
 }
 
 /* A pattern that backtracks without end, (a+)+$ against a line of a's that
@@ -301,6 +334,7 @@ int main(void) {
     sh("rm -rf %s && mkdir -p %s", W, W);
     RUN(test_find);
     RUN(test_grep);
+    RUN(test_grep_large);
     RUN(test_grep_deadline);
     RUN(test_edit);
     RUN(test_edit_heap);

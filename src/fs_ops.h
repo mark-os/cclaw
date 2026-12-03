@@ -16,6 +16,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+/* limits.h defines PATH_MAX only under a POSIX feature macro, which an
+ * includer built as plain C11 has not set; Linux's value, so a later
+ * definition from limits.h is the same token and not a redefinition. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 #define FS_EDENIED (-0x10000)  /* the path check refused it (decided on the path
                                   alone: says nothing of whether it exists) */
 #define FS_ENOTREG (-0x10001)  /* a FIFO, socket or device */

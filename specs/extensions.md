@@ -304,7 +304,8 @@ A tool handler is a JS file. It runs in a **forked, sandboxed child** (`cclaw
 handler file as a **function body** with the call's `args` (a parsed object) in
 scope — roughly `(function(args){ <file> })(args)` — so the handler must `return`
 its result (a bare trailing expression evaluates to `undefined`). The returned
-value is the tool result string; if it returns `undefined`/nothing, buffered
+value is the tool result (a string as it is, an object or array as compact
+JSON); if it returns `undefined`/nothing, buffered
 `console.log` output is used instead. This is the same execution model as the
 `js_eval` tool in file mode, so there is one JS contract, not two.
 

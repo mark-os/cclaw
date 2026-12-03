@@ -176,11 +176,10 @@ sandbox.
 - **`getConfig(key)`** — the extension's own settings.
 - **`LLM(prompt, opts)`** — bridged to the parent as for any JS child;
   `llm_responses` rows carry the source `hook:<extension>`.
-- **Return** the reply as JSON text — `return JSON.stringify({...})`. The
-  file is a function body, and the result is the returned string: an object
-  returned directly arrives as `[object Object]`, and anything printed with
-  `console.log` is prepended to the result. Both make the reply unparsable,
-  which is a refusal.
+- **Return** the reply — `return {...}` (an object arrives as compact JSON
+  text) or `return JSON.stringify({...})`. The file is a function body.
+  Anything printed with `console.log` is prepended to the result, which makes
+  the reply unparsable, and that is a refusal.
 
 The reply is untrusted input. It reaches the database only through
 `turn_edit_apply`, which validates all of it and applies all or nothing.

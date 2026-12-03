@@ -532,6 +532,59 @@ static JSValue js_fs_cwd(JSContext *ctx, JSValueConst this_val,
     return fs_return(ctx, JS_UNDEFINED, JS_NewString(ctx, buf), 0);
 }
 
+/* ── Rendering a value for the reader (result and console.log) ─── */
+
+/* What the model reads for a value: a string as it is, an object or array
+ * as compact JSON. JSON has no form for some objects, and its answer would
+ * mislead — an Error, a Map or a RegExp all serialize to {} — so those keep
+ * their own string form ("TypeError: msg", "[object Map]", "/re/g"), as do
+ * functions and typed arrays ("65,66,255" beats {"0":65,...} at any length).
+ * A structure JSON refuses (cyclic, a BigInt inside) falls back to the
+ * string form plus JSON's reason, rather than losing the value or failing
+ * the call. NULL when even that fails (a
+ * Symbol); the exception is cleared either way. */
+static char *qjs_render(JSContext *ctx, JSValueConst v) {
+    JSValue str = JS_UNDEFINED;
+    char why[160] = "";
+    if (JS_IsObject(v) && !JS_IsFunction(ctx, v) && !JS_IsError(ctx, v)) {
+        size_t off, len, bpe;
+        JSValue ta = JS_GetTypedArrayBuffer(ctx, v, &off, &len, &bpe);
+        if (JS_IsException(ta)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            str = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(str)) {
+                JSValue ex = JS_GetException(ctx);
+                const char *m = JS_ToCString(ctx, ex);
+                snprintf(why, sizeof why, " (not shown as JSON: %s)",
+                         m ? m : "not serializable");
+                if (m) JS_FreeCString(ctx, m); else JS_FreeValue(ctx, JS_GetException(ctx));
+                JS_FreeValue(ctx, ex);
+                str = JS_UNDEFINED;
+            }
+        }
+        JS_FreeValue(ctx, ta);
+    }
+    const char *s = JS_IsString(str) ? JS_ToCString(ctx, str) : NULL;
+    if (s && strcmp(s, "{}") == 0) {
+        const char *own = JS_ToCString(ctx, v);
+        if (own && strcmp(own, "[object Object]") != 0) {
+            JS_FreeCString(ctx, s);
+            s = own;
+        } else if (own) {
+            JS_FreeCString(ctx, own);
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+    JS_FreeValue(ctx, str);
+    if (!s) s = JS_ToCString(ctx, v);
+    if (!s) { JS_FreeValue(ctx, JS_GetException(ctx)); return NULL; }
+    char *out = NULL;
+    if (asprintf(&out, "%s%s", s, why) < 0) out = NULL;
+    JS_FreeCString(ctx, s);
+    return out;
+}
+
 /* ── console.log / print ───────────────────────────────────────── */
 
 static JSValue js_console_log(JSContext *ctx, JSValueConst this_val,
@@ -541,26 +594,13 @@ static JSValue js_console_log(JSContext *ctx, JSValueConst this_val,
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue buf_arr = JS_GetPropertyStr(ctx, global, "__console_buf");
 
-    /* Build the line: stringify each arg, join with space */
+    /* Build the line: render each arg as the result would be, join with space */
     JSValue parts = JS_NewArray(ctx);
     for (int i = 0; i < argc; i++) {
-        const char *s;
-        if (JS_IsObject(argv[i])) {
-            JSValue json = JS_JSONStringify(ctx, argv[i], JS_UNDEFINED, JS_UNDEFINED);
-            if (JS_IsException(json)) {
-                JSValue ex = JS_GetException(ctx);
-                JS_FreeValue(ctx, ex);
-                s = JS_ToCString(ctx, argv[i]);
-            } else {
-                s = JS_ToCString(ctx, json);
-                JS_FreeValue(ctx, json);
-            }
-        } else {
-            s = JS_ToCString(ctx, argv[i]);
-        }
+        char *s = qjs_render(ctx, argv[i]);
         if (s) {
             JS_SetPropertyUint32(ctx, parts, (uint32_t)i, JS_NewString(ctx, s));
-            JS_FreeCString(ctx, s);
+            free(s);
         }
     }
     /* Join parts with space via JS */
@@ -680,18 +720,6 @@ static int qjs_eval_heap_mb(void) {
 
 static const char *QJS_EVAL_PRELUDE =
     "var __console_buf = [];\n"
-    "var console = {\n"
-    "  log: function() {\n"
-    "    var parts = [];\n"
-    "    for (var i = 0; i < arguments.length; i++) {\n"
-    "      var v = arguments[i];\n"
-    "      parts.push(typeof v === 'object' ? JSON.stringify(v) : '' + v);\n"
-    "    }\n"
-    "    __console_buf.push(parts.join(' '));\n"
-    "  }\n"
-    "};\n"
-    "console.warn = console.log;\n"
-    "console.error = console.log;\n"
     "var require = function() {\n"
     "  throw new TypeError('require() not available — there are no modules. Use globals: fs.readdir(path), fs.readFile(path), fs.writeFile(path, data), fs.stat(path), fs.cwd(), http_request(url), XML.parse(str), HTML.toMarkdown(str).');\n"
     "};\n"
@@ -705,8 +733,7 @@ static const char *QJS_EVAL_PRELUDE =
     "Object.defineProperty(module, 'exports', {\n"
     "  get: function() { throw new TypeError('module.exports not available.'); },\n"
     "  set: function() { throw new TypeError('module.exports not available. Return your value as the last expression.'); }\n"
-    "});\n"
-    "var print = console.log;\n";
+    "});\n";
 
 /* The engine is modern QuickJS; the surviving gaps are environmental —
  * no module loader, no event loop, no top-level await in global eval. */
@@ -837,9 +864,8 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         JS_FreeValue(ctx, val);
         result = strdup("null");
     } else {
-        const char *str = JS_ToCString(ctx, val);
-        result = str ? strdup(str) : strdup("error: cannot convert result to string");
-        if (str) JS_FreeCString(ctx, str);
+        result = qjs_render(ctx, val);
+        if (!result) result = strdup("error: cannot convert result to string");
         JS_FreeValue(ctx, val);
     }
 

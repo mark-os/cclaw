@@ -96,6 +96,11 @@ static void test_console_capture(void) {
         /* The driver joins with a real newline, not "\\n". */
         { "\"console.log('one'); console.log('two')\"", "one\ntwo" },
         { "\"console.log({a:1})\"", "{\"a\":1}" },
+        /* Rendered as a result would be: an Error by its message, and a
+         * cyclic object logged rather than thrown out of the script. */
+        { "\"console.log(new Error('e'))\"", "Error: e" },
+        { "\"var c={}, t='ok'; c.c=c; try { console.log(c) } catch (e) { t='threw' }"
+          " __console_buf.length = 0; t\"", "ok" },
         { "\"console.warn('w'); console.error('e')\"", "w\ne" },
         { "\"print('via print')\"", "via print" },
     };

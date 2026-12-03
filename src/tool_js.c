@@ -91,7 +91,8 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "several times its source, so JSON.parse tops out near ~1MB of text "
                           "and XML.parse near ~3MB; past that, fetch less or extract fields. "
                           "Only allow-listed hosts work. "
-                          "Returns the last expression value (or printed output). "
+                          "Returns the last expression value (objects and arrays as JSON), "
+                          "after anything printed. "
                           "When using 'filename', must be a .qjs file.",
                           JSEVAL_PARAMS_JSON, tool_js_eval_handler, ctx);
     if (rc == 0)  /* sandboxed broker; qjs runs in-process, egress via proxy */

@@ -153,8 +153,9 @@ worthwhile pass.
 Tool handlers are modern (ES2023-class) QuickJS scripts run in a sandboxed
 engine. The handler file is evaluated as a **function body** with the call's
 parsed arguments in scope as `args` — roughly `(function(args){ <file> })(args)`
-— so `return` your result string from the top level (a bare trailing expression
-evaluates to `undefined`). If nothing is returned, buffered `console.log`
+— so `return` your result from the top level (a bare trailing expression
+evaluates to `undefined`). A string is the result as it is; an object or array
+arrives as compact JSON. If nothing is returned, buffered `console.log`
 output becomes the result. No Node APIs, no `require`/`import`, no event loop,
 no `Atomics`; use the provided host bridges:
 

@@ -382,6 +382,17 @@ an unknown option throws an error that names the right one.
   on the channel surface. Values are resolved before the sandbox is entered;
   secret keys are excluded — put `{{SECRET:NAME}}` in the config value and it
   arrives interpolated.
+- `sqlite(path, {readonly})` — a SQLite database file in the workspace (made
+  if missing), or `':memory:'`. `db.query(sql, params, {limit})` returns rows
+  as objects (1000 by default, at most 5000; past that, add a LIMIT or
+  aggregate in SQL), `db.exec(sql, params)` writes and returns `{changes,
+  lastInsertRowid}`, `db.transaction(fn)` wraps a run of writes, `db.close()`.
+  Params are an array for `?` or an object for `:name`. FTS5 and the JSON
+  functions are there, and `readfile(path)` in SQL reads a file:
+  `SELECT value FROM json_each(readfile('data.json'))`. A database is kept to
+  its one file: no ATTACH, VACUUM, WAL mode or extensions, and a file grows
+  to at most 64 MiB. Use it for state an extension keeps between calls, or
+  for data too big for the heap.
 
 Keep handlers small and side-effect free where possible — network egress
 still goes through the egress proxy and your host grants.

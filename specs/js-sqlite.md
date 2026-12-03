@@ -1,0 +1,146 @@
+# sqlite() in js_eval
+
+A script in `js_eval` (or an extension tool handler) opens a SQLite database
+file and queries it. Rows stay in the file, so the data can be far bigger
+than the 8 MB js heap; only what a query returns enters the script. The code
+is `src/qjs_sqlite.c`; the surface the model reads is `help('sqlite')` and
+`help('db')`, generated from `API_SPEC` in `templates/js_prelude.js`.
+
+It exists only in the eval host. The channel runner does not have it.
+
+## API
+
+| Call | Returns |
+|---|---|
+| `sqlite(path, {readonly}?)` | A handle. The `path` is a file in the workspace, or a path the agent may write to (read, with `readonly: true`), or `':memory:'`. A missing file is created unless `readonly` is set. At most 4 handles are open at once in one call. |
+| `db.query(sql, params?, {limit}?)` | The rows of one statement, as objects keyed by column name. The default `limit` is 1000 rows and the most is 5000. More rows than the limit, or more than 2 MiB of values, throws. |
+| `db.exec(sql, params?)` | `{changes, lastInsertRowid}`. Without `params` the text may hold several statements; with `params` it must hold exactly one. |
+| `db.transaction(fn)` | What `fn(db)` returns. It runs between `BEGIN IMMEDIATE` and `COMMIT`; if `fn` throws, it rolls back and rethrows. This is prelude JS. |
+| `db.close()` | Closes the handle; calling it again is harmless. A handle left open is closed when the call ends. |
+
+**Parameters.** `params` is an array for `?` placeholders or an object for
+`:name` placeholders, and the count must match exactly.
+
+| JS value | Binds as |
+|---|---|
+| An integer number within ±(2^53−1) | an integer |
+| Any other finite number, including `-0` | a real |
+| `NaN`, `±Infinity` | a `RangeError` |
+| A `BigInt` | an int64; outside that range it is a `RangeError` |
+| A string | UTF-8 text (a lone surrogate becomes U+FFFD) |
+| A boolean | 0 or 1 |
+| `null` or `undefined` | `NULL` |
+| Bytes (`Uint8Array`, `ArrayBuffer` or `DataView`) | a blob |
+| A `Date`, object or array | a `TypeError` that names `toISOString()` or `JSON.stringify` |
+
+**Results.**
+
+| SQLite value | JS value |
+|---|---|
+| An integer | a number; beyond 2^53 it is a decimal string, because `JSON.stringify` cannot render a `BigInt` |
+| A real | a number |
+| Text | a string; malformed UTF-8 becomes U+FFFD |
+| A blob | a `Uint8Array` on the js heap |
+| `NULL` | `null` |
+
+**Built in.** FTS5, the JSON functions, and `readfile(path)` in SQL.
+`readfile` is named after the sqlite3 shell's function and returns the same
+things: the file's bytes as a BLOB, `NULL` for a missing file, and
+`SQLITE_TOOBIG` above 2 MiB. Unlike the shell's version, a file the sandbox
+refuses is an error rather than `NULL`. There is no `writefile`.
+
+`json_each(readfile('x.json'))` works on SQLite 3.53. A BLOB that is not
+valid JSONB is parsed as JSON text, and a file whose bytes happen to be
+valid JSONB is read as JSONB. `json_each(CAST(readfile(p) AS TEXT))` is the
+strict form.
+
+**Teaching errors.** Names from other libraries throw an error that names
+the call that works: `db.prepare/all/get/run/execute`, `require('sqlite3')`,
+`new Database()`. An unknown option throws with the option list.
+
+## Threat model
+
+Under `FE_CODE` (no namespace and no Landlock), `sandbox_path_check` in
+cclaw's own code is the only wall between the child and the rest of the
+filesystem. SQLite opens files on its own: journals, temporary files, an
+ATTACHed database, the `-shm` of a WAL database. `qjs_sqlite.c` therefore
+puts every file SQLite touches through that check, and shuts every SQL
+route to a second file. The same guards are on under every enforcer.
+Landlock and the mount namespace add a kernel wall beneath them.
+
+`cclaw.db` and `.cclaw_key` are refused by resolved path and by inode
+(`confine_arm`), so a hard link to either is refused too.
+
+| SQLite mechanism | Guard |
+|---|---|
+| The main database file | The path check runs in `pre_open`, which also refuses a symlink and, through `fs_open_read`, anything that is not a regular file. The file is then opened with `SQLITE_OPEN_NOFOLLOW` through the `cclaw_sandbox` VFS. |
+| Every `xOpen`, `xDelete` and `xAccess` call | The VFS runs `sandbox_path_check` (a write check when opening read-write or deleting) and requires a regular file or a missing one: no symlink, no FIFO, no device. A refused `xAccess` returns `SQLITE_IOERR_ACCESS`, never "absent", so a hot journal is never skipped. |
+| `xFullPathname` | The unix VFS resolves symlinks component by component. Our VFS turns `SQLITE_OK_SYMLINK` into `SQLITE_CANTOPEN_SYMLINK`, so a path with a symlink anywhere in it is refused, then runs the path check on the result. The journal name SQLite derives from that result is therefore checked as itself. |
+| The rollback journal (`-journal`) | The `xOpen`, `xAccess` and `xDelete` checks above. A journal that is a symlink, a FIFO, or a hard link to the DB or key makes the open fail. |
+| WAL (`-wal`, `-shm`) | `unixOpenSharedMemory` opens `-shm` with `open(2)`, out of reach of the VFS. So the VFS refuses `SQLITE_OPEN_WAL`, and `-shm` is never reached. A WAL header (byte 18 or 19 = 2, in at least 20 bytes) is refused by name in `pre_open`. `PRAGMA journal_mode = ...` is refused, and the journal mode is set to `DELETE` at open. A stray `-wal` beside a file with a rollback-mode header (SQLite would open it) makes the open fail. |
+| The super-journal | Refused in `xOpen`. It exists only with ATTACH, which is refused. |
+| Temporary files (sorter spill, temp tables, statement journals) | The VFS names the file itself: `$TMPDIR/cclaw-sql-<16 hex>`. `TMPDIR` is the scratch directory under `FE_CODE` and `FE_LANDLOCK`, and `/tmp` (the scratch bind) in the namespace. The name passes the path check and is opened with `O_EXCL`. SQLite's own search, which falls back to `/var/tmp`, `/usr/tmp`, `/tmp` and `.`, is never used. If `TMPDIR` is unusable or not absolute, no file is made and the statement fails. The name lives in the tail of the file object, ended by four NULs, for the file's whole life (D14). `temp_store` and `temp_store_directory` stay refused. |
+| URI file names (`file:x?vfs=unix`) | `SQLITE_CONFIG_URI` is off in the child, `SQLITE_OPEN_URI` is never passed, and a path starting with `file:` is refused. |
+| Another VFS | `cclaw_sandbox` is the default VFS in the child, and only it is named at open. It has no `xDlOpen` and no `xSetSystemCall` (`iVersion` 2). |
+| `ATTACH`, `DETACH`, `VACUUM`, `VACUUM INTO` | The authorizer denies `SQLITE_ATTACH`/`DETACH`; `VACUUM` runs an ATTACH of its own, so it is stopped too. `SQLITE_LIMIT_ATTACHED` is 0, and `ATTACH_CREATE`/`ATTACH_WRITE` are 0. |
+| Extensions | The build has `-DSQLITE_OMIT_LOAD_EXTENSION` (D10), so `load_extension()` does not exist. `DBCONFIG_ENABLE_LOAD_EXTENSION` is 0 and the authorizer denies the name. |
+| Virtual tables | Only `fts5` and `fts5vocab` may be created. The `pragma_*` table-valued functions pass the PRAGMA allowlist. |
+| PRAGMAs | An allowlist. Read only: `page_count`, `page_size`, `freelist_count`, `encoding`, `journal_mode`, `max_page_count`, `data_version` (FTS5 reads it). With a name argument: `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `foreign_key_list`, `integrity_check`, `quick_check`. Read or set: `foreign_keys`, `user_version`, `application_id`, `case_sensitive_like`, `recursive_triggers`, `defer_foreign_keys`. Everything else is denied. |
+| A hostile file's schema | `DEFENSIVE` on, `TRUSTED_SCHEMA` off, `WRITABLE_SCHEMA` off, `mmap_size = 0` (no SIGBUS from a file truncated underneath). A view or trigger that reaches for a refused PRAGMA or function stays refused when it fires. |
+| `readfile()` | `fs_open_read`: the path check, regular files only (a FIFO is refused without blocking), the 2 MiB length limit, SQLite's allocator, and a deadline check every 256 KiB. It is `SQLITE_DIRECTONLY`, so a view or trigger in an opened file cannot call it. |
+
+### Bounds
+
+| Bound | Value | Mechanism |
+|---|---|---|
+| SQLite's heap | soft = `js_heap_mb`, hard = 2 × `js_heap_mb` | `sqlite3_soft/hard_heap_limit64`, process-wide, set only in the `--run-tool` child (D13). Running out is a `NOMEM` whose message names an index or a LIMIT. |
+| Page cache | 2 MiB per handle (main and temp) | `cache_size = -2000` |
+| File size | 64 MiB per database (main and temp) | `max_page_count` = 64 MiB / page size, so a file with 64 KiB pages grows no further |
+| One value | 2 MiB | `SQLITE_LIMIT_LENGTH` |
+| Statement text | 256 KiB | `SQLITE_LIMIT_SQL_LENGTH` |
+| Rows returned | 1000, at most 5000; 2 MiB of values | checked in `collect_rows` |
+| Open handles | 4 per call | `open_count` |
+| Time | the call's deadline | A progress handler runs every 10000 VM steps and interrupts at the deadline, reported as the call's timeout. A busy handler backs off as `db.c` does and gives up after 5 s, or sooner if the call has less time left. |
+
+### What is left (residual risk)
+
+- **A SQLite memory-safety bug is an escape under `FE_CODE`.** A hostile
+  database file (one a script downloaded, say) is parsed by SQLite in the
+  child. Under `FE_CODE` the child has no kernel wall, so a bug that gives
+  code execution reaches everything the agent's uid can. Under Landlock or
+  the namespace it is held by the kernel. The sanitizers in CI and the
+  hostile-file table in `test_qjs_sqlite` cover only the inputs they feed.
+- **Check-then-open race.** Like every `FE_CODE` file call, the path check
+  and the `open(2)` are two steps. A concurrent call by the same agent that
+  swaps a symlink in between can pass the check. Landlock closes this
+  (`FE_LANDLOCK`).
+- **Temporary files have no size cap.** Sorter spill and statement journals
+  in the scratch directory are bounded only by the deadline (the same class
+  as `fs.appendFile`). The 64 MiB cap is per database, not per workspace.
+  A rollback journal can transiently be as large as the database.
+- **A hard link to the key or DB placed in the workspace from outside** is
+  readable in the mount namespace, which masks by path. The path check's
+  inode match refuses it under `FE_CODE` and `FE_LANDLOCK`. The child
+  cannot make such a link (specs/sandbox.md).
+- **Files `open` (sandbox `none`)**: the path check is not armed, so
+  `sqlite()` reaches what the user can. The rest still holds: no WAL,
+  symlinks or FIFOs, temp files only in `TMPDIR`, no extensions, and the
+  bounds.
+
+## Tests
+
+- `test_qjs_sqlite` runs in-process with no sandbox armed. It covers the
+  bindings and result types, the statement rules, the caps, the deadline,
+  the authorizer's verdicts, hostile files (the header table, a corrupt
+  page, a trigger that calls `load_extension`), `readfile`, the teaching
+  errors, and persistence across calls.
+- `test_js_sqlite_escape` runs through the real `--run-tool` child under
+  `FE_CODE`, then `FE_LANDLOCK` and `FE_MOUNTNS`, with a visible skip where
+  the host lacks them. It covers every route to the DB and the key, the WAL
+  and stray `-wal` rows (no `-shm` may appear), the journal symlink and
+  FIFO, `file:` URIs, ATTACH, `VACUUM INTO`, `load_extension`, and
+  `readfile`. It also covers a sort that spills: watched with inotify, its
+  files appear in the scratch directory, and with the scratch directory
+  missing the sort fails with no file anywhere. The deadline, disk and
+  heap bounds (at two heap sizes) are checked too. The file's header says
+  what each row does with its guard removed.

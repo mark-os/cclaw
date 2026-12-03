@@ -116,6 +116,8 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "filename is a function body (args in scope) and must `return`; "
                           "load(path, args) runs another .qjs file that way and returns "
                           "what it returns. "
+                          "sqlite(path) opens a SQLite database file in the workspace "
+                          "(help('sqlite')). "
                           "Objects and arrays come back as JSON, after anything printed; "
                           "a result over 64KB or 2000 lines keeps its start and end and "
                           "names the call that reads the rest.",

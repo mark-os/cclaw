@@ -260,8 +260,9 @@ system directories, `/dev` included, so under `FE_CODE` a file in the host's
 ## files `confined` without a namespace or Landlock: the path check
 
 `FE_CODE` (`sandbox_path_check`) runs before every open, stat, list or write in
-the file tools, js `fs.*`, `http_request`'s `save_to`, `LLM()`'s `images` and a
-js `filename`. It allows what the mount namespace would bind: workspace and
+the file tools, js `fs.*`, `http_request`'s `save_to`, `LLM()`'s `images`, a
+js `filename`, and every file js `sqlite()` opens (through a VFS of its own,
+[js-sqlite.md](js-sqlite.md)). It allows what the mount namespace would bind: workspace and
 scratch rw, grants with their ro/rw (the deepest matching grant decides), the
 system dirs read-only. The path is resolved first — `realpath` of the deepest
 existing ancestor, plus the part not yet created, where a `..` is refused — so

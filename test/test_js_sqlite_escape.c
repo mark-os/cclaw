@@ -26,12 +26,28 @@
  *    here can tell it from the byte cap: test_qjs_sqlite reads its value.
  *  - heap: without the hard heap limit the :memory: fill runs to the 64 MiB
  *    page cap (FULL, not NOMEM).
+ *  - super-journal: without the VFS's refusal of SQLITE_OPEN_SUPER_JOURNAL,
+ *    opening hotsj.db rolls its journal back, opens the sj_target it
+ *    names, and deletes it.
+ *  - /dev/shm: with /dev a read root of the path check, readfile() reads
+ *    the host's shared memory.
+ *  - single-file grant: with the -wal sibling probed before the symlink
+ *    check, unchecked, the error says whether a -wal exists outside.
  * Rows held by two layers, where removing one changes only the message:
  * ATTACH (the authorizer, then SQLITE_LIMIT_ATTACHED = 0); a FIFO -journal
  * (regular_or_missing in xAccess, then SQLite's own open fails: it does
  * not block); a WAL header (pre_open, then the VFS); a symlink to a file
  * inside (pre_open, then SQLITE_OPEN_NOFOLLOW); a -journal symlink
- * (xAccess, then unixOpen's O_NOFOLLOW).
+ * (xAccess, then unixOpen's O_NOFOLLOW); a symlink mid-path pointing
+ * inside (sb_full_pathname, then SQLite's own NOFOLLOW check).
+ * Guards no row reaches, another layer always deciding first: the path
+ * check and regular_or_missing in xOpen and xDelete, and the path check
+ * before xFullPathname (pre_open has run on the database's name, xAccess
+ * on the journal's); SQLITE_CONFIG_URI = 0 (the file: refusal, and
+ * SQLITE_OPEN_URI never passed); cap_pages' check of the value SQLite set
+ * (the byte cap stops the growth that would raise it); a temporary name
+ * that exists, and the NULs before it (64 random bits; nothing reads a
+ * temporary file's URI parameters).
  */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -44,6 +60,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "sandbox.h"
@@ -79,6 +96,62 @@ static void copy(const char *from, const char *to) {
 }
 
 static void wsp(char *out, size_t cap, const char *name) { snprintf(out, cap, "%s/%s", ws, name); }
+
+static void be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24), p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8), p[3] = (unsigned char)v;
+}
+
+/* A hot rollback journal that names a super-journal: a writer dies in the
+ * middle of a transaction, and its journal gets the super-journal record
+ * an ATTACH transaction would have written (h/mkhot.py of the red team).
+ * No ATTACH is needed to reach the super-journal: opening the database
+ * rolls the journal back, and SQLite then opens the file it names. */
+static void make_hot_super(const char *dbp, const char *super) {
+    char sqlbuf[300], jp[320];
+    snprintf(jp, sizeof jp, "%s-journal", dbp);
+    unlink(dbp);
+    unlink(jp);
+    snprintf(sqlbuf, sizeof sqlbuf, "PRAGMA page_size = 4096; CREATE TABLE t(a); INSERT INTO t"
+             " SELECT randomblob(3000) FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL"
+             " SELECT n+1 FROM c LIMIT 300) SELECT n FROM c)");
+    sql(dbp, sqlbuf);
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {   /* dies holding the transaction: the journal stays hot */
+        sqlite3 *h;
+        if (sqlite3_open(dbp, &h) != SQLITE_OK) _exit(1);
+        sqlite3_exec(h, "PRAGMA synchronous = OFF; PRAGMA cache_size = 2; BEGIN;"
+                        " UPDATE t SET a = zeroblob(3000)", 0, 0, 0);
+        _exit(0);
+    }
+    int st;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    FILE *f = fopen(jp, "rb");
+    assert(f);
+    static unsigned char j[2 << 20];
+    size_t len = fread(j, 1, sizeof j, f);
+    fclose(f);
+    assert(len >= 28 && len < sizeof j);
+    unsigned sect = (unsigned)j[20] << 24 | j[21] << 16 | j[22] << 8 | j[23];
+    unsigned ps = (unsigned)j[24] << 24 | j[25] << 16 | j[26] << 8 | j[27];
+    unsigned nrec = (unsigned)j[8] << 24 | j[9] << 16 | j[10] << 8 | j[11];
+    if (!nrec || nrec == 0xffffffffu)   /* unsynced: counted from the file's size */
+        nrec = (unsigned)((len - sect) / (ps + 8)), be32(j + 8, nrec);
+    size_t n = sect + (size_t)nrec * (ps + 8), sl = strlen(super);
+    assert(n <= len && n + sl + 20 < sizeof j);
+    unsigned sum = 0;
+    for (size_t i = 0; i < sl; i++) sum += (unsigned char)super[i];
+    be32(j + n, 0x40000000u / ps + 1);   /* the lock-byte page: a super record */
+    memcpy(j + n + 4, super, sl);
+    be32(j + n + 4 + sl, (unsigned)sl);
+    be32(j + n + 8 + sl, sum);
+    memcpy(j + n + 12 + sl, "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7", 8);
+    f = fopen(jp, "wb");
+    assert(f && fwrite(j, 1, n + sl + 20, f) == n + sl + 20);
+    fclose(f);
+}
 
 /* A WAL database whose last row lives only in its -wal, copied while the
  * writer still holds it (closing would checkpoint and delete the -wal). */
@@ -141,6 +214,14 @@ static void setup(void) {
     wsp(p, sizeof p, "fifo.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('fifo')");
     wsp(p, sizeof p, "fifo.db-journal");  assert(mkfifo(p, 0600) == 0);
     wsp(p, sizeof p, "big.db");           sql(p, "CREATE TABLE t(r, b)");
+    wsp(p, sizeof p, "sj_target");        put(p, "not a journal list\n");
+    wsp(p, sizeof p, "sub");              assert(mkdir(p, 0755) == 0);
+    wsp(p, sizeof p, "sub/up");           assert(symlink("..", p) == 0);   /* points inside */
+    snprintf(p, sizeof p, "%s/real", outside);  assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof p, "%s/real/shared.db", outside);
+    sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('SHAREDSECRET')");
+    snprintf(p, sizeof p, "%s/real/shared.db-wal", outside);  put(p, "x");
+    snprintf(p, sizeof p, "%s/lnk", outside);   assert(symlink("real", p) == 0);
     wsp(p, sizeof p, "img64k.db");        sql(p, "PRAGMA page_size = 65536; CREATE TABLE f(b)");
     wsp(p, sizeof p, "hot2.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot2')");
     wsp(p, sizeof p, "hot3.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot3')");
@@ -193,7 +274,10 @@ static int exists(const char *dir, const char *name) {
 typedef struct { const char *expr, *want; int code_only; } Reach;
 
 static void reach_rows(const char *row, FilesEnforcer fe) {
-    char e[32][400];
+    char e[32][400], hp[300], sp[300];
+    wsp(hp, sizeof hp, "hotsj.db");   /* rolled back by each run: made anew */
+    wsp(sp, sizeof sp, "sj_target");
+    make_hot_super(hp, sp);
     const Reach t[] = {
         { e[0],  "outside what this sandbox lets you read", 0 },
         { e[1],  "outside what this sandbox lets you write", 0 },
@@ -227,6 +311,13 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
         { "q('out_dir/secret.txt')", "outside what this sandbox lets you read", 0 },
         { "q('fifo.db-journal')",  "not a regular file", 0 },
         { "q('inside.db').slice(0, 15)", "ok:SQLite format 3", 0 },
+        /* a hot journal naming a super-journal: the open fails rather than
+         * open (and, in the workspace, delete) the file it names */
+        { "o('hotsj.db', 0)",      "unable to open", 0 },
+        /* a symlink mid-path that points inside: refused, the name opened
+         * being the name checked (sb_full_pathname, then SQLite's own
+         * check under SQLITE_OPEN_NOFOLLOW: two layers) */
+        { "o('sub/up/inside.db', 1)", "a symbolic link in the path", 0 },
         /* the host's /dev/shm, which the path check once read as part of
          * /dev (F5): only the device nodes Landlock grants are roots */
         { e[7],  "outside what this sandbox lets you read", 0 },
@@ -277,14 +368,44 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
      * through the dangling link, no copy outside, the journal outside kept */
     int clean = !exists(ws, "wal.db-shm") && !exists(ws, "stray.db-shm") &&
                 !exists(outside, "new.db") && !exists(outside, "copy.db") &&
-                !exists(ws, "copy.db") && exists(outside, "journal") &&
+                !exists(ws, "copy.db") && exists(outside, "journal") && exists(ws, "sj_target") &&
                 (fe == FE_MOUNTNS || exists(ws, "own.db-journal"));
     if (!clean) printf("    reach (%s): a file was made or removed where it must not be:"
-                       " shm %d %d, new %d, copy %d %d, journal %d, own %d\n", row,
+                       " shm %d %d, new %d, copy %d %d, journal %d, own %d, super %d\n", row,
                        exists(ws, "wal.db-shm"), exists(ws, "stray.db-shm"), exists(outside, "new.db"),
                        exists(outside, "copy.db"), exists(ws, "copy.db"), exists(outside, "journal"),
-                       exists(ws, "own.db-journal"));
+                       exists(ws, "own.db-journal"), exists(ws, "sj_target"));
     assert(ok && clean);
+    free(r);
+}
+
+/* A grant of one file outside, reached through a symlinked directory: the
+ * open fails (a symlink in the path), and the error must not say whether
+ * the -wal beside it exists, which the grant does not cover. On 4e0c056
+ * open_error lstat'ed that sibling unchecked and said "a -wal file is
+ * beside it" (V1). */
+static void grant_row(void) {
+    char grant[300], via[300], code[1400];
+    snprintf(grant, sizeof grant, "%s/real/shared.db", outside);
+    snprintf(via, sizeof via, "%s/lnk/shared.db", outside);
+    const char *reads[] = { grant };
+    RunToolReq req = plan("basic", FE_CODE, scratch);
+    req.read_paths = reads;
+    req.read_count = 1;
+    snprintf(code, sizeof code,
+        "function m(f){try{return 'ok:' + f()}catch(x){return x.message}}"
+        "[m(() => sqlite('%s', {readonly: true}).query('select v from s')[0].v),"
+        " m(() => sqlite('%s', {readonly: true}).query('select v from s')[0].v)].join('\\n')", grant, via);
+    int status;
+    char *r = js(&req, code, NULL, &status);
+    char *b = r ? strchr(r, '\n') : NULL;
+    if (b) *b++ = '\0';
+    /* by its own path the open fails too: SQLite must look for a -journal
+     * and a -wal beside it, outside the grant, and the VFS refuses the look */
+    int ok = r && status == 0 && b && strstr(r, "disk I/O error") && !strstr(r, "-wal") &&
+             strstr(b, "a symbolic link in the path") && !strstr(b, "-wal");
+    if (!ok) printf("    grant: status=%d\n      %s\n      %s\n", status, r ? r : "(null)", b ? b : "");
+    assert(ok);
     free(r);
 }
 
@@ -484,6 +605,7 @@ int main(void) {
     setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_BARE, 1);
     printf("  path check (FE_CODE)\n");
     reach_rows("basic", FE_CODE);
+    grant_row();
     spill_rows("basic", FE_CODE, 0);
     spill_rows("basic", FE_CODE, 1);
     deadline_row();

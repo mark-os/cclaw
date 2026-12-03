@@ -12,7 +12,7 @@ It exists only in the eval host. The channel runner does not have it.
 
 | Call | Returns |
 |---|---|
-| `sqlite(path, {readonly}?)` | A handle. The `path` is a file in the workspace, or a path the agent may write to (read, with `readonly: true`), or `':memory:'`. A missing file is created unless `readonly` is set. At most 4 handles are open at once in one call. |
+| `sqlite(path, {readonly}?)` | A handle. The `path` is a file in the workspace, or a path the agent may write to (read, with `readonly: true`), or `':memory:'`. A grant must cover the file's directory: SQLite looks beside the file for its `-journal` and `-wal`, and a grant of the file alone does not let it. A missing file is created unless `readonly` is set. At most 4 handles are open at once in one call. |
 | `db.query(sql, params?, {limit}?)` | The rows of one statement, as objects keyed by column name. The default `limit` is 1000 rows and the most is 5000. More rows than the limit, or more than 2 MiB of values, throws. |
 | `db.exec(sql, params?)` | `{changes, lastInsertRowid}`. Without `params` the text may hold several statements; with `params` it must hold exactly one. |
 | `db.transaction(fn)` | What `fn(db)` returns. It runs between `BEGIN IMMEDIATE` and `COMMIT`; if `fn` throws, it rolls back and rethrows. This is prelude JS. |
@@ -80,19 +80,19 @@ Landlock and the mount namespace add a kernel wall beneath them.
 |---|---|
 | The main database file | The path check runs in `pre_open`, which also refuses a symlink and, through `fs_open_read`, anything that is not a regular file. The file is then opened with `SQLITE_OPEN_NOFOLLOW` through the `cclaw_sandbox` VFS. |
 | Every `xOpen`, `xDelete` and `xAccess` call | The VFS runs `sandbox_path_check` (a write check when opening read-write or deleting) and requires a regular file or a missing one: no symlink, no FIFO, no device. A refused `xAccess` returns `SQLITE_IOERR_ACCESS`, never "absent", so a hot journal is never skipped. |
-| `xFullPathname` | The unix VFS resolves symlinks component by component. Our VFS turns `SQLITE_OK_SYMLINK` into `SQLITE_CANTOPEN_SYMLINK`, so a path with a symlink anywhere in it is refused, then runs the path check on the result. The journal name SQLite derives from that result is therefore checked as itself. |
+| `xFullPathname` | The unix VFS resolves symlinks component by component. Our VFS runs the path check on the name first (the unix VFS `lstat`s and `readlink`s every component), turns `SQLITE_OK_SYMLINK` into `SQLITE_CANTOPEN_SYMLINK`, so a path with a symlink anywhere in it is refused, then runs the path check on the result. The journal name SQLite derives from that result is therefore checked as itself. |
 | The rollback journal (`-journal`) | The `xOpen`, `xAccess` and `xDelete` checks above. A journal that is a symlink, a FIFO, or a hard link to the DB or key makes the open fail. |
-| WAL (`-wal`, `-shm`) | `unixOpenSharedMemory` opens `-shm` with `open(2)`, out of reach of the VFS. So the VFS refuses `SQLITE_OPEN_WAL`, and `-shm` is never reached. A WAL header (byte 18 or 19 = 2, in at least 20 bytes) is refused by name in `pre_open`. `PRAGMA journal_mode = ...` is refused, and the journal mode is set to `DELETE` at open. A stray `-wal` beside a file with a rollback-mode header (SQLite would open it) makes the open fail. |
-| The super-journal | Refused in `xOpen`. It exists only with ATTACH, which is refused. |
-| Temporary files (sorter spill, temp tables, statement journals) | The VFS names the file itself: `$TMPDIR/cclaw-sql-<16 hex>`. `TMPDIR` is the scratch directory under `FE_CODE` and `FE_LANDLOCK`, and `/tmp` (the scratch bind) in the namespace. The name passes the path check and is opened with `O_EXCL`. SQLite's own search, which falls back to `/var/tmp`, `/usr/tmp`, `/tmp` and `.`, is never used. If `TMPDIR` is unusable or not absolute, no file is made and the statement fails. The name lives in the tail of the file object, ended by four NULs, for the file's whole life (D14). `temp_store` and `temp_store_directory` stay refused. The temporary files of the process hold at most 256 MiB together (Bounds). |
+| WAL (`-wal`, `-shm`) | `unixOpenSharedMemory` opens `-shm` with `open(2)`, out of reach of the VFS. So the VFS refuses `SQLITE_OPEN_WAL`, and `-shm` is never reached. A WAL header (byte 18 or 19 = 2, in at least 20 bytes) is refused by name in `pre_open`. `PRAGMA journal_mode = ...` is refused, and the journal mode is set to `DELETE` at open. A stray `-wal` beside a file with a rollback-mode header (SQLite would open it) makes the open fail. The VFS never deletes a `-wal`: SQLite deletes one beside an empty file, even on a read-only open, and that file is not the handle's. Either way the script is told a `-wal` is beside it, where the path check lets the VFS look at that name. |
+| The super-journal | Refused in `xOpen`. ATTACH, which writes one, is refused, but a hot journal can name one without it: rolling the journal back makes SQLite open the file it names (and, if it is in the workspace, delete it). The refusal makes that open fail, and the named file is left alone. |
+| Temporary files (sorter spill, temp tables, statement journals) | The VFS names the file itself: `$TMPDIR/cclaw-sql-<16 hex>`. `TMPDIR` is the scratch directory under `FE_CODE` and `FE_LANDLOCK`, and `/tmp` (the scratch bind) in the namespace. The name passes the path check, is drawn again while a file of that name exists (`unixOpen`, refused by `O_EXCL`, would open the existing file read-only and unlink it), and is opened with `O_EXCL`; an open that comes back read-only is refused. SQLite's own search, which falls back to `/var/tmp`, `/usr/tmp`, `/tmp` and `.`, is never used. If `TMPDIR` is unusable or not absolute, no file is made and the statement fails. The name lives in the tail of the file object, with four NULs on each side as an `sqlite3_filename` has, for the file's whole life (D14). `temp_store` and `temp_store_directory` stay refused. The temporary files of the process hold at most 256 MiB together (Bounds). |
 | URI file names (`file:x?vfs=unix`) | `SQLITE_CONFIG_URI` is off in the child, `SQLITE_OPEN_URI` is never passed, and a path starting with `file:` is refused. |
 | Another VFS | `cclaw_sandbox` is the default VFS in the child, and only it is named at open. It has no `xDlOpen` and no `xSetSystemCall` (`iVersion` 2). |
 | `ATTACH`, `DETACH`, `VACUUM`, `VACUUM INTO` | The authorizer denies `SQLITE_ATTACH`/`DETACH`; `VACUUM` runs an ATTACH of its own, so it is stopped too. `SQLITE_LIMIT_ATTACHED` is 0, and `ATTACH_CREATE`/`ATTACH_WRITE` are 0. |
 | Extensions | The build has `-DSQLITE_OMIT_LOAD_EXTENSION` (D10), so `load_extension()` does not exist. `DBCONFIG_ENABLE_LOAD_EXTENSION` is 0 and the authorizer denies the name. |
 | Virtual tables | Only `fts5` and `fts5vocab` may be created. The `pragma_*` table-valued functions pass the PRAGMA allowlist. |
 | PRAGMAs | An allowlist. Read only: `page_count`, `page_size`, `freelist_count`, `encoding`, `journal_mode`, `max_page_count`, `data_version` (FTS5 reads it). With a name argument: `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `foreign_key_list`, `integrity_check`, `quick_check`. Read or set: `foreign_keys`, `user_version`, `application_id`, `case_sensitive_like`, `recursive_triggers`, `defer_foreign_keys`. Everything else is denied. |
-| A hostile file's schema | `DEFENSIVE` on, `TRUSTED_SCHEMA` off, `WRITABLE_SCHEMA` off, `mmap_size = 0` (no SIGBUS from a file truncated underneath). A view or trigger that reaches for a refused PRAGMA or function stays refused when it fires. |
-| `readfile()` | `fs_open_read`: the path check, regular files only (a FIFO is refused without blocking), the 2 MiB length limit, SQLite's allocator, and a deadline check every 256 KiB. It is `SQLITE_DIRECTONLY`, so a view or trigger in an opened file cannot call it. |
+| A hostile file's schema | `DEFENSIVE` on, `TRUSTED_SCHEMA` off, `WRITABLE_SCHEMA` off, `mmap_size = 0` (no SIGBUS from a file truncated underneath). The statement limits (Bounds) are set before the schema is read, so its `CREATE` statements are parsed under them: a file with a table of more than 256 columns, an expression deeper than 100 or a statement over 256 KiB does not open. A view or trigger that reaches for a refused PRAGMA or function stays refused when it fires. |
+| `readfile()` | `fs_open_read`: the path check, regular files only (a FIFO is refused without blocking), the 2 MiB length limit, SQLite's allocator, and a deadline check every 256 KiB. It reads to the end of the file, not to the size `stat` gives (a file in `/proc` says 0). It is `SQLITE_DIRECTONLY`, so nothing in an opened file's schema can call it: a view, trigger, `CHECK`, generated column, `DEFAULT` or index there is refused, most of them at the open. A `TEMP` view or trigger the script creates itself can call it, which reaches nothing the script could not read by calling it directly. |
 
 ### Bounds
 
@@ -104,9 +104,9 @@ Landlock and the mount namespace add a kernel wall beneath them.
 | Temporary files | 256 MiB live, all of them in the process together (4 × the database cap) | The VFS counts each temporary file's extent (sorter spill, temp tables, statement journals, the transient tables of `DISTINCT`, `UNION` and `GROUP BY`) and refuses a write past the total with `SQLITE_FULL`; a closed file gives its share back |
 | One value | 2 MiB | `SQLITE_LIMIT_LENGTH` |
 | Statement text | 256 KiB | `SQLITE_LIMIT_SQL_LENGTH` |
-| Rows returned | 1000, at most 5000; 2 MiB of values | checked in `collect_rows` |
+| Rows returned | 1000, at most 5000; 2 MiB of values | checked in `collect_rows`, column by column before each value is built |
 | Open handles | 4 per call | `open_count` |
-| Time | the call's deadline | A progress handler runs every 10000 VM steps and interrupts at the deadline, reported as the call's timeout. A busy handler backs off as `db.c` does and gives up after 5 s, or sooner if the call has less time left. |
+| Time | the call's deadline, then the broker's kill | A progress handler runs every 10000 VM steps and interrupts at the deadline, reported as the call's timeout (at the open too). It runs only between VM steps: work inside one step (`instr`, `replace` or `trim` over 2 MiB values, an FTS5 `'rebuild'`, the sort of a `CREATE INDEX`) or while a statement is prepared (a long chain of views) does not reach it, and is ended by the broker's kill at the call's timeout, at most 600 s of CPU. A busy handler backs off as `db.c` does and gives up after 5 s, or sooner if the call has less time left. |
 
 ### What is left (residual risk)
 
@@ -139,17 +139,25 @@ Landlock and the mount namespace add a kernel wall beneath them.
 ## Tests
 
 - `test_qjs_sqlite` runs in-process with no sandbox armed. It covers the
-  bindings and result types, the statement rules, the caps, the deadline,
-  the authorizer's verdicts, hostile files (the header table, a corrupt
-  page, a trigger that calls `load_extension`), `readfile`, the teaching
-  errors, and persistence across calls.
+  bindings and result types, the statement rules, script code that runs
+  inside a call (getters and Proxies), the caps and the statement limits,
+  the deadline (in a statement and in an open), the busy handler, the
+  authorizer's verdicts (the `pragma_*` functions included), hostile files
+  (the header table, a corrupt page, a schema past the limits, a `-wal`
+  beside an empty file, a trigger that calls `load_extension`), `readfile`
+  (in an opened file's schema, and a `/proc` file), the teaching errors, and
+  persistence across calls.
 - `test_js_sqlite_escape` runs through the real `--run-tool` child under
   `FE_CODE`, then `FE_LANDLOCK` and `FE_MOUNTNS`, with a visible skip where
   the host lacks them. It covers every route to the DB and the key, the WAL
   and stray `-wal` rows (no `-shm` may appear), the journal symlink and
-  FIFO, `file:` URIs, ATTACH, `VACUUM INTO`, `load_extension`, and
-  `readfile`. It also covers a sort that spills: watched with inotify, its
-  files appear in the scratch directory, and with the scratch directory
-  missing the sort fails with no file anywhere. The deadline, disk and
-  heap bounds (at two heap sizes) are checked too. The file's header says
-  what each row does with its guard removed.
+  FIFO, a hot journal that names a super-journal, a symlink mid-path,
+  `file:` URIs, ATTACH, `VACUUM INTO`, `load_extension`, `readfile`, the
+  host's `/dev/shm`, and a single-file grant. It also covers a sort that
+  spills: watched with inotify, its files appear in the scratch directory,
+  and with the scratch directory missing the sort fails with no file
+  anywhere. The deadline, the byte caps (a page size changed under the
+  handle, a hot journal's page count, the temporary files) and the heap
+  bound (at two heap sizes) are checked too. The file's header says what
+  each row does with its guard removed, and which guards sit behind another
+  layer that no row can get past.

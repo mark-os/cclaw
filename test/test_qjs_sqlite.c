@@ -10,6 +10,7 @@
 #include "qjs_helpers.h"
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -165,6 +166,20 @@ static void test_caps(void) {
             "[e, typeof sqlite(':memory:').query].join('|')",
           "RangeError: sqlite: at most 4 databases open at once in one call — db.close() one you are done with|function", 0, 0 },
         { M "m(() => d.query('select ' + '1+'.repeat(140000) + '1'))", "RangeError: db.query(sql, params?, {limit}?): the SQL is longer than 256 KiB", 1, 0 },
+        /* the 2 MiB is counted column by column, before a value is built:
+         * on 421b415 a wide row filled the js heap first (out of memory) */
+        { M "m(() => d.query('select ' + Array(20).fill(0).map((z, i) => 'zeroblob(2000000) c' + i).join()))",
+          "RangeError: db.query: the rows come to more than 2 MiB", 1, 0 },
+        /* the statement limits, each one past its value (T3). ATTACHED = 0
+         * sits behind the authorizer, which refuses ATTACH first */
+        { M "[['select ' + Array(257).fill(1).join(), 'too many columns'],"
+            " ['select ' + '1+('.repeat(100) + '1' + ')'.repeat(100), 'Expression tree is too large'],"
+            " [Array(66).fill('select 1').join(' union all '), 'too many terms in compound SELECT'],"
+            " ['select max(' + Array(33).fill(1).join() + ')', 'too many arguments on function max'],"
+            " [\"select 'a' like '\" + 'a'.repeat(1025) + \"'\", 'LIKE or GLOB pattern too complex'],"
+            " ['select ?1000', 'variable number must be between ?1 and ?999']"
+            "].map(r => { var e = m(() => d.query(r[0])); return e.indexOf(r[1]) >= 0 ? 'ok' : e; }).join()",
+          "ok,ok,ok,ok,ok,ok", 0, 0 },
         /* the page caps, main and temp, in 4 KiB pages: 64 MiB. The VFS's
          * byte cap gives the same FULL, so only their value shows them */
         { M "var f = sqlite('caps.db'); [f.query('pragma max_page_count')[0].max_page_count,"
@@ -194,9 +209,22 @@ static void test_authorizer(void) {
           "Error: db.exec: not allowed in the sandbox: PRAGMA page|Error: db.exec: not allowed in the sandbox: PRAGMA lock|"
           "Error: db.exec: not allowed in the sandbox: PRAGMA cell|Error: db.exec: not allowed in the sandbox: PRAGMA hard|"
           "Error: db.exec: not allowed in the sandbox: PRAGMA data", 0, 0 },
-        /* the table-valued form goes through the same allowlist */
-        { M "[m(() => d.query(\"select * from pragma_journal_mode('wal')\")), d.query('select * from pragma_journal_mode')[0].journal_mode].join('|')",
-          "|memory", 1, 0 },
+        /* the table-valued form goes through the same allowlist (a
+         * pragma_journal_mode('wal') row passed for another reason: its
+         * argument is a schema name, so SQLite refused 'wal' itself) */
+        { M "[m(() => d.query('select * from pragma_compile_options')), m(() => d.query('select * from pragma_function_list')),"
+            " d.query('select * from pragma_journal_mode')[0].journal_mode].map(s => String(s).split(' (allowed')[0]).join('|')",
+          "Error: db.query: not allowed in the sandbox: PRAGMA compile_options|"
+          "Error: db.query: not allowed in the sandbox: PRAGMA function_list|memory", 0, 0 },
+        /* the write form of a read-only PRAGMA, and settings of the temp
+         * schema, are refused as the main ones are */
+        { M "[\"encoding = 'UTF-16'\", 'temp.max_page_count = 99999999', 'temp.journal_mode = memory', 'temp.cache_size = 100000']"
+            ".map(s => m(() => d.exec('pragma ' + s)).indexOf('not allowed in the sandbox: PRAGMA') > 0).join()",
+          "true,true,true,true", 0, 0 },
+        /* defensive: FTS5's shadow tables are written by FTS5 alone */
+        { M "d.exec(\"create virtual table f using fts5(b); insert into f values ('x')\");"
+            "[m(() => d.exec(\"insert into f_data values (99, x'00')\")), m(() => d.exec('delete from f_content'))].join('|')",
+          "Error: db.exec: table f_data may not be modified|Error: db.exec: table f_content may not be modified", 0, 0 },
         { M "d.exec('create table t(a, b)'); d.exec('pragma user_version = 7');"
             "[d.query('pragma user_version')[0].user_version, d.query('pragma table_info(t)').length, d.query('select count(*) n from pragma_table_info(\\'t\\')')[0].n,"
             " d.query('pragma page_size')[0].page_size, d.query('pragma integrity_check')[0].integrity_check, d.query('pragma foreign_keys')[0].foreign_keys].join()",
@@ -231,6 +259,80 @@ static void test_deadline(void) {
     free(r);
 }
 
+static double since(const struct timespec *t0) {
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (double)(t1.tv_sec - t0->tv_sec) + (double)(t1.tv_nsec - t0->tv_nsec) / 1e9;
+}
+
+/* The deadline inside an open: a schema of 10000 views takes SQLite ~0.1 s
+ * to read, and the script opens it until the deadline lands in one of
+ * those reads. It is the call's timeout; on 421b415 it was "sqlite(...):
+ * interrupted", an ordinary error (V11). (Landing between two opens, in
+ * the script, is the timeout too: then the row cannot fail on the old
+ * code, which is rare.) */
+static void test_open_deadline(void) {
+    sqlite3 *db;
+    unlink("views.db");
+    assert(sqlite3_open("views.db", &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "create table t(a, b, c); pragma writable_schema = on;"
+        " insert into sqlite_schema(type, name, tbl_name, rootpage, sql) select 'view', 'v' || n,"
+        " 'v' || n, 0, 'CREATE VIEW v' || n || ' AS SELECT a, b, c, a + b + c s FROM t WHERE a > ' || n"
+        " || ' AND b LIKE ''x%'' ORDER BY c' from (with recursive c(n) as (select 1 union all"
+        " select n + 1 from c limit 10000) select n from c); pragma writable_schema = off",
+        NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    int is_error = 0;
+    char *r = run("for (;;) sqlite('views.db', {readonly: true}).close()", 1, &is_error);
+    int ok = r && is_error && strstr(r, "timed out") && !strstr(r, "interrupted");
+    if (!ok) printf("    open deadline: err=%d %s\n", is_error, r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
+/* The busy handler: a write waits, backing off, while another connection
+ * holds the lock, and goes ahead when it lets go; it gives up with the
+ * locked message, before the deadline, when the lock stays. Without the
+ * handler the first row fails at once; without its check of the time left
+ * the second waits the whole 5 s (T5). */
+static sqlite3 *g_holder;
+
+static void *let_go(void *arg) {
+    (void)arg;
+    struct timespec ts = { 0, 150 * 1000000L };
+    nanosleep(&ts, NULL);
+    sqlite3_exec(g_holder, "commit", NULL, NULL, NULL);
+    return NULL;
+}
+
+static void test_busy(void) {
+    unlink("busy.db");
+    assert(sqlite3_open("busy.db", &g_holder) == SQLITE_OK);
+    assert(sqlite3_exec(g_holder, "create table k(v); begin immediate", NULL, NULL, NULL) == SQLITE_OK);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, let_go, NULL) == 0);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int is_error = 0;
+    char *r = run("var d = sqlite('busy.db'); d.exec('insert into k values (1)').changes", 5, &is_error);
+    double took = since(&t0);
+    pthread_join(th, NULL);
+    int ok = r && !is_error && !strcmp(r, "1") && took >= 0.1;
+    if (!ok) printf("    busy, let go: %.2fs err=%d %s\n", took, is_error, r ? r : "(null)");
+    assert(ok);
+    free(r);
+
+    assert(sqlite3_exec(g_holder, "begin immediate", NULL, NULL, NULL) == SQLITE_OK);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = run("var d = sqlite('busy.db'); d.exec('insert into k values (2)')", 1, &is_error);
+    took = since(&t0);
+    ok = r && is_error && strstr(r, "database is locked by another call") && took < 1.5;
+    if (!ok) printf("    busy, held: %.2fs err=%d %s\n", took, is_error, r ? r : "(null)");
+    assert(ok);
+    free(r);
+    sqlite3_close(g_holder);   /* rolls the held transaction back */
+}
+
 static void put_bytes(const char *path, const void *p, size_t n) {
     FILE *f = fopen(path, "wb");
     assert(f);
@@ -246,6 +348,26 @@ static void make_db(const char *path, const char *sql) {
     char *err = NULL;
     int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
     if (rc) printf("    make_db %s: %s\n", path, err ? err : "?");
+    assert(rc == SQLITE_OK);
+    sqlite3_close(db);
+}
+
+/* A file whose schema calls readfile(): made with a stand-in, marked
+ * deterministic, as a CHECK, a generated column or an index requires. */
+static void stand_in(sqlite3_context *c, int argc, sqlite3_value **argv) {
+    (void)argc; (void)argv;
+    sqlite3_result_blob(c, "x", 1, SQLITE_STATIC);
+}
+
+static void make_db_rf(const char *path, const char *sql) {
+    sqlite3 *db;
+    unlink(path);
+    assert(sqlite3_open(path, &db) == SQLITE_OK);
+    assert(sqlite3_create_function(db, "readfile", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
+                                   stand_in, NULL, NULL) == SQLITE_OK);
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (rc) printf("    make_db_rf %s: %s\n", path, err ? err : "?");
     assert(rc == SQLITE_OK);
     sqlite3_close(db);
 }
@@ -282,6 +404,19 @@ static void test_hostile(void) {
                        "create view v as select * from pragma_journal_mode('wal');"
                        "create table u(x); create trigger tu after insert on u begin"
                        " insert into u2 select 1; end; create table u2(y);");
+    /* a view deeper than the expression limit (100): parsed when the
+     * schema is read, which on 421b415 ran before the limits were set, so
+     * the open succeeded (V6). A query of the view is refused either way */
+    char deep[2048] = "create view v as select ";
+    for (int i = 0; i < 150; i++) strcat(deep, "1+(");
+    strcat(deep, "1");
+    for (int i = 0; i < 150; i++) strcat(deep, ")");
+    strcat(deep, " x");
+    make_db("deep.db", deep);
+    /* an empty file with a -wal beside it: SQLite deletes such a -wal, even
+     * on a read-only open (421b415 let it) */
+    put_bytes("empty0.db", h, 0);
+    put_bytes("empty0.db-wal", "not this handle's", 17);
     /* a leaf page overwritten with noise */
     make_db("corrupt.db", "create table t(x); insert into t select zeroblob(100) from"
                           " (with recursive c(n) as (select 1 union all select n+1 from c limit 200) select n from c);");
@@ -308,6 +443,10 @@ static void test_hostile(void) {
             " (x.exec('insert into u values (1)'), x.query('select count(*) n from u2')[0].n)].join('|')",
           "Error: db.exec: no such function: load_extension|Error: db.query: unsafe use of virtual table \"pragma_journal_mode\"|1", 0, 0 },
         { M "var x = sqlite('corrupt.db'); m(() => x.query('select count(*) n, sum(length(x)) s from t')[0].s)", "Error: db.query: database disk image is malformed", 1, 0 },
+        { M "m(() => (sqlite('deep.db', {readonly: true}), 'opened'))", "Expression tree is too large (maximum depth 100)", 1, 0 },
+        { M "[m(() => sqlite('empty0.db', {readonly: true})), m(() => sqlite('empty0.db')), fs.existsSync('empty0.db-wal')].join('|')",
+          "TypeError: sqlite('empty0.db'): a -wal file is beside it: WAL mode is not opened in the sandbox|"
+          "TypeError: sqlite('empty0.db'): a -wal file is beside it: WAL mode is not opened in the sandbox|true", 0, 0 },
     };
     rows(t, sizeof(t) / sizeof(t[0]), "hostile");
 }
@@ -331,6 +470,14 @@ static void test_readfile(void) {
     assert(mkdir("adir", 0755) == 0 || errno == EEXIST);
     unlink("rf.fifo");
     assert(mkfifo("rf.fifo", 0600) == 0);
+    static const char *const ddl[][2] = {
+        { "rf_check.db", "create table t(x check (readfile('big.json') is not null))" },
+        { "rf_gen.db", "create table t(x, y as (readfile('big.json')) stored)" },
+        { "rf_default.db", "create table t(x, y default (readfile('big.json')))" },
+        { "rf_index.db", "create table t(x); create index i on t(readfile(x))" },
+        { "rf_partial.db", "create table t(x); create index i on t(x) where readfile('big.json') is not null" },
+    };
+    for (size_t i = 0; i < sizeof ddl / sizeof ddl[0]; i++) make_db_rf(ddl[i][0], ddl[i][1]);
     make_db("rfview.db", "create view v as select readfile('big.json') b;"
                          " create table t(x); create table log(b); create trigger tr after insert on t"
                          " begin insert into log values (readfile('big.json')); end;");
@@ -345,6 +492,14 @@ static void test_readfile(void) {
           "Error: db.query: string or blob too big (one value holds at most 2 MiB here)", 0, 0 },
         { M "var x = sqlite('rfview.db'); [m(() => x.query('select length(b) n from v')), m(() => x.exec('insert into t values (1)'))].join('|')",
           "Error: db.query: unsafe use of readfile()|Error: db.exec: unsafe use of readfile()", 0, 0 },
+        /* nor a CHECK, a generated column, a DEFAULT or an index in it: most
+         * refuse the file at the open, when the schema is resolved */
+        { M "['check', 'gen', 'default', 'index', 'partial'].map(n => m(() => { var x = sqlite('rf_' + n + '.db');"
+            " try { return x.exec('insert into t(x) values (1)').changes } finally { x.close() } })"
+            ".indexOf('unsafe use of readfile()') > 0).join()", "true,true,true,true,true", 0, 0 },
+        /* a file that says it is empty and is not: read to its end. On
+         * 421b415 a /proc file came back as 0 bytes (V8) */
+        { M "d.query(\"select length(readfile('/proc/version')) > 0 n\")[0].n", "1", 0, 0 },
     };
     rows(t, sizeof(t) / sizeof(t[0]), "readfile");
 }
@@ -408,6 +563,8 @@ int main(void) {
     RUN(test_caps);
     RUN(test_authorizer);
     RUN(test_deadline);
+    RUN(test_open_deadline);
+    RUN(test_busy);
     RUN(test_hostile);
     RUN(test_readfile);
     RUN(test_teaching);

@@ -143,6 +143,8 @@ static int sb_open_real(const char *name, sqlite3_file *f, int flags, int *out, 
     SbFile *s = (SbFile *)f;
     int got = 0;
     int rc = g_unix->xOpen(g_unix, name, REAL(f), flags, &got);
+    /* read-only is what unixOpen falls back to for a file that exists */
+    if (rc == SQLITE_OK && temp && (got & SQLITE_OPEN_READONLY)) rc = SQLITE_CANTOPEN;
     if (rc != SQLITE_OK) {
         if (REAL(f)->pMethods) REAL(f)->pMethods->xClose(REAL(f));
         return rc;
@@ -164,19 +166,28 @@ static int regular_or_missing(const char *p) {
 
 /* A temporary file's name, in the scratch directory and nowhere else: no
  * usable TMPDIR, no file. The unix VFS keeps the pointer for the file's
- * life and reads it as an sqlite3_filename (past the first NUL), so it is
- * written into the tail of the file object (szOsFile below) with four
- * NULs after it. */
-static int temp_name(char *out, size_t cap) {
+ * life and reads it as an sqlite3_filename, which has four NULs on each
+ * side, so it is written into the tail of the file object (szOsFile below)
+ * as 0000name0000; *name is set past the leading four. A name that exists
+ * is drawn again: unixOpen, refused by O_EXCL, would open the existing file
+ * read-only and unlink it. */
+static int temp_name(char *out, size_t cap, char **name) {
     const char *dir = getenv("TMPDIR");
-    if (!dir || dir[0] != '/') return -1;
-    unsigned char r[8];
-    sqlite3_randomness((int)sizeof r, r);
-    int n = snprintf(out, cap, "%s/" SQL_TEMP_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x", dir,
-                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-    if (n < 0 || (size_t)n + 4 > cap) return -1;
-    memset(out + n, 0, 4);
-    return sandbox_path_check(out, 1);
+    if (!dir || dir[0] != '/' || cap < 8) return -1;
+    memset(out, 0, 4);
+    char *p = out + 4;
+    for (int tries = 0; tries < 8; tries++) {
+        unsigned char r[8];
+        struct stat st;
+        sqlite3_randomness((int)sizeof r, r);
+        int n = snprintf(p, cap - 4, "%s/" SQL_TEMP_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x", dir,
+                         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        if (n < 0 || (size_t)n + 8 > cap) return -1;
+        memset(p + n, 0, 4);
+        if (sandbox_path_check(p, 1) != 0) return -1;
+        if (lstat(p, &st) != 0 && errno == ENOENT) { *name = p; return 0; }
+    }
+    return -1;
 }
 
 static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int flags, int *out) {
@@ -185,13 +196,15 @@ static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int f
     int type = flags & 0x0FFF00;
     /* WAL: unixOpenSharedMemory opens <db>-shm with open(2) directly, past
      * every check here; refusing the -wal itself means it is never reached.
-     * A super-journal only exists with ATTACH, which is refused. */
+     * A super-journal is named by a hot journal (no ATTACH needed): opening
+     * it would read the file and, in the workspace, delete it. */
     if (type == SQLITE_OPEN_WAL || type == SQLITE_OPEN_SUPER_JOURNAL) return SQLITE_CANTOPEN;
     if (!name) {
         if (!(flags & SQLITE_OPEN_DELETEONCLOSE) || !(flags & SQLITE_OPEN_CREATE)) return SQLITE_CANTOPEN;
-        char *tmp = (char *)REAL(f) + g_unix->szOsFile;
-        if (temp_name(tmp, (size_t)g_unix->mxPathname + 8) != 0) return SQLITE_CANTOPEN;
-        /* O_EXCL: never an existing file, never through a link */
+        char *tmp = NULL;
+        if (temp_name((char *)REAL(f) + g_unix->szOsFile, (size_t)g_unix->mxPathname + 12, &tmp) != 0)
+            return SQLITE_CANTOPEN;
+        /* a name that did not exist; O_EXCL (and O_NOFOLLOW) at the open */
         return sb_open_real(tmp, f, flags | SQLITE_OPEN_EXCLUSIVE, out, 1, 0);
     }
     if (sandbox_path_check(name, (flags & SQLITE_OPEN_READWRITE) != 0) != 0 ||
@@ -201,9 +214,17 @@ static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int f
                         type == SQLITE_OPEN_MAIN_DB ? SQL_DB_BYTES : SQL_JOURNAL_BYTES);
 }
 
+/* "-wal" at the end of a name: a WAL file, which is never opened here. */
+static int is_wal(const char *name) {
+    size_t n = strlen(name);
+    return n >= 4 && !strcmp(name + n - 4, "-wal");
+}
+
+/* Never a -wal: SQLite deletes one beside an empty database even on a
+ * read-only open, and that file is not this handle's to remove. */
 static int sb_delete(sqlite3_vfs *v, const char *name, int sync_dir) {
     (void)v;
-    if (!name || sandbox_path_check(name, 1) != 0 || !regular_or_missing(name))
+    if (!name || is_wal(name) || sandbox_path_check(name, 1) != 0 || !regular_or_missing(name))
         return SQLITE_IOERR_DELETE;
     return g_unix->xDelete(g_unix, name, sync_dir);
 }
@@ -223,6 +244,8 @@ static int sb_access(sqlite3_vfs *v, const char *name, int flags, int *res) {
  * beside it, are the names checked. */
 static int sb_full_pathname(sqlite3_vfs *v, const char *name, int n, char *out) {
     (void)v;
+    /* checked first too: the unix VFS lstats and readlinks every component */
+    if (sandbox_path_check(name, 0) != 0) return SQLITE_CANTOPEN;
     int rc = g_unix->xFullPathname(g_unix, name, n, out);
     if (rc == SQLITE_OK_SYMLINK) return SQLITE_CANTOPEN_SYMLINK;
     if (rc != SQLITE_OK) return rc;
@@ -262,7 +285,7 @@ static int sb_init(JSContext *ctx) {
     if (!g_unix || g_unix->iVersion < 2 || !g_unix->xCurrentTimeInt64) return -1;
     g_vfs = (sqlite3_vfs){
         .iVersion = 2,   /* no xSetSystemCall: nothing may swap the syscalls */
-        .szOsFile = (int)SB_HDR + g_unix->szOsFile + g_unix->mxPathname + 8,
+        .szOsFile = (int)SB_HDR + g_unix->szOsFile + g_unix->mxPathname + 12,
         .mxPathname = g_unix->mxPathname,
         .zName = "cclaw_sandbox",
         .xOpen = sb_open,
@@ -553,7 +576,9 @@ static int cap_pages(sqlite3 *db, const char *schema) {
  * as fs.readFile: the path check, regular files only (a FIFO is refused
  * without blocking). A refusal is an error rather than the shell's NULL, so
  * a script is told why. The deadline is checked between chunks. It is
- * DIRECTONLY: a view or trigger in a file the script opened cannot call it.
+ * DIRECTONLY: nothing in an opened file's schema can call it (a TEMP view
+ * or trigger the script makes itself can, reaching only what it could read
+ * directly).
  * There is no writefile. */
 #define READFILE_CHUNK (256 * 1024)
 
@@ -577,10 +602,13 @@ static void sql_readfile(sqlite3_context *c, int argc, sqlite3_value **argv) {
         sqlite3_result_error_toobig(c);
         return;
     }
-    size_t want = (size_t)st.st_size, got = 0;
-    char *buf = sqlite3_malloc64(want ? want : 1);
-    if (!buf) { close(fd); sqlite3_result_error_nomem(c); return; }
-    while (got < want) {
+    /* To the end of the file, not to st_size: a file in /proc says 0 and
+     * has bytes, and a file may grow while it is read. One byte past the
+     * cap is TOOBIG. */
+    size_t room = st.st_size > 0 ? (size_t)st.st_size + 1 : 4096, got = 0;
+    char *buf = sqlite3_malloc64(room);
+    for (;;) {
+        if (!buf) { close(fd); sqlite3_result_error_nomem(c); return; }
         if (d->ctx && qjs_past_deadline(d->ctx)) {
             d->timed_out = 1;
             close(fd);
@@ -588,7 +616,7 @@ static void sql_readfile(sqlite3_context *c, int argc, sqlite3_value **argv) {
             sqlite3_result_error_code(c, SQLITE_INTERRUPT);
             return;
         }
-        size_t n = want - got < READFILE_CHUNK ? want - got : READFILE_CHUNK;
+        size_t n = room - got < READFILE_CHUNK ? room - got : READFILE_CHUNK;
         ssize_t r = fs_read_upto(fd, buf + got, n);
         if (r < 0) {
             char msg[320];
@@ -599,7 +627,20 @@ static void sql_readfile(sqlite3_context *c, int argc, sqlite3_value **argv) {
             return;
         }
         got += (size_t)r;
-        if ((size_t)r < n) break;   /* the file shrank: what is there */
+        if ((sqlite3_int64)got > cap) {
+            close(fd);
+            sqlite3_free(buf);
+            sqlite3_result_error_toobig(c);
+            return;
+        }
+        if ((size_t)r < n) break;   /* the end of the file */
+        if (got == room) {
+            size_t more = room * 2 > (size_t)cap + 1 ? (size_t)cap + 1 : room * 2;
+            char *nb = sqlite3_realloc64(buf, more);
+            if (!nb) sqlite3_free(buf);
+            buf = nb;
+            room = more;
+        }
     }
     close(fd);
     sqlite3_result_blob64(c, buf, got, sqlite3_free);
@@ -618,12 +659,22 @@ static int configure(SqlDb *d, int mem, int ro) {
         { SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, 0 },
         { SQLITE_DBCONFIG_ENABLE_FKEY, 1 },
     };
+    /* Before the schema is read: a hostile file's CREATE statements are
+     * parsed under the same limits as the script's own SQL. */
+    static const struct { int id, val; } lim[] = {
+        { SQLITE_LIMIT_LENGTH, SQL_VALUE_MAX }, { SQLITE_LIMIT_SQL_LENGTH, SQL_TEXT_MAX },
+        { SQLITE_LIMIT_COLUMN, 256 }, { SQLITE_LIMIT_EXPR_DEPTH, 100 },
+        { SQLITE_LIMIT_COMPOUND_SELECT, 64 }, { SQLITE_LIMIT_FUNCTION_ARG, 32 },
+        { SQLITE_LIMIT_ATTACHED, 0 }, { SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1024 },
+        { SQLITE_LIMIT_VARIABLE_NUMBER, 999 },
+    };
     sqlite3_extended_result_codes(db, 1);
     for (size_t i = 0; i < sizeof cfg / sizeof cfg[0]; i++) {
         int got = -1;
         if (sqlite3_db_config(db, cfg[i].op, cfg[i].val, &got) != SQLITE_OK || got != cfg[i].val)
             return SQLITE_ERROR;
     }
+    for (size_t i = 0; i < sizeof lim / sizeof lim[0]; i++) sqlite3_limit(db, lim[i].id, lim[i].val);
     if (sqlite3_create_function_v2(db, "readfile", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, d,
                                    sql_readfile, NULL, NULL, NULL) != SQLITE_OK)
         return SQLITE_ERROR;
@@ -647,29 +698,31 @@ static int configure(SqlDb *d, int mem, int ro) {
         if (!okj) return sqlite3_extended_errcode(db) ? sqlite3_extended_errcode(db) : SQLITE_ERROR;
     }
     if (!cap_pages(db, "main") || !cap_pages(db, "temp")) return SQLITE_ERROR;
-    static const struct { int id, val; } lim[] = {
-        { SQLITE_LIMIT_LENGTH, SQL_VALUE_MAX }, { SQLITE_LIMIT_SQL_LENGTH, SQL_TEXT_MAX },
-        { SQLITE_LIMIT_COLUMN, 256 }, { SQLITE_LIMIT_EXPR_DEPTH, 100 },
-        { SQLITE_LIMIT_COMPOUND_SELECT, 64 }, { SQLITE_LIMIT_FUNCTION_ARG, 32 },
-        { SQLITE_LIMIT_ATTACHED, 0 }, { SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1024 },
-        { SQLITE_LIMIT_VARIABLE_NUMBER, 999 },
-    };
-    for (size_t i = 0; i < sizeof lim / sizeof lim[0]; i++) sqlite3_limit(db, lim[i].id, lim[i].val);
     sqlite3_set_authorizer(db, sb_auth, d);
     return 0;
 }
 
-/* Why sqlite3_open_v2 or configure failed, in words for the script. */
-static JSValue open_error(JSContext *ctx, sqlite3 *db, const char *path, int rc) {
+/* A -wal beside the database: SQLite fails to open it (CANTOPEN) or, beside
+ * an empty file, to delete it (IOERR_DELETE). The sibling is probed only
+ * where the path check allows: a single-file grant does not cover it. */
+static int wal_beside(const char *path, int mem, int rc) {
     char wal[PATH_MAX + 8];
     struct stat st;
-    snprintf(wal, sizeof wal, "%s-wal", path);
-    if ((rc & 0xff) == SQLITE_CANTOPEN && lstat(wal, &st) == 0)
-        return JS_ThrowTypeError(ctx, "sqlite('%.200s'): a -wal file is beside it: WAL mode is"
-                                 " not opened in the sandbox", path);
+    if (mem || ((rc & 0xff) != SQLITE_CANTOPEN && rc != SQLITE_IOERR_DELETE)) return 0;
+    if (snprintf(wal, sizeof wal, "%s-wal", path) >= (int)sizeof wal) return 0;
+    return sandbox_path_check(wal, 0) == 0 && lstat(wal, &st) == 0;
+}
+
+/* Why sqlite3_open_v2 or configure failed, in words for the script. */
+static JSValue open_error(JSContext *ctx, SqlDb *d, const char *path, int mem, int rc) {
+    sqlite3 *db = d->db;
+    if ((rc & 0xff) == SQLITE_INTERRUPT && d->timed_out) return qjs_throw_timeout(ctx, "sqlite");
     if (rc == SQLITE_CANTOPEN_SYMLINK)
         return JS_ThrowTypeError(ctx, "sqlite('%.200s'): there is a symbolic link in the path —"
                                  " open the database by its real path", path);
+    if (wal_beside(path, mem, rc))
+        return JS_ThrowTypeError(ctx, "sqlite('%.200s'): a -wal file is beside it: WAL mode is"
+                                 " not opened in the sandbox", path);
     if ((rc & 0xff) == SQLITE_NOTADB || (rc & 0xff) == SQLITE_CORRUPT)
         return throw_error(ctx, "sqlite('%.200s'): not a usable SQLite database (%s)", path,
                            db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
@@ -725,7 +778,7 @@ static JSValue js_sqlite(JSContext *ctx, JSValueConst this_val, int argc, JSValu
         int rc = sqlite3_open_v2(path, &d->db, flags, "cclaw_sandbox");
         if (rc == SQLITE_OK) rc = configure(d, mem, ro);
         if (rc != SQLITE_OK) {
-            ret = open_error(ctx, d->db, path, rc);
+            ret = open_error(ctx, d, path, mem, rc);
             sqlite3_close_v2(d->db);
             free(d);
             d = NULL;
@@ -945,37 +998,42 @@ static int bind_all(JSContext *ctx, sqlite3_stmt *st, JSValueConst params, const
     return 0;
 }
 
+/* What one column of the current row costs the result, counted before its
+ * value is built: a wide row must not fill the js heap first. */
+static size_t column_cost(sqlite3_stmt *st, int i) {
+    switch (sqlite3_column_type(st, i)) {
+    case SQLITE_INTEGER: case SQLITE_FLOAT: return 8;
+    case SQLITE_TEXT: case SQLITE_BLOB: return (size_t)sqlite3_column_bytes(st, i);
+    default: return 1;
+    }
+}
+
 /* One column of the current row. An integer beyond 2^53 comes back as its
  * decimal string: a BigInt would make the result unprintable (JSON has
  * none) and a Number would round it. Text is UTF-8 with bad bytes U+FFFD;
- * a blob is a Uint8Array counted on the heap. *bytes grows by its size. */
-static JSValue column(JSContext *ctx, sqlite3_stmt *st, int i, size_t *bytes) {
+ * a blob is a Uint8Array counted on the heap. */
+static JSValue column(JSContext *ctx, sqlite3_stmt *st, int i) {
     switch (sqlite3_column_type(st, i)) {
     case SQLITE_INTEGER: {
         sqlite3_int64 v = sqlite3_column_int64(st, i);
-        *bytes += 8;
         if (v >= -9007199254740991LL && v <= 9007199254740991LL) return JS_NewInt64(ctx, v);
         char s[24];
         snprintf(s, sizeof s, "%lld", (long long)v);
         return JS_NewString(ctx, s);
     }
     case SQLITE_FLOAT:
-        *bytes += 8;
         return JS_NewFloat64(ctx, sqlite3_column_double(st, i));
     case SQLITE_TEXT: {
         const unsigned char *s = sqlite3_column_text(st, i);
         size_t n = (size_t)sqlite3_column_bytes(st, i);
-        *bytes += n;
         return s ? qjs_new_string_utf8(ctx, s, n) : JS_ThrowOutOfMemory(ctx);
     }
     case SQLITE_BLOB: {
         const void *p = sqlite3_column_blob(st, i);
         size_t n = (size_t)sqlite3_column_bytes(st, i);
-        *bytes += n;
         return qjs_new_uint8array_copy(ctx, p ? p : "", n);
     }
     default:
-        *bytes += 1;
         return JS_NULL;
     }
 }
@@ -1021,7 +1079,16 @@ static JSValue collect_rows(JSContext *ctx, SqlDb *d, sqlite3_stmt *st, int limi
         }
         JSValue row = JS_NewObject(ctx);
         for (int c = 0; c < ncol && !JS_IsException(row); c++) {
-            JSValue v = column(ctx, st, c, &bytes);
+            bytes += column_cost(st, c);
+            if (bytes > SQL_RESULT_BYTES) {
+                JS_ThrowRangeError(ctx, "%s: the rows come to more than %u MiB — select fewer"
+                                   " or smaller columns, page with LIMIT and OFFSET, or"
+                                   " aggregate in SQL", who, SQL_RESULT_BYTES >> 20);
+                JS_FreeValue(ctx, row);
+                row = JS_EXCEPTION;
+                break;
+            }
+            JSValue v = column(ctx, st, c);
             if (JS_IsException(v) ||
                 JS_DefinePropertyValue(ctx, row, names[c], v, JS_PROP_C_W_E) < 0) {
                 JS_FreeValue(ctx, row);
@@ -1031,12 +1098,6 @@ static JSValue collect_rows(JSContext *ctx, SqlDb *d, sqlite3_stmt *st, int limi
         if (JS_IsException(row)) { err = JS_EXCEPTION; break; }
         if (JS_DefinePropertyValueUint32(ctx, rows, count++, row, JS_PROP_C_W_E) < 0) {
             err = JS_EXCEPTION;
-            break;
-        }
-        if (bytes > SQL_RESULT_BYTES) {
-            err = JS_ThrowRangeError(ctx, "%s: the rows come to more than %u MiB — select fewer"
-                                     " or smaller columns, page with LIMIT and OFFSET, or"
-                                     " aggregate in SQL", who, SQL_RESULT_BYTES >> 20);
             break;
         }
     }

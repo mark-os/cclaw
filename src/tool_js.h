@@ -14,14 +14,6 @@
 #include <sqlite3.h>
 #include <stdint.h>
 
-/* Host context passed via env to forked QuickJS child. */
-typedef struct {
-    int instruction_count;
-    int instruction_limit;
-    char **allowed_hosts;
-    size_t allowed_hosts_count;
-} JsHostCtx;
-
 /* Context for js_eval (EXEC_JS) — carries the sandbox, mirroring the
  * shell's. js runs in the same fork+execve --run-tool broker; its
  * http_request curl reaches the per-hop decide() proxy via HTTP_PROXY. Egress is

@@ -52,6 +52,9 @@ stores only definitions and paths.
 A tool handler runs under the call's `timeout` argument (seconds, capped at
 600); without one, under the schema's `properties.timeout.default` if the
 tool declares it (`"timeout": {"type": "integer", "default": 60}`), else 120.
+A script still running near the end of it is stopped with an `execution
+timed out` error that keeps what it printed and names its line; `http_request`
+and `LLM()` timeouts are cut to the time left in the call.
 
 All handler paths are bundle-relative; no `..`, no absolute paths. `config[]`
 keys register as `<name>.<key>` in the config registry. `agents[]` entries use

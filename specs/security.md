@@ -29,7 +29,7 @@
 | Agent loop (same process) | High (self-constrained) | Your binary, but executes LLM-directed logic; respects DB + env config |
 | LLM output | Untrusted input | Adversarial by assumption (prompt injection, jailbreaks) |
 | --run-tool broker children | Untrusted | Re-exec'd for each tool call; sandboxed by the backend (shell, js and file children), except under sandbox `none` |
-| JS runtime (in broker child) | Untrusted | Executes LLM-generated code; heap-capped, instruction-limited |
+| JS runtime (in broker child) | Untrusted | Executes LLM-generated code; heap-capped, stopped at the call's deadline |
 | External HTTP responses | Untrusted | Wrapped at query time in `<UNTRUSTED_EXTERNAL_CONTENT id="…">` tags carrying a per-entry random id the content cannot know |
 
 ## Agent Process: Trusted Binary, Config-Constrained

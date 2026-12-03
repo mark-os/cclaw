@@ -148,13 +148,15 @@ static char *req(const char *agent, const char *request_json) {
 #define BRIDGE_DIR "/tmp/test_qjs_llm_bridge"
 
 /* Evaluate js in real QJS with the LLM() global wired to a fresh bridge for
- * agent 't' (the exact child code path, uncontained). */
+ * agent 't' (the exact child code path, uncontained). Under a 30 s call, so
+ * every LLM() here sends opts copied with the timeout cut to what is left:
+ * the copy must keep the script's other options. */
 static char *bridge_run(const char *source, const char *js, int *is_error) {
     LlmBridge *b = llm_bridge_start(BRIDGE_DIR, DB_PATH, "t", source, 7, 42);
     assert(b);
     setenv("CCLAW_LLM_SOCK", llm_bridge_sock(b), 1);
     *is_error = 0;
-    char *r = qjs_eval_run(js, NULL, NULL, NULL, is_error);
+    char *r = qjs_eval_run(js, NULL, NULL, NULL, 30, is_error);
     unsetenv("CCLAW_LLM_SOCK");
     llm_bridge_stop(b);
     return r;

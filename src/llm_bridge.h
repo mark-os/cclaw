@@ -23,6 +23,11 @@
 #define LLM_IMAGES_MAX     (15u * 1024 * 1024)
 #define LLM_BRIDGE_REQ_MAX (LLM_IMAGES_MAX / 3 * 4 + 1024 * 1024)
 
+/* opts.timeout when the request names none: seconds per attempt (grounded
+ * and reasoning calls run ~1min on slow targets). Shared with the child,
+ * which lowers it to what is left of its own call. */
+#define JSLLM_TIMEOUT_DEFAULT 120
+
 typedef struct LlmBridge LlmBridge;
 
 /* Bind + serve. `source` labels llm_responses rows (e.g. "js:web_search",

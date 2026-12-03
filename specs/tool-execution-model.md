@@ -205,7 +205,13 @@ runner byte (the `ExecRunner` value of `EXEC_FILE`, `EXEC_SHELL` or
   which a JS tool may undercut for its own work: web_fetch gives its fetch
   60), clamped by the
   parent to `TOOL_TIMEOUT_MAX_SEC` (600); the daemon's own backstop deadline is
-  set margin-seconds past it so the broker's teardown wins in the normal case
+  set margin-seconds past it so the broker's teardown wins in the normal case.
+  The js child arms a QuickJS deadline shortly before the broker's kill
+  (`timeout - 2` s, or `max(1, timeout - 1)` under 5 s): a script still
+  running then ends with an `execution timed out` error that keeps its
+  console output and names its line, and `http_request`/`LLM()` — which
+  block without polling it — are capped at the seconds left, or throw when
+  none are
 - file/js: `params[]` — the tool's arguments, pre-extracted by the parent
   (`tool_args_extract`, SQLite JSON1 over the tool's schema) as
   `(key, kind, value)` where kind is text, opaque-JSON (js_eval's `args`,

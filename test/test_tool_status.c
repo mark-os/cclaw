@@ -194,6 +194,25 @@ static void test_timeout_honored(void) {
     free(res);
 }
 
+/* A runaway script ends at its own deadline, before the broker's SIGKILL:
+ * the agent reads what it printed, the timeout and a line, as an error —
+ * not the broker's bare "tool timed out". Before the deadline replaced an
+ * instruction count that never fired, this got only the kill message. */
+static void test_js_deadline_before_kill(void) {
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, "console.log('before');\nwhile(true){}", NULL, 0 };
+    RunToolReq req = {
+        .runner = EXEC_JS, .tool_name = "js_eval", .plan = TEST_PLAN_NONE,
+        .workspace = WS, .agent_dir = WS, .timeout = 3, .params = &a, .param_count = 1,
+    };
+    int status = -1;
+    char *res = run_tool_req_full(&req, NULL, &status);
+    int ok = status == 1 && strstr(res, "before\nerror: execution timed out after 3s") &&
+             strstr(res, "\n  at line ") && !strstr(res, "tool timed out");
+    if (!ok) printf("    got (status %d): %s\n", status, res);
+    assert(ok);
+    free(res);
+}
+
 /* ── D3: one cheap attribution for a signalled death ───────────────────── */
 
 static void test_sigkill_attribution(void) {
@@ -235,6 +254,7 @@ int main(void) {
     RUN(test_timeout_clamp);
     RUN(test_call_timeout_schema_default);
     RUN(test_timeout_honored);
+    RUN(test_js_deadline_before_kill);
     RUN(test_sigkill_attribution);
     RUN(test_no_attribution_on_clean_exit);
 

@@ -70,7 +70,7 @@ static void test_config_json_resolution(void) {
 
 static void expect_eval(const char *code, const char *config_json,
                         const char *want) {
-    char *r = qjs_eval_run(code, NULL, NULL, config_json, NULL);
+    char *r = qjs_eval_run(code, NULL, NULL, config_json, 0, NULL);
     if (!r || strcmp(r, want) != 0)
         fprintf(stderr, "    code=%s\n    got=%s want=%s\n", code, r ? r : "NULL", want);
     assert(r && strcmp(r, want) == 0);

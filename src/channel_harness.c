@@ -43,7 +43,6 @@
  * the runner's ceiling — a heap of its own would let a scenario pass here and
  * OOM in production (or the reverse). */
 #define HARNESS_HEAP_SIZE CR_HEAP_SIZE
-#define HARNESS_MAX_INSTRUCTIONS 100000000
 
 typedef struct {
     char *method;       /* NULL = match any method */
@@ -370,7 +369,6 @@ int channel_harness_run(const char *db_path, const char *channel_name, const cha
         channel_ctx_free(g_ctx); unlink(scratch_path);
         return 1;
     }
-    qjs_set_interrupt_limit(qrt, HARNESS_MAX_INSTRUCTIONS);
     JSContext *ctx = qjs_context_create(qrt);
     if (!ctx) {
         fprintf(stderr, "harness: qjs context init failed\n");

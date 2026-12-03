@@ -82,7 +82,6 @@ static CURLcode curl_ws_recv(CURL *c, void *buf, size_t len, size_t *recvd, void
 
 /* CR_HEAP_SIZE and CR_CONN_MSG_MAX are one decision and live in
  * channel_runner.h, where their relationship is asserted. */
-#define CR_MAX_INSTRUCTIONS 100000000
 #define CR_REQ_MAX (512 * 1024)   /* max proxied request envelope */
 #define CR_SEND_TIMEOUT 60L
 #define CR_POLL_TIMEOUT 35L       /* slightly longer than TG long-poll */
@@ -170,7 +169,6 @@ int get_int_prop(JSContext *ctx, JSValue obj, const char *name, int dflt) {
  * returned promise. A sync throw or a rejected promise lands on the same path:
  * log and return JS_UNDEFINED (channel handlers are fire-and-forget). */
 JSValue eval_js(JSContext *ctx, const char *code, const char *tag) {
-    qjs_reset_instructions(g_qrt);
     JSValue v = JS_Eval(ctx, code, strlen(code), tag, JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(v))
         v = qjs_resolve(ctx, v);
@@ -283,7 +281,6 @@ void send_req_settle(JSContext *ctx, SendReq *r, int status, const char *body,
     JS_SetPropertyStr(ctx, obj, "path", js_str_or_null(ctx, path));
     JS_SetPropertyStr(ctx, obj, "bytes", JS_NewInt64(ctx, bytes));
     JS_SetPropertyStr(ctx, obj, "error", js_str_or_null(ctx, error));
-    qjs_reset_instructions(g_qrt);
     JSValue ret = JS_Call(ctx, r->p_resolve, JS_UNDEFINED, 1, (JSValueConst *)&obj);
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, obj);
@@ -1178,7 +1175,9 @@ int channel_runner_main(const char *db_path, const char *channel_name) {
 
     g_qrt = qjs_runtime_create(CR_HEAP_SIZE);
     if (!g_qrt) { free(js_src); channel_ctx_free(g_ctx); return 1; }
-    qjs_set_interrupt_limit(g_qrt, CR_MAX_INSTRUCTIONS);
+    /* No JS deadline: this runtime lives as long as the channel. A handler
+     * that never returns stalls the transport, and the daemon's deaf-channel
+     * watchdog (channel.c), where it is on, restarts the runner. */
     JSContext *ctx = qjs_context_create(g_qrt);
     if (!ctx) { qjs_runtime_destroy(g_qrt); free(js_src); channel_ctx_free(g_ctx); return 1; }
 
@@ -1542,7 +1541,6 @@ int channel_runner_check(const char *db_path, const char *channel_name, char **e
         channel_ctx_free(g_ctx); g_ctx = NULL;
         return -1;
     }
-    qjs_set_interrupt_limit(g_qrt, CR_MAX_INSTRUCTIONS);
     JSContext *ctx = qjs_context_create(g_qrt);
     if (!ctx) {
         free(js_src);

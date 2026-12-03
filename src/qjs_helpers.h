@@ -1,7 +1,7 @@
 #ifndef CCLAW_QJS_HELPERS_H
 #define CCLAW_QJS_HELPERS_H
 
-/* Shared QuickJS runtime/context helpers: instruction-limit interrupts,
+/* Shared QuickJS runtime/context helpers: the deadline interrupt,
  * promise resolution/microtask draining, and the warning-suppressed
  * quickjs.h include. Common ground for every JS-hosting module.
  */
@@ -13,13 +13,19 @@
 #pragma GCC diagnostic pop
 
 #include <stddef.h>
+#include <stdint.h>
 
-/* Wrapper around JSRuntime with interrupt-based instruction limiting */
+/* Wrapper around JSRuntime with a wall-clock deadline. QuickJS polls the
+ * interrupt handler every 10,000 jumps/calls; past the deadline it throws an
+ * uncatchable "interrupted". Blocking natives do not poll: they clamp their
+ * own timeouts with qjs_seconds_left. */
 typedef struct {
     JSRuntime *rt;
-    int instruction_count;
-    int instruction_limit;  /* 0 = no limit (counter not incremented) */
+    int64_t deadline_ms;    /* CLOCK_MONOTONIC ms; QJS_NO_DEADLINE = none */
+    int timed_out;          /* the deadline fired (or a native found none left) */
 } QjsRuntime;
+
+#define QJS_NO_DEADLINE 0
 
 /* Create a runtime with memory limit (bytes). 0 = no limit. */
 QjsRuntime *qjs_runtime_create(size_t memory_limit);
@@ -27,8 +33,21 @@ QjsRuntime *qjs_runtime_create(size_t memory_limit);
 /* Destroy runtime and free all associated memory. */
 void qjs_runtime_destroy(QjsRuntime *qrt);
 
-/* Set instruction limit (interrupt handler fires after N ops). 0 = disable. */
-void qjs_set_interrupt_limit(QjsRuntime *qrt, int max_instructions);
+/* CLOCK_MONOTONIC in milliseconds. */
+int64_t qjs_now_ms(void);
+
+/* Arm the deadline (a qjs_now_ms() value), or disarm it with
+ * QJS_NO_DEADLINE. A long-lived runtime (the channel runner) has none. */
+void qjs_set_deadline(QjsRuntime *qrt, int64_t monotonic_ms);
+
+/* Whole seconds left before ctx's runtime deadline; INT32_MAX with none. A
+ * value below 1 means no time is left: the caller throws
+ * qjs_throw_timeout instead of starting blocking work. */
+int qjs_seconds_left(JSContext *ctx);
+
+/* Throw the "no time left" error from a native, and mark the runtime timed
+ * out, so the eval reports it as the call's timeout. */
+JSValue qjs_throw_timeout(JSContext *ctx, const char *who);
 
 /* Create a context with the full intrinsic set (js_eval, extension tools and
  * the channel runner all use it; what differs between them is the host
@@ -77,12 +96,15 @@ void qjs_host_set_egress(char **rules, size_t count, int net_enforcer,
  * body with `args_json` bound as `args` (`{}` when NULL), and returns it. `config_json` (may
  * be NULL) backs getConfig(). Returns a malloc'd result string (never NULL):
  * the result, console output, or an "error: ..." message.
- * Egress (http_request) is via HTTP_PROXY, not a pre-flight. */
+ * Egress (http_request) is via HTTP_PROXY, not a pre-flight. `timeout` is
+ * the call's timeout in seconds: the script is interrupted shortly before
+ * the broker would kill it, with what it printed and a located error.
+ * 0 = no deadline. */
 /* *is_error (may be NULL) carries the explicit outcome: a JS exception, a
  * bad request, or a runtime failure sets it — the "error:" wording in the
  * returned text is for the reader, not for a parser. */
 char *qjs_eval_run(const char *code, const char *filename, const char *args_json,
-                   const char *config_json, int *is_error);
+                   const char *config_json, int timeout, int *is_error);
 
 /* Register channel-profile host functions (cclaw.*, admin.*). */
 void qjs_register_channel_host_functions(JSContext *ctx);
@@ -95,8 +117,5 @@ void qjs_register_channel_host_functions(JSContext *ctx);
  * the os_poll step (we expose no timers/IO, so promises settle via microtasks).
  * Call after JS_Eval on any value that isn't already an exception. */
 JSValue qjs_resolve(JSContext *ctx, JSValue val);
-
-/* Reset instruction counter — call before each handler dispatch in long-lived runtimes. */
-void qjs_reset_instructions(QjsRuntime *qrt);
 
 #endif

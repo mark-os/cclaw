@@ -289,7 +289,7 @@ static char *compact(int64_t sid, const char *args, const char *said, int *is_er
     assert(b);
     setenv("CCLAW_LLM_SOCK", llm_bridge_sock(b), 1);
     *is_error = 0;
-    char *out = qjs_eval_run(NULL, SCRIPT, args, NULL, is_error);
+    char *out = qjs_eval_run(NULL, SCRIPT, args, NULL, 0, is_error);
     unsetenv("CCLAW_LLM_SOCK");
     llm_bridge_stop(b);
     int served = m.served;

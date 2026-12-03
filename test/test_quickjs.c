@@ -57,9 +57,12 @@ static void test_console_log_circular(void) {
     qjs_runtime_destroy(qrt);
 }
 
+/* The deadline ends a loop: QuickJS polls the handler every 10,000 jumps.
+ * It once counted those polls against a 10M "instruction" limit, which is
+ * ~10^11 jumps and never fired. */
 static void test_interrupt_limit(void) {
     QjsRuntime *qrt = qjs_runtime_create(1024 * 1024);
-    qjs_set_interrupt_limit(qrt, 100);
+    qjs_set_deadline(qrt, qjs_now_ms() + 100);
     JSContext *ctx = qjs_context_create(qrt);
     char *r = eval(ctx, "while(true){}");
     assert(r && (strstr(r, "interrupted") || strstr(r, "Interrupt")));

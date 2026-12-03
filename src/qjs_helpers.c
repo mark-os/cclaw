@@ -5,15 +5,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-/* Interrupt handler — counts operations, stops at limit.
- * Only increments when a limit is set (avoids overflow UB in unlimited mode). */
+int64_t qjs_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Called by QuickJS every 10,000 jumps/calls: a clock read is cheap there. */
 static int qjs_interrupt_handler(JSRuntime *rt, void *opaque) {
     (void)rt;
     QjsRuntime *qrt = (QjsRuntime *)opaque;
-    if (qrt->instruction_limit <= 0) return 0;
-    qrt->instruction_count++;
-    return (qrt->instruction_count > qrt->instruction_limit);
+    if (qrt->deadline_ms == QJS_NO_DEADLINE || qjs_now_ms() < qrt->deadline_ms) return 0;
+    qrt->timed_out = 1;
+    return 1;
 }
 
 QjsRuntime *qjs_runtime_create(size_t memory_limit) {
@@ -26,6 +32,7 @@ QjsRuntime *qjs_runtime_create(size_t memory_limit) {
     if (memory_limit > 0)
         JS_SetMemoryLimit(qrt->rt, memory_limit);
     JS_SetInterruptHandler(qrt->rt, qjs_interrupt_handler, qrt);
+    JS_SetRuntimeOpaque(qrt->rt, qrt);   /* natives find the deadline */
     return qrt;
 }
 
@@ -35,20 +42,25 @@ void qjs_runtime_destroy(QjsRuntime *qrt) {
     free(qrt);
 }
 
-void qjs_set_interrupt_limit(QjsRuntime *qrt, int max_instructions) {
-    if (!qrt) return;
-    qrt->instruction_limit = max_instructions;
-    qrt->instruction_count = 0;
+void qjs_set_deadline(QjsRuntime *qrt, int64_t monotonic_ms) {
+    if (qrt) qrt->deadline_ms = monotonic_ms;
+}
+
+int qjs_seconds_left(JSContext *ctx) {
+    QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    if (!qrt || qrt->deadline_ms == QJS_NO_DEADLINE) return INT32_MAX;
+    int64_t left = (qrt->deadline_ms - qjs_now_ms()) / 1000;
+    return left < 1 ? 0 : left > INT32_MAX ? INT32_MAX : (int)left;
+}
+
+JSValue qjs_throw_timeout(JSContext *ctx, const char *who) {
+    QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    if (qrt) qrt->timed_out = 1;
+    return JS_ThrowInternalError(ctx, "%s: execution timed out (no time left in this call)", who);
 }
 
 JSContext *qjs_context_create(QjsRuntime *qrt) {
-    if (!qrt) return NULL;
-
-    JSContext *ctx = JS_NewContext(qrt->rt);
-    if (!ctx) return NULL;
-    /* Reset instruction counter for this context's use */
-    qrt->instruction_count = 0;
-    return ctx;
+    return qrt ? JS_NewContext(qrt->rt) : NULL;
 }
 
 char *qjs_eval_to_string(JSContext *ctx, const char *code, const char *filename) {
@@ -116,8 +128,4 @@ JSValue qjs_resolve(JSContext *ctx, JSValue val) {
     default:
         return val;
     }
-}
-
-void qjs_reset_instructions(QjsRuntime *qrt) {
-    if (qrt) qrt->instruction_count = 0;
 }

@@ -218,7 +218,7 @@ char *tool_js_child_run(const RunToolParsed *q, int *is_error) {
                         getenv("CCLAW_PROXY_SOCK"));
     /* LLM() reaches the parent's bridge via CCLAW_LLM_SOCK (env, set during
      * sandbox setup from q->llm_sock) — nothing to hand the engine here. */
-    char *r = qjs_eval_run(code, filename, args, ext_config, is_error);
+    char *r = qjs_eval_run(code, filename, args, ext_config, q->timeout, is_error);
     qjs_host_set_secrets(NULL, 0);
     qjs_host_set_egress(NULL, 0, 0, NULL);
     free(js_secrets);

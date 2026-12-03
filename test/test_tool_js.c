@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "test_util.h"
+#include "qjs_helpers.h"
 
 /* want == NULL means the result must start with "error:"; prefix means the
  * result need only start with want. The result is what the model reads: an
@@ -112,6 +113,39 @@ static void test_file_body(void) {
     free(r);
 }
 
+/* A script ends at the call's deadline with what it printed and a located
+ * error: the deadline is 1 s for a 2 s call. Before, an instruction count
+ * that never fired let the loop run until the broker's SIGKILL. A blocking native with no time
+ * left throws instead of starting; one the script caught is not a timeout. */
+static void test_deadline(void) {
+    static const struct { const char *code; int timeout, is_error; const char *w1, *w2, *w3; } t[] = {
+        { "console.log('before');\nwhile(true){}", 2, 1,
+          "before\nerror: execution timed out after 2s", "\n  at line ", "" },
+        /* QuickJS records positions at calls, so an empty loop is placed at
+         * the last call before it; a loop that calls anything is exact. */
+        { "var n = 0;\nwhile(true){ Math.abs(n++) }", 2, 1,
+          "timed out after 2s", "line 2", ": while(true){ Math.abs(n++) }" },
+        { "console.log('a');\nPromise.resolve().then(()=>{while(true){}})", 2, 1,
+          "a\n", "timed out after 2s", "" },
+        { "1 + 1", 2, 0, "2", "", "" },
+        /* 50 ms into a 1 s deadline less than a whole second is left */
+        { "var t = Date.now(); while (Date.now() - t < 50) {}\n"
+          "try{http_request('http://127.0.0.1:1/');'ran'}catch(e){e.message}", 1, 0,
+          "http_request: execution timed out", "", "" },
+        { "var t = Date.now(); while (Date.now() - t < 50) {}\n"
+          "http_request('http://127.0.0.1:1/')", 1, 1, "timed out after 1s", "line 2", "" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        int is_error = 0;
+        char *r = qjs_eval_run(t[i].code, NULL, NULL, NULL, t[i].timeout, &is_error);
+        int ok = r && is_error == t[i].is_error && strstr(r, t[i].w1) &&
+                 strstr(r, t[i].w2) && strstr(r, t[i].w3);
+        if (!ok) printf("    row %zu (is_error=%d) got: %s\n", i, is_error, r ? r : "NULL");
+        assert(ok);
+        free(r);
+    }
+}
+
 /* js_eval must dispatch to the sandboxed js child, never run in the parent. */
 static void test_register(void) {
     ToolRegistry reg;
@@ -136,11 +170,13 @@ static void test_http_request_error_returns_object(void) {
 
 int main(void) {
     TEST_INIT();
+    alarm(15);   /* the deadline rows wait on the clock: never past the wrapper */
     printf("test_tool_js:\n");
     RUN(test_eval_cases);
     RUN(test_error_location);
     RUN(test_file_body);
     RUN(test_http_request_error_returns_object);
+    RUN(test_deadline);
     RUN(test_register);
     return 0;
 }

@@ -237,6 +237,31 @@ static char *splice_images(JSContext *ctx, JSValueConst opts,
     return out;
 }
 
+/* opts as sent: the caller's, or when its timeout (or the default) would
+ * outlast the call, a copy with the timeout lowered to the seconds left. */
+static JSValue llm_opts(JSContext *ctx, JSValueConst opts, int left) {
+    int32_t t = 0;
+    if (JS_IsObject(opts)) {
+        JSValue tv = JS_GetPropertyStr(ctx, opts, "timeout");
+        if (JS_ToInt32(ctx, &t, tv) != 0) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, tv);
+    }
+    if ((t > 0 ? t : JSLLM_TIMEOUT_DEFAULT) <= left)
+        return JS_IsObject(opts) ? JS_DupValue(ctx, opts) : JS_NewObject(ctx);
+    JSValue o = JS_NewObject(ctx);
+    if (JS_IsObject(opts)) {
+        JSValue g = JS_GetGlobalObject(ctx), obj = JS_GetPropertyStr(ctx, g, "Object");
+        JSValue assign = JS_GetPropertyStr(ctx, obj, "assign");
+        JSValueConst av[2] = { o, opts };
+        JSValue r = JS_Call(ctx, assign, obj, 2, av);
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, assign); JS_FreeValue(ctx, obj); JS_FreeValue(ctx, g);
+    }
+    JS_SetPropertyStr(ctx, o, "timeout", JS_NewInt32(ctx, left));
+    return o;
+}
+
 static JSValue js_llm(JSContext *ctx, JSValueConst this_val,
                       int argc, JSValueConst *argv) {
     (void)this_val;
@@ -247,6 +272,9 @@ static JSValue js_llm(JSContext *ctx, JSValueConst this_val,
             "cclaw log says why it was not started)");
     if (argc < 1)
         return JS_ThrowTypeError(ctx, "LLM: prompt required");
+    /* The bridge call blocks without polling the deadline. */
+    int left = qjs_seconds_left(ctx);
+    if (left < 1) return qjs_throw_timeout(ctx, "LLM");
 
     JSValueConst opts = (argc >= 2) ? argv[1] : JS_UNDEFINED;
     JSValue msgs = build_messages(ctx, argv[0], opts);
@@ -263,9 +291,7 @@ static JSValue js_llm(JSContext *ctx, JSValueConst this_val,
      * only what it knows (model/max_tokens/temperature/timeout/extra). */
     JSValue reqo = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, reqo, "messages", msgs);   /* consumed */
-    JS_SetPropertyStr(ctx, reqo, "opts",
-                      JS_IsObject(opts) ? JS_DupValue(ctx, opts)
-                                        : JS_NewObject(ctx));
+    JS_SetPropertyStr(ctx, reqo, "opts", llm_opts(ctx, opts, left));
     JSValue reqs = JS_JSONStringify(ctx, reqo, JS_UNDEFINED, JS_UNDEFINED);
     JS_FreeValue(ctx, reqo);
     if (JS_IsException(reqs)) return reqs;

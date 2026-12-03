@@ -239,7 +239,7 @@ static char *review(const Turn *t, const char *said, const char *config, int *is
     LlmBridge *b = llm_bridge_start(BRIDGE_DIR, DB_PATH, "t", "hook:turn-review", t->sid, 0);
     assert(b);
     setenv("CCLAW_LLM_SOCK", llm_bridge_sock(b), 1);
-    char *out = qjs_eval_run(NULL, SCRIPT, args, config, is_error);
+    char *out = qjs_eval_run(NULL, SCRIPT, args, config, 0, is_error);
     unsetenv("CCLAW_LLM_SOCK");
     llm_bridge_stop(b);
     free(args);

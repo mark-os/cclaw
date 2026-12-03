@@ -12,6 +12,7 @@
 
 #include "http.h"
 #include "llm.h"
+#include "llm_bridge.h"
 #include "llm_payload.h"
 #include "channel_api.h"
 #include "llm_transport.h"
@@ -24,10 +25,9 @@
 #include <unistd.h>
 
 #define MAX_MODELS 16
-/* LLM() bridge: routing entries walked per request, and per-attempt HTTP
- * bounds (grounded/reasoning calls run ~1min on slow targets). */
+/* LLM() bridge: routing entries walked per request, and the per-attempt
+ * HTTP ceiling (the default is JSLLM_TIMEOUT_DEFAULT, llm_bridge.h). */
 #define JSLLM_MAX_CANDIDATES 4
-#define JSLLM_TIMEOUT_DEFAULT 120
 /* Ceiling, not default: must accommodate the slowest working setup (grounded
  * Gemini measured 48s from the Pogoplug; reasoning models run past 180). */
 #define JSLLM_TIMEOUT_MAX     600

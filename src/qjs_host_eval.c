@@ -172,6 +172,9 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
     if (g_js_net_enforcer == NE_CODE && !g_js_proxy_sock)
         return JS_ThrowTypeError(ctx, "http_request: this agent's sandbox"
                                  " allows no network");
+    /* curl blocks without polling the deadline: cap it at what is left. */
+    int left = qjs_seconds_left(ctx);
+    if (left < 1) return qjs_throw_timeout(ctx, "http_request");
 
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url)
@@ -244,6 +247,8 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
         }
         JS_FreeValue(ctx, h);
     }
+
+    if (timeout > left) timeout = left;
 
     /* Resolve {{SECRET:name}} in url/body/headers at the boundary, then
      * enforce each used secret's host binding. Errors throw before anything
@@ -799,7 +804,6 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
 /* ── In-process eval driver (qjs_eval_run) ──────────────────────────────── */
 
 #define QJS_EVAL_HEAP_MB_DEFAULT 8
-#define QJS_EVAL_MAX_INSTRUCTIONS 10000000
 #define QJS_EVAL_MAX_FILE        (1024 * 1024)
 
 /* Heap cap for one eval, in MB. The broker child has no DB, so the parent
@@ -916,10 +920,11 @@ static void qjs_append_source_line(Buf *b, const char *src, int line, int col) {
  * the calling lines when it was thrown inside nested functions. `src` is
  * the script as the agent wrote it; `wrapped` says a file head precedes it. */
 static char *qjs_exception_report(JSContext *ctx, const char *name, const char *src,
-                                  int wrapped, const char *file, int heap_mb) {
+                                  int wrapped, const char *file, int heap_mb,
+                                  const char *as_msg) {
     JSValue exc = JS_GetException(ctx);
-    const char *msg = JS_ToCString(ctx, exc);
-    if (!msg) JS_FreeValue(ctx, JS_GetException(ctx));
+    const char *msg = as_msg ? NULL : JS_ToCString(ctx, exc);
+    if (!msg && !as_msg) JS_FreeValue(ctx, JS_GetException(ctx));
     /* The OOM hint quotes the live cap — a hardcoded number goes stale the
      * moment js_heap_mb is retuned, and "heap limit is 4MB" on an 8MB heap
      * sends the agent chasing the wrong fix. */
@@ -933,7 +938,8 @@ static char *qjs_exception_report(JSContext *ctx, const char *name, const char *
                      : strstr(msg, "out of memory") ? oom_hint
                      : "";
     Buf b = {0};
-    buf_appendf(&b, "error: %s%s", msg ? msg : "exception (no message)", hint);
+    if (as_msg) buf_append_str(&b, as_msg);
+    else buf_appendf(&b, "error: %s%s", msg ? msg : "exception (no message)", hint);
     if (msg) JS_FreeCString(ctx, msg);
 
     const char *stack = NULL;
@@ -979,8 +985,17 @@ static char *tool_fail_js2(int *is_error, char *built, const char *fallback) {
     return built ? built : strdup(fallback);
 }
 
+/* The JS deadline for a call of `timeout` seconds: shortly before the
+ * broker's SIGKILL, so the script's output and a located error still get
+ * out. 0 = none. */
+static int64_t qjs_eval_deadline(int timeout) {
+    if (timeout <= 0) return QJS_NO_DEADLINE;
+    int budget = timeout >= 5 ? timeout - 2 : timeout > 2 ? timeout - 1 : 1;
+    return qjs_now_ms() + (int64_t)budget * 1000;
+}
+
 char *qjs_eval_run(const char *code, const char *filename, const char *args_json,
-                   const char *config_json, int *is_error) {
+                   const char *config_json, int timeout, int *is_error) {
     int err_sink = 0;
     if (!is_error) is_error = &err_sink;   /* callers outside dispatch */
     if ((!code || !code[0]) && (!filename || !filename[0]))
@@ -989,15 +1004,11 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     int heap_mb = qjs_eval_heap_mb();
     QjsRuntime *qrt = qjs_runtime_create((size_t)heap_mb * 1024 * 1024);
     if (!qrt) return tool_fail_js(is_error, "error: out of memory");
-    qjs_set_interrupt_limit(qrt, QJS_EVAL_MAX_INSTRUCTIONS);
+    qjs_set_deadline(qrt, qjs_eval_deadline(timeout));
 
     JSContext *ctx = qjs_context_create(qrt);
     if (!ctx) { qjs_runtime_destroy(qrt); return tool_fail_js(is_error, "error: JS context creation failed"); }
 
-    JsHostCtx hctx = { .instruction_count = 0,
-                       .instruction_limit = QJS_EVAL_MAX_INSTRUCTIONS,
-                       .allowed_hosts = NULL, .allowed_hosts_count = 0 };
-    JS_SetContextOpaque(ctx, &hctx);
     qjs_register_eval_host_functions(ctx, config_json);
 
     JSValue pv = JS_Eval(ctx, QJS_EVAL_PRELUDE, strlen(QJS_EVAL_PRELUDE),
@@ -1057,13 +1068,29 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     JSValue val = JS_Eval(ctx, eval_code, strlen(eval_code), eval_name, JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(val))
         val = qjs_resolve(ctx, val);
+    /* The script is over: what follows (the report, the console buffer)
+     * must not be interrupted in turn. Timed out = it ended on the deadline,
+     * thrown, or left waiting on a promise a timed-out job never settled; a
+     * script that caught a native's timeout and returned is not. */
+    qjs_set_deadline(qrt, QJS_NO_DEADLINE);
+    char tmsg[256] = "";
+    if (qrt->timed_out &&
+        (JS_IsException(val) || JS_PromiseState(ctx, val) == JS_PROMISE_PENDING))
+        snprintf(tmsg, sizeof(tmsg), "error: execution timed out after %ds (raise it"
+                 " with the timeout argument, max %ds; for long work save progress"
+                 " to a file and continue in the next call)", timeout, TOOL_TIMEOUT_MAX_SEC);
+    if (tmsg[0] && !JS_IsException(val)) {
+        JS_FreeValue(ctx, val);
+        val = JS_Throw(ctx, JS_NULL);   /* no frame to report: the message alone */
+    }
 
     char *result = NULL;
     int result_is_undefined = 0;
     if (JS_IsException(val)) {
         result = qjs_exception_report(ctx, eval_name, fbuf ? fbuf : eval_code,
                                       fbuf != NULL,
-                                      fbuf ? filename : NULL, heap_mb);
+                                      fbuf ? filename : NULL, heap_mb,
+                                      tmsg[0] ? tmsg : NULL);
         *is_error = 1;
         if (!result) result = strdup("error: exception (no message)");
     } else if (JS_IsUndefined(val)) {

@@ -29,6 +29,7 @@
 #define FS_ETOOBIG (-0x10002)  /* more bytes than the caller's cap */
 #define FS_ELINK   (-0x10003)  /* a symlink to a file that does not exist */
 #define FS_ELONG   (-0x10004)  /* a line longer than the reader's max */
+#define FS_EBINARY (-0x10005)  /* a NUL in the first 512 bytes: not text */
 
 /* What a code means, for a message; `write` picks the refusal's wording. */
 const char *fs_strerror(int code, int write);
@@ -126,5 +127,68 @@ void fs_replace_abort(FsReplace *r);
 
 /* fs_replace_open + write all of data + fs_replace_commit. */
 int fs_write_file(const char *path, const void *data, size_t len, int *touched);
+
+/* ── Walking a tree: file_find, file_grep, fs.find, fs.grep ──────────── */
+
+#define FS_WALK_MAX_DEPTH 32   /* the deepest any walk goes below its root */
+
+/* A glob as file_find reads it. Without a slash it matches an entry's name
+ * at any depth (fnmatch); with one it matches the path relative to the
+ * root: a star or '?' within one component, a double star across any, and
+ * a double star and slash implied in front, so "src/x.c" is found under
+ * a/src too. */
+typedef struct {
+    char pat[512];
+    int path_mode;
+} FsGlob;
+
+int fs_glob_init(FsGlob *g, const char *pattern);   /* 0, or -ENAMETOOLONG */
+int fs_glob_match(const FsGlob *g, const char *name, const char *rel);
+
+/* Depth first, in the order the directory lists its entries. Every
+ * directory passes the path check before it is opened, and every symlink
+ * before it is followed, so under the code-only enforcer a link out of the
+ * roots is skipped like a missing file. A symlink to a directory is entered
+ * unless that directory is one the walk is already inside, so a loop ends.
+ * .git and node_modules are neither emitted nor entered. */
+typedef struct FsWalk FsWalk;
+struct FsWalk {
+    const FsGlob *glob;  /* which entries to emit; NULL: all */
+    int max_depth;       /* directories below the root to enter (0: the root's own entries) */
+    int dirs;            /* emit directories too (each is entered either way) */
+    /* rel is the path below the root; st is what the entry is (through a
+     * link). Nonzero ends the walk, and fs_walk returns it. */
+    int (*emit)(FsWalk *w, const char *abs, const char *rel, const struct stat *st);
+    /* Polled every few dozen entries (a deadline); nonzero ends the walk
+     * and is returned. May be NULL. */
+    int (*stop)(FsWalk *w);
+    void *u;             /* the caller's */
+    unsigned polled;     /* entries seen since the last poll */
+};
+
+/* 0 when the walk is done, what emit or stop returned to end it early, or a
+ * negative code when root itself cannot be opened. */
+int fs_walk(FsWalk *w, const char *root);
+
+/* Lines matching a pattern in one file or a tree of them. A file over
+ * max_size, an empty one, or one with a NUL in its first 512 bytes is
+ * skipped in a tree; named alone it is FS_ETOOBIG or FS_EBINARY (an empty
+ * one has nothing to match). Files are read through fs_open_read, a line at
+ * a time, and stop() is polled once per 64 KiB read as well. */
+typedef struct FsGrep FsGrep;
+struct FsGrep {
+    FsWalk walk;         /* glob, max_depth, stop, u: the caller's; fs_grep sets emit and dirs */
+    size_t max_size;
+    /* line is as it is in the file, its newline included, with a NUL after
+     * it. 1 when it matches, with [*ms, *me) the match within it; 0 when not;
+     * a negative code ends the search, and fs_grep returns it. */
+    int (*match)(FsGrep *g, const char *line, size_t len, size_t *ms, size_t *me);
+    /* rel as for the walk (for a file named alone, the path as given);
+     * lineno counts from 1. Nonzero ends the search and is returned. */
+    int (*emit)(FsGrep *g, const char *rel, size_t lineno, const char *line, size_t len,
+                size_t ms, size_t me);
+};
+
+int fs_grep(FsGrep *g, const char *path);
 
 #endif

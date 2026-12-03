@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "qjs_helpers.h"
+#include "qjs_fs.h"
 #include "qjs_llm.h"
 #include "qjs_xml.h"
 #include "js_http_fetch.h"
@@ -1070,6 +1071,7 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     JS_SetPropertyStr(ctx, fs, "lstat", JS_NewCFunction(ctx, js_fs_lstat, "lstat", 2));
     JS_SetPropertyStr(ctx, fs, "lstatSync", JS_NewCFunction(ctx, js_fs_lstat, "lstatSync", 1));
     JS_SetPropertyStr(ctx, fs, "cwd", JS_NewCFunction(ctx, js_fs_cwd, "cwd", 0));
+    qjs_fs_register(ctx, fs);   /* find, grep: src/qjs_fs.c */
     JS_SetPropertyStr(ctx, global, "fs", fs);
 
     /* console.log + print */

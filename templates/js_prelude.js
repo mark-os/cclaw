@@ -58,6 +58,20 @@ var API_SPEC = {
         sig: "fs.writeFile(path, data) -> bytes written", also: ["fs.writeFileSync"],
         doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused. The data goes to a temporary that replaces the file whole, so a write that fails leaves the old file."
     },
+    "fs.find": {
+        sig: "fs.find(dir, opts?) -> {entries: [{path, type, size, mtime}], truncated}",
+        opts: ["glob", "type", "maxDepth", "limit"],
+        aliases: { pattern: "glob", name: "glob", depth: "maxDepth", recursive: "maxDepth (it is recursive already)" },
+        doc: "Files and directories under dir, depth first: path relative to dir, type 'file', 'dir' or 'other', mtime in seconds. glob '*.js' matches names at any depth, 'src/**/*.ts' matches paths; type 'file' or 'dir' keeps one kind; maxDepth is how many directories below dir it enters (default 16, max 32, 0 = dir's own entries); limit default 500, max 2000, and truncated is true when entries were left out. Skips .git and node_modules; a symlinked directory is entered unless it loops back."
+    },
+    "fs.grep": {
+        sig: "fs.grep(pattern, path?, opts?) -> {matches: [{path, line, text}], truncated}",
+        opts: ["glob", "ignoreCase", "literal", "maxDepth", "limit"],
+        aliases: { context: "fs.readFile(path, {lines: [line - 2, line + 2]}) around a match",
+                   i: "ignoreCase", flags: "a RegExp: fs.grep(/x/i, path)", include: "glob",
+                   fixed: "literal", regex: "the pattern itself (a string or a RegExp)" },
+        doc: "Lines matching a JS regex (a string or a RegExp; literal:true matches the string as it is) in one file, or in every file under a directory (default '.'; paths relative to it). line counts from 1; text is the line without its newline, cut to 512 bytes around the match (marked …), invalid UTF-8 as U+FFFD. Skips binary files and files over 2 MiB; glob and maxDepth as for fs.find; limit default 200, max 1000, and truncated is true when matches were left out. A pattern that backtracks without end stops at the call's timeout."
+    },
     "fs.readdir": {
         sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],
         doc: "The directory's entries, without . and .."
@@ -103,6 +117,8 @@ var MISSING = {
     "module.exports": "return your value: the last expression of inline code, or return in a file",
     "fs.existsSync": "call fs.stat(path) in try/catch: it throws when the path does not exist",
     "fs.exists": "call fs.stat(path) in try/catch: it throws when the path does not exist",
+    "fs.glob": "use fs.find(dir, {glob: '*.js'})",
+    "fs.globSync": "use fs.find(dir, {glob: '*.js'})",
     "fs.promises": "fs calls are synchronous: fs.readFile(path) returns the text",
     "fs.appendFile": "fs.writeFile(path, fs.readFile(path) + text)",
     "fs.appendFileSync": "fs.writeFile(path, fs.readFile(path) + text)",
@@ -216,7 +232,7 @@ function checkOpts(name, o) {
         var hint = row.aliases && own.call(row.aliases, k) ? row.aliases[k] : null;
         if (!hint) {
             var flat = k.toLowerCase().replace(/_/g, "");
-            row.opts.forEach(function (x) { if (x.replace(/_/g, "") === flat) hint = x; });
+            row.opts.forEach(function (x) { if (x.replace(/_/g, "").toLowerCase() === flat) hint = x; });
         }
         throw new TypeError(name + ": unknown option '" + k + "'" + (hint ? " — use " + hint : "") +
                             "; options are " + row.opts.join(", "));
@@ -242,6 +258,8 @@ g.http_request = checked("http_request", 1);
 g.LLM = checked("LLM", 1);
 g.fs.readFile = g.fs.readFileSync = checked("fs.readFile", 1, g.fs.readFile);
 g.fs.eachLine = checked("fs.eachLine", 2, g.fs.eachLine);
+g.fs.find = checked("fs.find", 1, g.fs.find);
+g.fs.grep = checked("fs.grep", 2, g.fs.grep);
 g.fs = guard("fs");
 g.console = guard("console");
 g.HTML = guard("HTML");

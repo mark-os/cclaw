@@ -6,7 +6,6 @@
 #include "run_tool.h"
 #include <dirent.h>
 #include <errno.h>
-#include <fnmatch.h>
 #include <limits.h>
 #include <regex.h>
 #include <stdio.h>
@@ -20,7 +19,6 @@
 #define FILE_READ_MAX (256 * 1024)
 #define FILE_LIST_DEFAULT_LIMIT 500
 #define FIND_DEFAULT_LIMIT 1000
-#define FIND_MAX_DEPTH 32
 
 /* All six file tools are EXEC_FILE: they run only inside the --run-tool
  * child, on pre-extracted wire params (run_tool_param_*) — no JSON is parsed
@@ -277,11 +275,6 @@ int tool_file_write_register(ToolRegistry *reg, FileReadCtx *ctx) {
 
 /* ── file_list ────────────────────────────────────────────────────────── */
 
-/* Skip these directory names everywhere (matches Pi's default ignores). */
-static int is_ignored_dir(const char *name) {
-    return strcmp(name, ".git") == 0 || strcmp(name, "node_modules") == 0;
-}
-
 static const char *FILE_LIST_PARAMS_JSON =
     "{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"description\":\"Directory to list (relative or absolute, default '.')\"},"
@@ -381,73 +374,16 @@ static const char *FIND_PARAMS_JSON =
     "\"limit\":{\"type\":\"number\",\"description\":\"Maximum results (default 1000)\"}"
     "},\"required\":[\"pattern\"]}";
 
-static int glob_match(const char *pat, const char *str) {
-    while (*pat) {
-        if (pat[0] == '*' && pat[1] == '*') {
-            pat += 2;
-            while (*pat == '/') pat++;
-            if (*pat == '\0') return 1;
-            for (const char *s = str;; s++) {
-                if (glob_match(pat, s)) return 1;
-                if (*s == '\0') return 0;
-            }
-        } else if (*pat == '*') {
-            pat++;
-            for (const char *s = str;; s++) {
-                if (glob_match(pat, s)) return 1;
-                if (*s == '\0' || *s == '/') return 0;
-            }
-        } else if (*pat == '?') {
-            if (*str == '\0' || *str == '/') return 0;
-            pat++; str++;
-        } else {
-            if (*pat != *str) return 0;
-            pat++; str++;
-        }
-    }
-    return *str == '\0';
-}
-
 typedef struct {
     Buf b;
-    int count;
-    int limit;
-    const char *pattern;
-    int path_mode;
+    int count, limit;
 } FindAcc;
 
-static void find_walk(const char *absdir, const char *reldir, int depth, FindAcc *a) {
-    if (depth > FIND_MAX_DEPTH || a->count >= a->limit) return;
-    DIR *d = sandbox_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
-    if (!d) return;
-
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        if (a->count >= a->limit) break;
-
-        char absfull[PATH_MAX + 256];
-        snprintf(absfull, sizeof(absfull), "%s/%s", absdir, ent->d_name);
-        char relfull[PATH_MAX + 256];
-        snprintf(relfull, sizeof(relfull), reldir[0] ? "%s/%s" : "%s%s",
-                 reldir, ent->d_name);
-
-        struct stat st;
-        if (stat(absfull, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (is_ignored_dir(ent->d_name)) continue;
-            find_walk(absfull, relfull, depth + 1, a);
-            continue;
-        }
-
-        int hit = a->path_mode ? glob_match(a->pattern, relfull)
-                               : (fnmatch(a->pattern, ent->d_name, 0) == 0);
-        if (!hit) continue;
-
-        buf_appendf(&a->b, "%s\n", relfull);
-        a->count++;
-    }
-    closedir(d);
+static int find_emit(FsWalk *w, const char *abs, const char *rel, const struct stat *st) {
+    (void)abs; (void)st;
+    FindAcc *a = w->u;
+    buf_appendf(&a->b, "%s\n", rel);
+    return ++a->count >= a->limit;
 }
 
 static char *file_find_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_error) {
@@ -461,13 +397,9 @@ static char *file_find_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     int limit = run_tool_param_int(q, "limit", FIND_DEFAULT_LIMIT);
     if (limit < 1) limit = FIND_DEFAULT_LIMIT;
 
-    char eff[300];
-    int path_mode = (strchr(pattern, '/') != NULL);
-    if (path_mode && strncmp(pattern, "**/", 3) != 0 && pattern[0] != '/' &&
-        strcmp(pattern, "**") != 0)
-        snprintf(eff, sizeof(eff), "**/%s", pattern);
-    else
-        snprintf(eff, sizeof(eff), "%s", pattern);
+    FsGlob glob;
+    if (fs_glob_init(&glob, pattern) != 0)
+        return tool_fail(is_error, "error: pattern too long");
 
     char resolved[PATH_MAX];
     if (req_path[0] == '/')
@@ -475,10 +407,9 @@ static char *file_find_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     else
         snprintf(resolved, sizeof(resolved), "%s/%s", workspace, req_path);
 
-    FindAcc a = {.b = {0}, .count = 0,
-                 .limit = limit, .pattern = eff, .path_mode = path_mode};
-
-    find_walk(resolved, "", 0, &a);
+    FindAcc a = {.b = {0}, .count = 0, .limit = limit};
+    FsWalk w = {.glob = &glob, .max_depth = FS_WALK_MAX_DEPTH, .emit = find_emit, .u = &a};
+    (void)fs_walk(&w, resolved);   /* a root that cannot be opened finds nothing */
 
     if (a.b.len == 0) { buf_free(&a.b); return strdup("No files found matching pattern"); }
     /* Strip trailing newline */
@@ -666,77 +597,30 @@ static const char *GREP_PARAMS_JSON =
     "},\"required\":[\"pattern\"]}";
 
 typedef struct {
+    FsGrep g;
     Buf b;
-    int count;
-    int limit;
+    int count, limit;
     regex_t re;
-    const char *glob;
 } GrepAcc;
 
-static void grep_file(const char *abspath, const char *relpath, GrepAcc *a) {
-    if (a->count >= a->limit) return;
-
-    struct stat st;
-    if (stat(abspath, &st) != 0 || !S_ISREG(st.st_mode)) return;
-    if (st.st_size > GREP_MAX_FILE_SIZE || st.st_size == 0) return;
-
-    FILE *f = sandbox_path_check(abspath, 0) == 0 ? fopen(abspath, "rb") : NULL;
-    if (!f) return;
-
-    char probe[512];
-    size_t n = fread(probe, 1, sizeof(probe), f);
-    if (memchr(probe, '\0', n)) { fclose(f); return; }
-    fseek(f, 0, SEEK_SET);
-
-    char *line = NULL;
-    size_t linesz = 0;
-    int lineno = 0;
-    while (getline(&line, &linesz, f) != -1) {
-        lineno++;
-        if (a->count >= a->limit) break;
-        if (regexec(&a->re, line, 0, NULL, 0) == 0) {
-            size_t ll = strlen(line);
-            while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r'))
-                ll--;
-            buf_appendf(&a->b, "%s:%d:", relpath, lineno);
-            buf_append(&a->b, line, ll);
-            buf_append_char(&a->b, '\n');
-            a->count++;
-        }
-    }
-    free(line);
-    fclose(f);
+/* The line as getline gave it, newline included: under REG_NEWLINE `$`
+ * matches before the "\n" and so not before a "\r". */
+static int grep_match(FsGrep *g, const char *line, size_t len, size_t *ms, size_t *me) {
+    (void)len; (void)ms; (void)me;
+    return regexec(&((GrepAcc *)g)->re, line, 0, NULL, 0) == 0;
 }
 
-static void grep_walk(const char *absdir, const char *reldir, int depth, GrepAcc *a) {
-    if (depth > FIND_MAX_DEPTH || a->count >= a->limit) return;
-    DIR *d = sandbox_path_check(absdir, 0) == 0 ? opendir(absdir) : NULL;
-    if (!d) return;
-
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        if (a->count >= a->limit) break;
-
-        char absfull[PATH_MAX + 256];
-        snprintf(absfull, sizeof(absfull), "%s/%s", absdir, ent->d_name);
-        char relfull[PATH_MAX + 256];
-        snprintf(relfull, sizeof(relfull), reldir[0] ? "%s/%s" : "%s%s",
-                 reldir, ent->d_name);
-
-        struct stat st;
-        if (stat(absfull, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (is_ignored_dir(ent->d_name)) continue;
-            grep_walk(absfull, relfull, depth + 1, a);
-            continue;
-        }
-
-        if (a->glob && fnmatch(a->glob, ent->d_name, 0) != 0) continue;
-
-        grep_file(absfull, relfull, a);
-    }
-    closedir(d);
+static int grep_emit_line(FsGrep *g, const char *rel, size_t lineno, const char *line,
+                          size_t len, size_t ms, size_t me) {
+    (void)len; (void)ms; (void)me;
+    GrepAcc *a = (GrepAcc *)g;
+    size_t ll = strlen(line);   /* up to a NUL inside the line, as before */
+    while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r'))
+        ll--;
+    buf_appendf(&a->b, "%s:%zu:", rel, lineno);
+    buf_append(&a->b, line, ll);
+    buf_append_char(&a->b, '\n');
+    return ++a->count >= a->limit;
 }
 
 static char *file_grep_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_error) {
@@ -766,11 +650,17 @@ static char *file_grep_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     else
         snprintf(resolved, sizeof(resolved), "%s/%s", workspace, req_path);
 
-    GrepAcc a = {.b = {0}, .count = 0,
-                 .limit = limit, .re = re, .glob = glob_buf[0] ? glob_buf : NULL};
-
-    grep_walk(resolved, "", 0, &a);
-    regfree(&re);
+    /* glob is matched against the file's name alone (path_mode off), as
+     * fnmatch against the basename always was. */
+    FsGlob glob = {.path_mode = 0};
+    snprintf(glob.pat, sizeof(glob.pat), "%s", glob_buf);
+    GrepAcc a = {.b = {0}, .count = 0, .limit = limit, .re = re};
+    a.g.walk = (FsWalk){.glob = glob_buf[0] ? &glob : NULL, .max_depth = FS_WALK_MAX_DEPTH};
+    a.g.max_size = GREP_MAX_FILE_SIZE;
+    a.g.match = grep_match;
+    a.g.emit = grep_emit_line;
+    (void)fs_grep(&a.g, resolved);   /* nothing searchable finds nothing */
+    regfree(&a.re);
 
     if (a.b.len == 0) { buf_free(&a.b); return strdup("No matches found"); }
     /* Strip trailing newline */

@@ -2,8 +2,10 @@
 #define _DEFAULT_SOURCE
 #include "fs_ops.h"
 #include "sandbox.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,8 @@ const char *fs_strerror(int code, int write) {
     case FS_ENOTREG: return "not a regular file (a FIFO, socket or device)";
     case FS_ETOOBIG: return "too large";
     case FS_ELINK:   return "it is a symbolic link to a file that does not exist";
+    case FS_ELONG:   return "a line is too long";
+    case FS_EBINARY: return "a binary file (a NUL byte near the start), not text";
     }
     return strerror(code < 0 ? -code : code);
 }
@@ -317,4 +321,171 @@ int fs_write_file(const char *path, const void *data, size_t len, int *touched) 
         return rc;
     }
     return fs_replace_commit(&r, touched);
+}
+
+/* ── Walking a tree ───────────────────────────────────────────────────── */
+
+/* Skipped everywhere (Pi's default ignores). */
+static int is_ignored_dir(const char *name) {
+    return strcmp(name, ".git") == 0 || strcmp(name, "node_modules") == 0;
+}
+
+static int glob_match(const char *pat, const char *str) {
+    while (*pat) {
+        if (pat[0] == '*' && pat[1] == '*') {
+            pat += 2;
+            while (*pat == '/') pat++;
+            if (*pat == '\0') return 1;
+            for (const char *s = str;; s++) {
+                if (glob_match(pat, s)) return 1;
+                if (*s == '\0') return 0;
+            }
+        } else if (*pat == '*') {
+            pat++;
+            for (const char *s = str;; s++) {
+                if (glob_match(pat, s)) return 1;
+                if (*s == '\0' || *s == '/') return 0;
+            }
+        } else if (*pat == '?') {
+            if (*str == '\0' || *str == '/') return 0;
+            pat++; str++;
+        } else {
+            if (*pat != *str) return 0;
+            pat++; str++;
+        }
+    }
+    return *str == '\0';
+}
+
+int fs_glob_init(FsGlob *g, const char *pattern) {
+    g->path_mode = strchr(pattern, '/') != NULL;
+    int implied = g->path_mode && strncmp(pattern, "**/", 3) != 0 && pattern[0] != '/' &&
+                  strcmp(pattern, "**") != 0;
+    int n = snprintf(g->pat, sizeof(g->pat), "%s%s", implied ? "**/" : "", pattern);
+    return n < 0 || (size_t)n >= sizeof(g->pat) ? -ENAMETOOLONG : 0;
+}
+
+int fs_glob_match(const FsGlob *g, const char *name, const char *rel) {
+    return g->path_mode ? glob_match(g->pat, rel) : fnmatch(g->pat, name, 0) == 0;
+}
+
+#define FS_WALK_POLL 64
+
+/* The directories a walk is inside, innermost first: a link back to one of
+ * them is a loop. */
+typedef struct FsAncestor {
+    dev_t dev;
+    ino_t ino;
+    const struct FsAncestor *up;
+} FsAncestor;
+
+static int walk_dir(FsWalk *w, DIR *d, const char *abs, const char *rel, int depth,
+                    const FsAncestor *up) {
+    struct stat ds;
+    FsAncestor me = { 0, 0, up };
+    if (fstat(dirfd(d), &ds) == 0) { me.dev = ds.st_dev; me.ino = ds.st_ino; }
+    int rc = 0;
+    struct dirent *ent;
+    while (!rc && (ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (w->stop && ++w->polled >= FS_WALK_POLL) {
+            w->polled = 0;
+            if ((rc = w->stop(w)) != 0) break;
+        }
+        char absfull[PATH_MAX + 256], relfull[PATH_MAX + 256];
+        snprintf(absfull, sizeof(absfull), "%s/%s", abs, name);
+        snprintf(relfull, sizeof(relfull), rel[0] ? "%s/%s" : "%s%s", rel, name);
+        struct stat st;
+        if (lstat(absfull, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode) &&
+            (sandbox_path_check(absfull, 0) != 0 || stat(absfull, &st) != 0))
+            continue;
+        int hit = !w->glob || fs_glob_match(w->glob, name, relfull);
+        if (!S_ISDIR(st.st_mode)) {
+            if (hit) rc = w->emit(w, absfull, relfull, &st);
+            continue;
+        }
+        if (is_ignored_dir(name)) continue;
+        if (hit && w->dirs) rc = w->emit(w, absfull, relfull, &st);
+        if (rc || depth >= w->max_depth) continue;
+        int loop = 0;
+        for (const FsAncestor *a = &me; a && !loop; a = a->up)
+            loop = a->dev == st.st_dev && a->ino == st.st_ino;
+        DIR *sub = loop || sandbox_path_check(absfull, 0) != 0 ? NULL : opendir(absfull);
+        if (!sub) continue;
+        rc = walk_dir(w, sub, absfull, relfull, depth + 1, &me);
+        closedir(sub);
+    }
+    return rc;
+}
+
+int fs_walk(FsWalk *w, const char *root) {
+    if (!root || !root[0]) return -ENOENT;
+    if (sandbox_path_check(root, 0) != 0) return FS_EDENIED;
+    DIR *d = opendir(root);
+    if (!d) return -errno;
+    w->polled = 0;
+    int rc = walk_dir(w, d, root, "", 0, NULL);
+    closedir(d);
+    return rc;
+}
+
+/* Whether a file is one to search: 0, or why not (FS_ETOOBIG, FS_EBINARY,
+ * 1 for empty, -errno), with fd at its start. */
+static int grep_probe(int fd, const struct stat *st, size_t max_size) {
+    if ((uint64_t)st->st_size > max_size) return FS_ETOOBIG;
+    if (st->st_size == 0) return 1;
+    char probe[512];
+    ssize_t n = fs_read_upto(fd, probe, sizeof(probe));
+    if (n < 0) return (int)n;
+    if (memchr(probe, '\0', (size_t)n)) return FS_EBINARY;
+    return lseek(fd, 0, SEEK_SET) == 0 ? 0 : -errno;
+}
+
+/* One file's matching lines. `alone`: the file was named, not met in a walk,
+ * so why it cannot be searched is returned instead of passed over. */
+static int grep_file(FsGrep *g, const char *abs, const char *rel, int alone) {
+    struct stat st;
+    int fd = fs_open_read(abs, &st);
+    if (fd < 0) return alone ? fd : 0;
+    int rc = grep_probe(fd, &st, g->max_size);
+    if (rc) {
+        close(fd);
+        return alone && rc < 0 ? rc : 0;
+    }
+    FsLines *L = fs_lines_open(fd, g->max_size);
+    if (!L) rc = -ENOMEM;
+    unsigned seen = 0;
+    while (L) {
+        const char *line;
+        size_t len, ms = 0, me = 0;
+        int r = fs_lines_next(L, 1, &line, &len);
+        if (L->chunks != seen && (seen = L->chunks, g->walk.stop) &&
+            (rc = g->walk.stop(&g->walk)) != 0)
+            break;
+        if (r == -ENOMEM) rc = r;
+        if (r <= 0) break;   /* EOF, a read error, or a line past max_size: the file grew */
+        if ((r = g->match(g, line, len, &ms, &me)) < 0) { rc = r; break; }
+        if (r && (rc = g->emit(g, rel, L->lineno, line, len, ms, me)) != 0) break;
+    }
+    fs_lines_close(L);
+    close(fd);
+    return rc;
+}
+
+static int grep_emit(FsWalk *w, const char *abs, const char *rel, const struct stat *st) {
+    (void)st;
+    return grep_file((FsGrep *)w, abs, rel, 0);
+}
+
+int fs_grep(FsGrep *g, const char *path) {
+    struct stat st;
+    if (!path || !path[0]) return -ENOENT;
+    if (sandbox_path_check(path, 0) != 0) return FS_EDENIED;
+    if (stat(path, &st) != 0) return -errno;
+    if (!S_ISDIR(st.st_mode)) return grep_file(g, path, path, 1);
+    g->walk.emit = grep_emit;
+    g->walk.dirs = 0;
+    return fs_walk(&g->walk, path);
 }

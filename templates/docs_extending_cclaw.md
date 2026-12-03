@@ -198,7 +198,7 @@ an unknown option throws an error that names the right one.
   JSON, throws with the URL (and the status, when it is not 2xx). It cannot
   be combined with `save_to` or `markdownify`.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` / `fs.eachLine` — workspace-scoped file access. `fs.readFile`
+  `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` — workspace-scoped file access. `fs.readFile`
   returns a whole file of up to 2 MiB (a quarter of the heap when that is
   less) and throws for a bigger one, a directory or a FIFO. A bigger file
   reads in parts: `fs.readFile(path, {lines: [from, to]})` returns those
@@ -217,6 +217,23 @@ an unknown option throws an error that names the right one.
   the callback) naming the call, the path and why — e.g.
   `fs.readFile('x.json'): No such file or directory`, or "outside what this
   sandbox lets you read".
+  `fs.find(dir, {glob, type, maxDepth, limit})` returns `{entries: [{path,
+  type, size, mtime}], truncated}` for what is under `dir`, depth first, paths
+  relative to it: `glob: '*.js'` matches names at any depth and
+  `'src/**/*.ts'` matches paths, `type` is `'file'` or `'dir'`, `maxDepth`
+  counts directories below `dir` (default 16, max 32), `limit` defaults to
+  500 (max 2000) and `truncated` is true when entries were left out.
+  `fs.grep(pattern, path, {glob, ignoreCase, literal, maxDepth, limit})`
+  returns `{matches: [{path, line, text}], truncated}`: lines matching a JS
+  regex — a string or a `RegExp` such as `/todo:\s*(\w+)/i`;
+  `literal: true` matches a string as it is — in one file or in every file
+  under a directory. `text` is the line without its newline, cut to 512
+  bytes around the match; `limit` defaults to 200 (max 1000). Both skip
+  `.git` and `node_modules`, enter a symlinked directory once (a loop is not
+  followed), and follow no link out of what you may read; `fs.grep` skips
+  binary files and files over 2 MiB (named alone, they throw: `fs.eachLine`
+  reads any size). A pattern that backtracks without end stops at the
+  call's timeout. Neither takes a callback.
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images, extra, full}])` — a
   completion from your own model routing list, returned as a string
   (`full: true` returns `{text, model, id, status, body}`; `extra` is merged

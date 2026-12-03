@@ -17,7 +17,7 @@
 #include "test_run_tool_shell.h"
 
 static char root[64], state[128], db[160], agent_dir[160], ws[200];
-static char one[128], alone[160], scratch[128];
+static char one[128], alone[160], scratch[128], outside[128];
 
 #define MASK_BARE     "0x4"    /* the loopback proxy only: FE_CODE */
 #define MASK_LANDLOCK "0x1c"   /* + Landlock + seccomp: FE_LANDLOCK */
@@ -56,6 +56,17 @@ static void setup(void) {
     snprintf(p, sizeof(p), "%s/sub", ws);          assert(mkdir(p, 0755) == 0);
     snprintf(p, sizeof(p), "%s/target.txt", ws);   put(p, "old\n");
     snprintf(p, sizeof(p), "%s/link", ws);         assert(symlink("target.txt", p) == 0);
+    /* for the walks: a directory and a file outside every root, linked from
+     * the workspace, and a link to a directory inside it */
+    snprintf(outside, sizeof(outside), "%s/outside", root);
+    assert(mkdir(outside, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/secret.txt", outside); put(p, "SECRET\n");
+    snprintf(p, sizeof(p), "%s/out_dir", ws);      assert(symlink(outside, p) == 0);
+    snprintf(cmd, sizeof(cmd), "%s/secret.txt", outside);
+    snprintf(p, sizeof(p), "%s/out_file", ws);     assert(symlink(cmd, p) == 0);
+    snprintf(p, sizeof(p), "%s/in_dir", ws);       assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/in_dir/inner.txt", ws); put(p, "SECRET? no: inside\n");
+    snprintf(p, sizeof(p), "%s/in_link", ws);      assert(symlink("in_dir", p) == 0);
 }
 
 /* Temporaries left anywhere a write could have put one. */
@@ -120,6 +131,47 @@ static void js_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* The walks take no link out of the roots: fs.grep never reads the file
+ * outside, through a link to it or to its directory, and fs.find and
+ * file_find do not list them; a link to a directory inside is followed.
+ * Naming the outside directory is refused (in the mount namespace it is not
+ * there at all). file_find listed out_file on 680ac69: it stat()ed through
+ * links without the path check. */
+static void walk_rows(const char *row, FilesEnforcer fe) {
+    char code[1024];
+    snprintf(code, sizeof(code),
+        "function m(f){try{return f()}catch(e){return e.message}}"
+        "function p(r){return r.entries.map(function(e){return e.path}).sort().join()}"
+        "[m(()=>fs.grep('SECRET', '.').matches.map(function(x){return x.path+':'+x.text}).sort().join()),"
+        " m(()=>p(fs.find('.', {glob:'*.txt'}))), m(()=>p(fs.find('.', {glob:'out_*'}))),"
+        " m(()=>fs.find('%s')), m(()=>fs.grep('S', '%s/secret.txt'))].join('|')",
+        outside, outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    const char *refused = fe == FE_MOUNTNS ? "No such file or directory" : "outside what this sandbox lets you read";
+    char want[512];
+    snprintf(want, sizeof(want), "in_dir/inner.txt:SECRET? no: inside,in_link/inner.txt:SECRET? no:"
+             " inside|in_dir/inner.txt,in_link/inner.txt,target.txt||fs.find('%s'): %s|"
+             "fs.grep('%s/secret.txt'): %s", outside, refused, outside, refused);
+    int ok = r && status == 0 && strcmp(r, want) == 0;
+    if (!ok) printf("    js walks (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+    RunToolReq fr = plan(EXEC_FILE, "file_find", row, fe);
+    ToolWireArg f[1] = { { "pattern", TOOL_ARG_TEXT, "out_*", NULL, 0 } };
+    fr.params = f;
+    fr.param_count = 1;
+    r = run_tool_req_full(&fr, NULL, &status);
+    ok = r && strcmp(r, "No files found matching pattern") == 0;
+    if (!ok) printf("    file_find (%s): status=%d %s\n", row, status, r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -163,6 +215,7 @@ int main(void) {
     printf("  path check (FE_CODE)\n");
     js_rows("basic", FE_CODE);
     file_rows("basic", FE_CODE);
+    walk_rows("basic", FE_CODE);
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=
         (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) {
@@ -172,6 +225,7 @@ int main(void) {
         printf("  Landlock (FE_LANDLOCK)\n");
         js_rows("basic", FE_LANDLOCK);
         file_rows("basic", FE_LANDLOCK);
+        walk_rows("basic", FE_LANDLOCK);
     }
 
     if (!(host & SANDBOX_CAP_MOUNTNS)) {
@@ -181,6 +235,7 @@ int main(void) {
         printf("  mount namespace (FE_MOUNTNS)\n");
         js_rows("standard", FE_MOUNTNS);
         file_rows("standard", FE_MOUNTNS);
+        walk_rows("standard", FE_MOUNTNS);
     }
 
     char cmd[128];

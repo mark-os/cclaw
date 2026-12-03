@@ -410,7 +410,8 @@ static void test_prelude_traps(void) {
  * adds over a bare QuickJS context is something help() knows — a row, or a
  * "not available" pointer. Internal "__" names are exempt. An unlisted
  * binding, or a row for something no longer bound, fails here: drift between
- * help and reality is the bug the table exists to prevent. */
+ * help and reality is the bug the table exists to prevent. The db.* rows are
+ * the methods of a handle sqlite() returns, checked the same way both ways. */
 static void test_api_spec_matches_bindings(void) {
     QjsRuntime *q = qjs_runtime_create(8u << 20);
     JSContext *bare = qjs_context_create(q);
@@ -423,8 +424,11 @@ static void test_api_spec_matches_bindings(void) {
     static const char *WALK =
         "(function (bare) { var bad = [];\n"
         "function known(n) { return !/^help: no /.test(help(n)); }\n"
+        "var db = sqlite(':memory:');\n"
         "function at(n) { return n.split('.').reduce(function (o, k) {\n"
-        "  return o != null && k in Object(o) ? o[k] : undefined; }, globalThis); }\n"
+        "  return o != null && k in Object(o) ? o[k] : undefined; }, n.slice(0, 3) === 'db.' ? {db: db} : globalThis); }\n"
+        "Object.getOwnPropertyNames(Object.getPrototypeOf(db)).forEach(function (k) {\n"
+        "  if (!known('db.' + k)) bad.push('bound, not listed: db.' + k); });\n"
         "var listed = help().split('\\n').filter(function (l) { return l.slice(0, 2) === '  '; })\n"
         "  .map(function (l) { return l.match(/^  ([\\w$.]+)/)[1]; });\n"
         "if (listed.length < 10) bad.push('help() lists only ' + listed.length);\n"

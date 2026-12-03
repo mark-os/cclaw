@@ -5,6 +5,7 @@
 #include "tool_file.h"
 #include "tool_shell.h"
 #include "tool_js.h"
+#include "qjs_sqlite.h"
 #include "proxy.h"
 #include "sandbox.h"
 #include "db.h"
@@ -937,6 +938,10 @@ int run_tool_main(void) {
 
     /* Verify process is clean (no master key) */
     run_tool_verify_clean();
+    /* No SQLite has started in this process: a js_eval sqlite() may set its
+     * process-wide settings (src/qjs_sqlite.c). Not in tool_js_child_run,
+     * which unit tests also call in their own process. */
+    qjs_sqlite_child_mode();
 
     /* Read 4-byte LE body-length prefix */
     uint8_t lenbuf[4];

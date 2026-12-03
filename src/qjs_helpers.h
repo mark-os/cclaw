@@ -46,6 +46,10 @@ void qjs_set_deadline(QjsRuntime *qrt, int64_t monotonic_ms);
  * qjs_throw_timeout instead of starting blocking work. */
 int qjs_seconds_left(JSContext *ctx);
 
+/* Milliseconds left before ctx's runtime deadline (0 or less: none left);
+ * INT64_MAX with no deadline. For a native that waits in steps. */
+int64_t qjs_ms_left(JSContext *ctx);
+
 /* 1 once ctx's runtime deadline has passed: a native's loop that runs C
  * between calls into JS checks this and throws qjs_throw_timeout. */
 int qjs_past_deadline(JSContext *ctx);

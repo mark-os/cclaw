@@ -43,6 +43,31 @@ var API_SPEC = {
         sig: "load(path, args?) -> what the file returns",
         doc: "Run another .qjs file as a function body with args in scope and return what it returns (undefined when it returns nothing). args is your own value, not a copy, so a function or bytes pass too; {} when absent. A path starting ./ or ../ is relative to the directory of the file calling load(); any other is relative to the workspace, as fs paths are; it reads only what fs.readFile may. No cache: each call runs the file again, so load a shared helper once and pass it on in args. At most 32 different files in one run, nested 8 deep, 1 MiB each; a file that loads itself, directly or through others, throws. An error inside names the loaded file and its line."
     },
+    sqlite: {
+        sig: "sqlite(path, {readonly}?) -> db",
+        opts: ["readonly"],
+        aliases: { readOnly: "readonly", mode: "readonly: true", create: "nothing: a missing file is created unless readonly",
+                   memory: "sqlite(':memory:')", timeout: "nothing: a locked database is waited on for up to 5 s" },
+        doc: "Open a SQLite database file (created when missing, unless readonly) in the workspace or a path you may write, or ':memory:' for one that lasts this call. Rows stay in the file, so the data may be far bigger than the heap (a file grows to at most 64 MiB); only what a query returns enters the script. FTS5 and JSON functions are built in. At most 4 open at once; each is closed when the call ends. The sandbox keeps a handle to its one file: no ATTACH, VACUUM, WAL mode, extensions or PRAGMAs that move files (a WAL database or a symbolic link is refused)."
+    },
+    "db.query": {
+        sig: "db.query(sql, params?, {limit}?) -> [{column: value, ...}, ...]",
+        opts: ["limit"],
+        aliases: { maxRows: "limit", max: "limit", rows: "limit", offset: "OFFSET in the SQL" },
+        doc: "Run one statement (SELECT, or anything with RETURNING) and return its rows as objects keyed by column name (a repeated name keeps the last: use AS). params is an array for ? or an object for :name, and the count must match. Integers are numbers (beyond 2^53 a decimal string), text a string, a blob a Uint8Array (select hex(col) to return it as text), NULL null. More than limit rows (default 1000, at most 5000) or 2 MiB of values throws: add a LIMIT, or aggregate in SQL."
+    },
+    "db.exec": {
+        sig: "db.exec(sql, params?) -> {changes, lastInsertRowid}",
+        doc: "Run statements that change things (CREATE, INSERT, UPDATE, DELETE). Without params the text may hold several, run in order (one that fails stops the rest; those before it stay done); with params, exactly one. Bind values as for db.query: a number, string, boolean, null, BigInt or Uint8Array — an object or Date throws (JSON.stringify it, or d.toISOString())."
+    },
+    "db.transaction": {
+        sig: "db.transaction(fn) -> what fn returns",
+        doc: "Run fn(db) between BEGIN IMMEDIATE and COMMIT: if fn throws, ROLLBACK and the error comes back to you. Many inserts are far faster inside one transaction than each on its own."
+    },
+    "db.close": {
+        sig: "db.close()",
+        doc: "Close the database (again is harmless); any other call on it then throws."
+    },
     getConfig: {
         sig: "getConfig(key) -> value | null",
         doc: "The running extension's setting for key; null when unset (always null in plain js_eval)."
@@ -199,7 +224,13 @@ var API_SPEC = {
 
 /* Names models reach for that do not exist here, and what to use instead. */
 var MISSING = {
-    require: "load('file.qjs', args) runs a .qjs file and returns what it returns (there are no modules); fs, http_request, LLM, XML and HTML are already globals",
+    require: "load('file.qjs', args) runs a .qjs file and returns what it returns (there are no modules); fs, http_request, sqlite, LLM, XML and HTML are already globals",
+    Database: "use sqlite(path), without new: var db = sqlite('work.db')",
+    "db.prepare": "there are no statement objects: db.query(sql, params) returns the rows, db.exec(sql, params) runs a write",
+    "db.all": "use db.query(sql, params), which returns all the rows as an array",
+    "db.get": "use db.query(sql, params) and take [0] (add LIMIT 1 to the SQL)",
+    "db.run": "use db.exec(sql, params), which returns {changes, lastInsertRowid}",
+    "db.execute": "use db.exec(sql, params) for a write, db.query(sql, params) for rows",
     fetch: "http_request(url, {method, headers, body|body_file|form|file}) is synchronous and returns {status, headers, body}",
     FormData: "pass {form: {k: v}, file: {path, field?, name?, mime?}} to http_request(url, opts)",
     Buffer: "use new TextEncoder().encode(str), Uint8Array.fromBase64(s), Uint8Array.fromHex(s), or fs.readFile(path, {bytes:true}); fs.writeFile takes a Uint8Array",
@@ -374,7 +405,46 @@ g.console = guard("console");
 g.HTML = guard("HTML");
 g.XML = g.xml = guard("XML");
 
-["require", "fetch", "Buffer", "FormData", "setTimeout", "setInterval"].forEach(function (n) { g[n] = stub(n); });
+["require", "fetch", "Buffer", "FormData", "setTimeout", "setInterval", "Database"].forEach(function (n) { g[n] = stub(n); });
+/* require('sqlite3') and the like: name the built-in instead. */
+g.require = new Proxy(g.require, {
+    apply: function (t, self, args) {
+        if (/sqlite/i.test(String(args[0])))
+            throw new TypeError("require('" + String(args[0]).slice(0, 40) + "') is not available —" +
+                                " sqlite is built in: var db = sqlite('work.db'); db.query(sql, params)" +
+                                " returns rows, db.exec(sql, params) writes");
+        return rapply(t, self, args);
+    }
+});
+
+/* The database handle's prototype (qjs_sqlite.c): db.query's options are
+ * checked like any other call's, db.transaction is added, and a name a
+ * handle does not have throws the pointer to the one it does. */
+var dbProto = g.__sqlite_proto;
+delete g.__sqlite_proto;
+dbProto.query = checked("db.query", 2, dbProto.query);
+dbProto.transaction = function transaction(fn) {
+    if (typeof fn !== "function")
+        throw new TypeError("db.transaction(fn): fn is a function that does the work, e.g." +
+                            " db.transaction(() => rows.forEach(r => db.exec(sql, r)))");
+    this.exec("BEGIN IMMEDIATE");
+    var r;
+    try {
+        r = fn(this);
+        this.exec("COMMIT");
+    } catch (e) {
+        try { this.exec("ROLLBACK"); } catch (e2) { /* no transaction left to end */ }
+        throw e;
+    }
+    return r;
+};
+Object.setPrototypeOf(dbProto, new Proxy(Object.prototype, {
+    get: function (t, k, r) {
+        if (typeof k !== "string" || k in t || own.call(PROBES, k)) return rget(t, k, r);
+        throw memberError("db", k);
+    }
+}));
+g.sqlite = checked("sqlite", 1);
 /* process and module keep reading as objects (process.versions is still
  * undefined for code that sniffs for Node); only the named members throw. */
 g.process = {};

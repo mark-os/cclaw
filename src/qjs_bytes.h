@@ -34,6 +34,12 @@ int qjs_get_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n, 
  * exception pending. */
 const char *qjs_to_utf8(JSContext *ctx, JSValueConst v, size_t *len);
 
+/* n bytes of UTF-8 as a new string, each malformed sequence U+FFFD (the
+ * WHATWG rule TextDecoder follows). QuickJS's own JS_NewStringLen drops the
+ * byte it cannot decode instead, so text from outside (a file, a database
+ * column) comes in through this. */
+JSValue qjs_new_string_utf8(JSContext *ctx, const uint8_t *p, size_t n);
+
 /* Read up to `length` bytes (negative: to the end) at `offset` of an open
  * regular file into a new Uint8Array. Past the end is empty. More than cap
  * bytes is FS_ETOOBIG, decided before anything is read when st_size already

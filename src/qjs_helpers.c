@@ -54,6 +54,12 @@ int qjs_seconds_left(JSContext *ctx) {
     return left < 1 ? 0 : left > INT32_MAX ? INT32_MAX : (int)left;
 }
 
+int64_t qjs_ms_left(JSContext *ctx) {
+    QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    if (!qrt || qrt->deadline_ms == QJS_NO_DEADLINE) return INT64_MAX;
+    return qrt->deadline_ms - qjs_now_ms();
+}
+
 int qjs_past_deadline(JSContext *ctx) {
     QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
     return qrt && qrt->deadline_ms != QJS_NO_DEADLINE && qjs_now_ms() >= qrt->deadline_ms;

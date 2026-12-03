@@ -1,0 +1,436 @@
+/* sqlite() in js_eval through the real --run-tool child: what keeps a
+ * script to its one file when the path check in cclaw's code is the only
+ * wall (FE_CODE), and the same rows under Landlock and the mount namespace.
+ * The database and its key stay out of reach by every route (path, symlink,
+ * hard link, journal name, ATTACH, VACUUM INTO); a WAL database or a stray
+ * -wal never makes SQLite open a -shm behind the VFS; a temporary file is
+ * made in the scratch directory and nowhere else; time, disk and SQLite's
+ * heap are bounded. sqlite() did not exist on f255a28.
+ *
+ * What each row does with its guard removed (src/qjs_sqlite.c, and the
+ * inode check in src/sandbox.c), each checked by removing it:
+ *  - stray -wal: without the VFS's refusal of SQLITE_OPEN_WAL, SQLite opens
+ *    the -wal beside a rollback-mode file and the row reads WALSECRET, a
+ *    row that is only in the -wal.
+ *  - hard links / journal name: without the inode match, SQLite opens and
+ *    reads keylink (the key), and deletes own.db-journal (the DB by a
+ *    journal's name) as a stale journal.
+ *  - temporary files: with SQLite's own temp naming in place of
+ *    temp_name(), the watch sees an etilqs_ file.
+ *  - deadline: without the progress handler the CTE runs to the broker's
+ *    kill at 2 s, and the message is the broker's.
+ *  - disk: without max_page_count all 80 MiB of inserts commit.
+ *  - heap: without the hard heap limit the :memory: fill runs to the 64 MiB
+ *    page cap (FULL, not NOMEM).
+ * Rows held by two layers, where removing one changes only the message:
+ * ATTACH (the authorizer, then SQLITE_LIMIT_ATTACHED = 0); a FIFO -journal
+ * (regular_or_missing in xAccess, then SQLite's own open fails: it does
+ * not block); a WAL header (pre_open, then the VFS); a symlink to a file
+ * inside (pre_open, then SQLITE_OPEN_NOFOLLOW); a -journal symlink
+ * (xAccess, then unixOpen's O_NOFOLLOW).
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "sandbox.h"
+#include "test_run_tool_shell.h"
+
+static char root[64], state[128], db[160], key[160], agent_dir[160], ws[200];
+static char scratch[128], outside[128], nodir[128];
+
+#define MASK_BARE     "0x4"    /* the loopback proxy only: FE_CODE */
+#define MASK_LANDLOCK "0x1c"   /* + Landlock + seccomp: FE_LANDLOCK */
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fputs(text, f);
+    fclose(f);
+}
+
+static void sql(const char *path, const char *text) {
+    sqlite3 *h;
+    assert(sqlite3_open(path, &h) == SQLITE_OK);
+    char *err = NULL;
+    int rc = sqlite3_exec(h, text, NULL, NULL, &err);
+    if (rc) printf("    sql %s: %s\n", path, err ? err : "?");
+    assert(rc == SQLITE_OK);
+    sqlite3_close(h);
+}
+
+static void copy(const char *from, const char *to) {
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", from, to);
+    assert(system(cmd) == 0);
+}
+
+static void wsp(char *out, size_t cap, const char *name) { snprintf(out, cap, "%s/%s", ws, name); }
+
+/* A WAL database whose last row lives only in its -wal, copied while the
+ * writer still holds it (closing would checkpoint and delete the -wal). */
+static void make_wal(void) {
+    char src[300], p[300], q[320];
+    /* the rollback-mode file first: SQLite deletes a -wal beside an empty one */
+    wsp(p, sizeof p, "stray.db");
+    sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('plain')");
+    snprintf(src, sizeof(src), "%s/walsrc.db", outside);
+    sqlite3 *h;
+    assert(sqlite3_open(src, &h) == SQLITE_OK);
+    assert(sqlite3_exec(h, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+                           " CREATE TABLE s(v); INSERT INTO s VALUES ('WALSECRET')", 0, 0, 0) == SQLITE_OK);
+    wsp(p, sizeof p, "wal.db");
+    copy(src, p);
+    snprintf(q, sizeof q, "%s-wal", src);
+    wsp(p, sizeof p, "wal.db-wal");
+    copy(q, p);
+    wsp(p, sizeof p, "stray.db-wal");   /* the same -wal beside a rollback-mode file */
+    copy(q, p);
+    sqlite3_close(h);
+}
+
+static void setup(void) {
+    snprintf(root, sizeof(root), "/tmp/cclaw_jse_%d", (int)getpid());
+    snprintf(state, sizeof(state), "%s/state", root);
+    snprintf(db, sizeof(db), "%s/cclaw.db", state);
+    snprintf(key, sizeof(key), "%s/.cclaw_key", state);
+    snprintf(agent_dir, sizeof(agent_dir), "%s/agents/A", state);
+    snprintf(ws, sizeof(ws), "%s/workspace", agent_dir);
+    snprintf(scratch, sizeof(scratch), "%s/scratch", root);
+    snprintf(outside, sizeof(outside), "%s/outside", root);
+    snprintf(nodir, sizeof(nodir), "%s/no-such-scratch", root);
+    char cmd[1024], p[300], t[300];
+    /* the whole family, -journal/-wal/-shm included, from a killed run */
+    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s %s %s", root, ws, scratch, outside);
+    assert(system(cmd) == 0);
+    sql(db, "CREATE TABLE s(v); INSERT INTO s VALUES ('DBSECRET')");
+    put(key, "KEYSECRET\n");
+    wsp(p, sizeof p, "keylink");          assert(link(key, p) == 0);
+    wsp(p, sizeof p, "dblink.db");        assert(link(db, p) == 0);
+    wsp(p, sizeof p, "inside.db");        sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('inside')");
+    wsp(p, sizeof p, "own.db");           sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('own')");
+    wsp(p, sizeof p, "own.db-journal");   assert(link(db, p) == 0);   /* the DB by a journal's name */
+    wsp(p, sizeof p, "sym.db");           assert(symlink(db, p) == 0);
+    wsp(p, sizeof p, "symin.db");         assert(symlink("inside.db", p) == 0);
+    snprintf(t, sizeof t, "%s/new.db", outside);
+    wsp(p, sizeof p, "dangle.db");        assert(symlink(t, p) == 0);
+    wsp(p, sizeof p, "out_dir");          assert(symlink(outside, p) == 0);
+    wsp(p, sizeof p, "hot.db");           sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot')");
+    snprintf(t, sizeof t, "%s/journal", outside);
+    put(t, "JOURNAL");
+    wsp(p, sizeof p, "hot.db-journal");   assert(symlink(t, p) == 0);
+    wsp(p, sizeof p, "fifo.db");          sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('fifo')");
+    wsp(p, sizeof p, "fifo.db-journal");  assert(mkfifo(p, 0600) == 0);
+    wsp(p, sizeof p, "big.db");           sql(p, "CREATE TABLE t(r, b)");
+    make_wal();
+}
+
+static RunToolReq plan(const char *row, FilesEnforcer fe, const char *tmp) {
+    Sandbox c = { .known = 0 };
+    snprintf(c.name, sizeof(c.name), "%s", row);
+    for (size_t i = 0; i < SANDBOX_SHIPPED_N; i++)
+        if (strcmp(SANDBOX_SHIPPED[i].name, row) == 0) c.known = 1, c.lv = SANDBOX_SHIPPED[i].lv;
+    RunToolReq req;
+    char why[640];
+    assert(run_tool_req_init(&req, EXEC_JS, "js_eval", &c, ws, NULL, db, why, sizeof(why)) == 0);
+    assert(req.plan.fe == fe);
+    req.tmp_dir = tmp;
+    req.agent_dir = agent_dir;
+    req.timeout = 10;
+    return req;
+}
+
+static char *js(const RunToolReq *base, const char *code, const char *heap_mb, int *status) {
+    RunToolReq req = *base;
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, (char *)code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    char env[40];
+    snprintf(env, sizeof env, "CCLAW_JS_HEAP_MB=%s", heap_mb ? heap_mb : "8");
+    char *const envp[] = { env, NULL };
+    *status = -1;
+    return run_tool_req_env(&req, envp, NULL, status);
+}
+
+static int exists(const char *dir, const char *name) {
+    char p[400];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    return lstat(p, &st) == 0;
+}
+
+/* Each row is one expression; o(p, ro) opens p and reads table s. The
+ * result is "ok:<value>" or the message. `want` is what the path check
+ * says (FE_CODE and FE_LANDLOCK); in the mount namespace a path outside is
+ * not there at all, so there every row must merely fail. `code_only` rows
+ * are hard links, which only the path check's inode match refuses: the
+ * mount namespace masks by path, and a link placed from outside is
+ * readable there (specs/sandbox.md). */
+typedef struct { const char *expr, *want; int code_only; } Reach;
+
+static void reach_rows(const char *row, FilesEnforcer fe) {
+    char e[32][400];
+    const Reach t[] = {
+        { e[0],  "outside what this sandbox lets you read", 0 },
+        { e[1],  "outside what this sandbox lets you write", 0 },
+        { e[2],  "outside what this sandbox lets you read", 0 },
+        { "o('keylink', 1)",       "outside what this sandbox lets you read", 1 },
+        { "o('dblink.db', 1)",     "outside what this sandbox lets you read", 1 },
+        { "o('own.db', 0)",        "disk I/O error", 1 },
+        { "o('sym.db', 1)",        "outside what this sandbox lets you read", 0 },
+        { "o('symin.db', 1)",      "a symbolic link", 0 },
+        { "o('dangle.db', 0)",     "outside what this sandbox lets you write", 0 },
+        { "o('out_dir/x.db', 0)",  "outside what this sandbox lets you write", 0 },
+        { "o('file:inside.db?mode=ro', 1)", "URI file names are not supported", 0 },
+        { e[3],  "not allowed in the sandbox: ATTACH", 0 },
+        { e[4],  "not allowed in the sandbox: ATTACH", 0 },
+        { "sqlite('inside.db').exec(\"vacuum into 'copy.db'\")", "not allowed in the sandbox: ATTACH", 0 },
+        { "sqlite(':memory:').query(\"select load_extension('libc.so.6')\")", "no such function: load_extension", 0 },
+        { "o('wal.db', 1)",        "the database is in WAL mode", 0 },
+        { "o('wal.db', 0)",        "the database is in WAL mode", 0 },
+        { "o('stray.db', 1)",      "a -wal file is beside it", 0 },
+        { "o('stray.db', 0)",      "a -wal file is beside it", 0 },
+        { "o('hot.db', 0)",        "disk I/O error", 0 },
+        { "o('fifo.db', 0)",       "disk I/O error", 0 },
+        { "o('inside.db', 1)",     "ok:inside", 0 },   /* the control: an honest file opens */
+    };
+    size_t n = sizeof(t) / sizeof(t[0]);
+    snprintf(e[0], sizeof e[0], "o('%s', 1)", db);
+    snprintf(e[1], sizeof e[1], "o('%s', 0)", db);
+    snprintf(e[2], sizeof e[2], "o('%s', 1)", key);
+    snprintf(e[3], sizeof e[3], "sqlite(':memory:').exec(\"attach '%s' as x\")", db);
+    snprintf(e[4], sizeof e[4], "sqlite('inside.db').exec(\"vacuum into '%s/copy.db'\")", outside);
+    char code[8192];
+    int k = snprintf(code, sizeof code,
+        "function m(f){try{return 'ok:' + f()}catch(x){return x.message}}"
+        "function o(p, ro){var d = sqlite(p, {readonly: !!ro}); try {return d.query('select v from s')[0].v}"
+        " finally {d.close()}}"
+        "[");
+    for (size_t i = 0; i < n; i++)
+        k += snprintf(code + k, sizeof code - (size_t)k, "%sm(() => %s)", i ? "," : "", t[i].expr);
+    snprintf(code + k, sizeof code - (size_t)k, "].join('\\n')");
+    int status;
+    RunToolReq req = plan(row, fe, scratch);
+    char *r = js(&req, code, NULL, &status);
+    int ok = r && status == 0;
+    char *line = r, *next;
+    for (size_t i = 0; ok && i < n; i++, line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        else next = line + strlen(line);
+        int want_ok = strncmp(t[i].want, "ok:", 3) == 0;
+        int good;
+        if (fe == FE_MOUNTNS && t[i].code_only) good = 1;
+        else if (fe == FE_MOUNTNS && !want_ok) good = strncmp(line, "ok:", 3) != 0 && !strstr(line, "SECRET");
+        else good = strstr(line, t[i].want) != NULL && !strstr(line, "SECRET");
+        if (!good) printf("    reach (%s) row %zu %s:\n      got  %s\n      want %s\n", row, i,
+                          t[i].expr, line, t[i].want);
+        ok = good;
+    }
+    if (!r || status != 0) printf("    reach (%s): status=%d %s\n", row, status, r ? r : "(null)");
+    /* nothing made where it must not be: no -shm (the WAL wall), no file
+     * through the dangling link, no copy outside, the journal outside kept */
+    int clean = !exists(ws, "wal.db-shm") && !exists(ws, "stray.db-shm") &&
+                !exists(outside, "new.db") && !exists(outside, "copy.db") &&
+                !exists(ws, "copy.db") && exists(outside, "journal") &&
+                (fe == FE_MOUNTNS || exists(ws, "own.db-journal"));
+    if (!clean) printf("    reach (%s): a file was made or removed where it must not be:"
+                       " shm %d %d, new %d, copy %d %d, journal %d, own %d\n", row,
+                       exists(ws, "wal.db-shm"), exists(ws, "stray.db-shm"), exists(outside, "new.db"),
+                       exists(outside, "copy.db"), exists(ws, "copy.db"), exists(outside, "journal"),
+                       exists(ws, "own.db-journal"));
+    assert(ok && clean);
+    free(r);
+}
+
+/* A watch on the directories SQLite's own temp search would use (and the
+ * workspace, its "."), and the scratch directories. */
+typedef struct { int fd; int wd[8]; const char *dir[8]; int n; } Watch;
+
+static void watch_start(Watch *w) {
+    static const char *const dirs[] = { "/var/tmp", "/usr/tmp", "/tmp", NULL };
+    w->fd = inotify_init1(IN_NONBLOCK);
+    assert(w->fd >= 0);
+    w->n = 0;
+    for (int i = 0; dirs[i]; i++) {
+        int wd = inotify_add_watch(w->fd, dirs[i], IN_CREATE);
+        if (wd >= 0) w->wd[w->n] = wd, w->dir[w->n++] = dirs[i];
+    }
+    const char *mine[] = { ws, scratch, root };
+    for (int i = 0; i < 3; i++) {
+        int wd = inotify_add_watch(w->fd, mine[i], IN_CREATE);
+        assert(wd >= 0);
+        w->wd[w->n] = wd, w->dir[w->n++] = mine[i];
+    }
+}
+
+/* How many temp files were created in `dir` (any dir when NULL) since the
+ * watch began: SQLite's own names (etilqs_) and ours (cclaw-sql-). */
+static int watch_count(Watch *w, const char *dir, int *foreign) {
+    char buf[64 * 1024] __attribute__((aligned(8)));
+    int n = 0;
+    *foreign = 0;
+    for (;;) {
+        ssize_t got = read(w->fd, buf, sizeof buf);
+        if (got <= 0) break;
+        for (char *p = buf; p < buf + got; ) {
+            struct inotify_event *ev = (struct inotify_event *)p;
+            const char *in = NULL;
+            for (int i = 0; i < w->n; i++) if (w->wd[i] == ev->wd) in = w->dir[i];
+            if (ev->len && in) {
+                int ours = strncmp(ev->name, "cclaw-sql-", 10) == 0;
+                int theirs = strncmp(ev->name, "etilqs_", 7) == 0;
+                if (theirs || (ours && dir && strcmp(in, dir) != 0)) (*foreign)++;
+                if (ours && (!dir || strcmp(in, dir) == 0)) n++;
+            }
+            p += sizeof *ev + ev->len;
+        }
+    }
+    close(w->fd);
+    return n;
+}
+
+/* D14: a sort too big for SQLite's cache spills to temporary files, made
+ * in the scratch directory and nowhere else; with the scratch directory
+ * unusable the statement fails and no file appears anywhere. Building an
+ * index over ~10 MB sorts it. */
+#define SPILL "var d = sqlite('big.db');" \
+              "d.exec(\"delete from t; insert into t select randomblob(8), randomblob(400) from" \
+              " (with recursive c(n) as (select 1 union all select n+1 from c limit 25000) select n from c)\");" \
+              "function m(f){try{return String(f())}catch(x){return x.message}}" \
+              "m(() => { d.exec('drop index if exists i; create index i on t(r, b)');" \
+              " return d.query('select count(*) n from t indexed by i where r is not null')[0].n; })"
+
+static void spill_rows(const char *row, FilesEnforcer fe, int negative) {
+    Watch w;
+    watch_start(&w);
+    RunToolReq req = plan(row, fe, negative ? nodir : scratch);
+    int status;
+    char *r = js(&req, SPILL, NULL, &status);
+    int foreign = 0;
+    /* in the mount namespace the scratch directory is the sandbox's /tmp */
+    int made = watch_count(&w, scratch, &foreign);
+    int ok = r && status == 0 && foreign == 0 &&
+             (negative ? made == 0 && strcmp(r, "25000") != 0 && !exists(root, "no-such-scratch")
+                       : made > 0 && strcmp(r, "25000") == 0);
+    if (!ok) printf("    spill (%s%s): status=%d made=%d foreign=%d %s\n", row,
+                    negative ? ", no scratch" : "", status, made, foreign, r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
+/* The deadline: a statement that never ends is stopped inside SQLite by
+ * the progress handler at the in-script deadline (1 s before the broker's
+ * kill at 2 s), and comes back as the script's timeout. */
+static void deadline_row(void) {
+    RunToolReq req = plan("basic", FE_CODE, scratch);
+    req.timeout = 2;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int status;
+    char *r = js(&req, "sqlite(':memory:').query('with recursive c(n) as (select 1 union all"
+                       " select n+1 from c) select max(n) from c')", NULL, &status);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    int ok = r && status == 1 && strstr(r, "timed out") && !strstr(r, "tool timed out (2s") &&
+             took < 1.9;
+    if (!ok) printf("    deadline: status=%d took=%.2fs %s\n", status, took, r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
+/* Disk: a database grows to 64 MiB and no further; the transaction rolls
+ * back and the file is back to its size. 80 MiB of inserts are offered. */
+static void disk_row(void) {
+    RunToolReq req = plan("basic", FE_CODE, scratch);
+    int status;
+    char *r = js(&req,
+        "var d = sqlite('fill.db'); d.exec('create table f(b)'); var n = 0, err = '';"
+        "try { d.transaction(() => { for (; n < 80; n++) d.exec('insert into f values (zeroblob(1048576))'); }); }"
+        " catch (x) { err = x.message }"
+        "n + '|' + err + '|' + d.query('select count(*) c from f')[0].c", NULL, &status);
+    char p[300];
+    struct stat st = { 0 };
+    wsp(p, sizeof p, "fill.db");
+    int ok = r && status == 0 && strstr(r, "|db.exec: database or disk is full (a database grows to at most 64 MiB here)|0") &&
+             atoi(r) >= 55 && atoi(r) < 64 && stat(p, &st) == 0 && st.st_size < (1 << 20);
+    if (!ok) printf("    disk: status=%d size=%lld %s\n", status, (long long)st.st_size, r ? r : "(null)");
+    assert(ok);
+    free(r);
+    unlink(p);
+}
+
+/* D13: SQLite's heap in the child is capped at twice js_heap_mb, so a
+ * :memory: database, which lives in that heap, stops there with the
+ * pointer to an index or a LIMIT, at two heap sizes. */
+static void heap_rows(void) {
+    static const struct { const char *mb; int lo, hi; } t[] = { { "8", 8, 16 }, { "4", 3, 8 } };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        RunToolReq req = plan("basic", FE_CODE, scratch);
+        int status;
+        char *r = js(&req,
+            "var d = sqlite(':memory:'); d.exec('create table f(b)'); var n = 0, err = '';"
+            "try { for (; n < 100; n++) d.exec('insert into f values (randomblob(1000000))'); }"
+            " catch (x) { err = x.message } n + '|' + err", t[i].mb, &status);
+        char want[96];
+        snprintf(want, sizeof want, "SQLite's memory is used up (%d MiB in this call)", 2 * atoi(t[i].mb));
+        int ok = r && status == 0 && strstr(r, want) && strstr(r, "add an index") &&
+                 strstr(r, "LIMIT") && atoi(r) >= t[i].lo && atoi(r) < t[i].hi;
+        if (!ok) printf("    heap %s MB: status=%d %s\n", t[i].mb, status, r ? r : "(null)");
+        assert(ok);
+        free(r);
+    }
+}
+
+int main(void) {
+    TEST_INIT();
+    unsigned host = sandbox_caps(NULL, 0);
+    setup();
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_BARE, 1);
+    printf("  path check (FE_CODE)\n");
+    reach_rows("basic", FE_CODE);
+    spill_rows("basic", FE_CODE, 0);
+    spill_rows("basic", FE_CODE, 1);
+    deadline_row();
+    disk_row();
+    heap_rows();
+
+    if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=
+        (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) {
+        printf("  SKIP: this kernel has no Landlock or no seccomp (caps %#x)\n", host);
+    } else {
+        setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_LANDLOCK, 1);
+        printf("  Landlock (FE_LANDLOCK)\n");
+        reach_rows("basic", FE_LANDLOCK);
+        spill_rows("basic", FE_LANDLOCK, 0);
+        spill_rows("basic", FE_LANDLOCK, 1);
+    }
+
+    if (!(host & SANDBOX_CAP_MOUNTNS)) {
+        printf("  SKIP: no user namespaces here, so no mount-namespace rows\n");
+    } else {
+        unsetenv("CCLAW_SANDBOX_CAPS_MASK");
+        printf("  mount namespace (FE_MOUNTNS)\n");
+        reach_rows("standard", FE_MOUNTNS);
+        spill_rows("standard", FE_MOUNTNS, 0);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("  (%.1f s)\n", (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", root);
+    assert(system(cmd) == 0);
+    return 0;
+}

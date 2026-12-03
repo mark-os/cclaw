@@ -62,9 +62,10 @@ typedef struct {
 /* Send any request via the real re-exec path and unpack the whole fd-3
  * frame: [status][4-byte BE meta_len][meta][result]. *out_hosts (optional)
  * gets the hosts JSON, *out_status (optional) the child's explicit tool
- * status (0 ok, 1 error). Caller frees. */
-static inline char *run_tool_req_full(const RunToolReq *req, char **out_hosts,
-                                      int *out_status) {
+ * status (0 ok, 1 error). envp is the child's whole environment, as the
+ * broker passes it (empty here unless a test gives one). Caller frees. */
+static inline char *run_tool_req_env(const RunToolReq *req, char *const envp[],
+                                     char **out_hosts, int *out_status) {
     if (out_hosts) *out_hosts = NULL;
     if (out_status) *out_status = 0;
     size_t blob_len = 0;
@@ -86,8 +87,8 @@ static inline char *run_tool_req_full(const RunToolReq *req, char **out_hosts,
         close(sp[0]);
         if (sp[1] != 3) { dup2(sp[1], 3); close(sp[1]); }
         char *const argv[] = {"cclaw", "--run-tool", NULL};
-        char *const envp[] = {NULL};
-        execve(SHELL_BINARY, argv, envp);
+        char *const none[] = {NULL};
+        execve(SHELL_BINARY, argv, envp ? envp : none);
         _exit(127);
     }
 
@@ -128,6 +129,11 @@ static inline char *run_tool_req_full(const RunToolReq *req, char **out_hosts,
     char *result = strdup(buf + 5 + meta_len);
     free(buf);
     return result;
+}
+
+static inline char *run_tool_req_full(const RunToolReq *req, char **out_hosts,
+                                      int *out_status) {
+    return run_tool_req_env(req, NULL, out_hosts, out_status);
 }
 
 /* A shell request via run_tool_req_full. */

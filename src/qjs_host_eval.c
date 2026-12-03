@@ -13,6 +13,7 @@
 #include "fs_ops.h"
 #include "qjs_html.h"
 #include "qjs_load.h"
+#include "qjs_sqlite.h"
 #include "tool_js.h"
 #include "sandbox.h"
 #include "buf.h"
@@ -756,6 +757,7 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     qjs_bytes_register(ctx);   /* behind the prelude's TextEncoder/TextDecoder */
     qjs_crypto_register(ctx);  /* crypto: src/qjs_crypto.c */
     qjs_load_register(ctx);    /* load: src/qjs_load.c */
+    qjs_sqlite_register(ctx);  /* sqlite: src/qjs_sqlite.c */
 }
 
 /* ── In-process eval driver (qjs_eval_run) ──────────────────────────────── */
@@ -798,8 +800,8 @@ static const char *qjs_syntax_hint(const char *msg, const char *code) {
     if (strstr(code, "require(") || qjs_has_statement(code, "import") ||
         qjs_has_statement(code, "export"))
         return " — hint: no modules (import, export, require); load('file.qjs', args) runs"
-               " another .qjs file and returns what it returns, and fs, http_request and"
-               " LLM are globals (help() lists them all)";
+               " another .qjs file and returns what it returns, and fs, http_request, sqlite"
+               " and LLM are globals (help() lists them all)";
     if (strstr(code, "await "))
         return " — hint: no top-level await; http_request is synchronous — var r = http_request(url); then JSON.parse(r.body)";
     return "";
@@ -1120,6 +1122,7 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         JS_FreeValue(ctx, buf_val);
     }
 
+    qjs_sqlite_close_all(ctx);
     qjs_eval_state_free(ctx, &est);
     free(fbuf);
     JS_FreeContext(ctx);

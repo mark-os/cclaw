@@ -123,27 +123,27 @@ static JSValue utf8_decode(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     int fatal = argc > 1 && JS_ToBool(ctx, argv[1]);
     int keep_bom = argc > 2 && JS_ToBool(ctx, argv[2]);
     if (!keep_bom && n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { p += 3; n -= 3; }
-    size_t at = utf8_check(p, n);
-    JSValue ret;
-    if (at == n) {
-        ret = JS_NewStringLen(ctx, (const char *)p, n);
-    } else if (fatal) {
-        ret = JS_ThrowTypeError(ctx, "TextDecoder: invalid UTF-8 at byte %zu", at);
-    } else {
-        /* Each bad byte becomes at most three: U+FFFD. */
-        uint8_t *o = n <= SIZE_MAX / 3 ? js_malloc(ctx, n * 3) : NULL;
-        if (!o) { JS_FreeValue(ctx, hold); return JS_ThrowOutOfMemory(ctx); }
-        size_t w = 0, bad;
-        for (size_t i = 0; i < n; ) {
-            size_t k = utf8_seq(p, n, i, &bad);
-            if (k) { memcpy(o + w, p + i, k); w += k; i += k; continue; }
-            o[w++] = 0xEF; o[w++] = 0xBF; o[w++] = 0xBD;
-            i += bad;
-        }
-        ret = JS_NewStringLen(ctx, (const char *)o, w);
-        js_free(ctx, o);
-    }
+    size_t at = fatal ? utf8_check(p, n) : n;
+    JSValue ret = at < n ? JS_ThrowTypeError(ctx, "TextDecoder: invalid UTF-8 at byte %zu", at)
+                         : qjs_new_string_utf8(ctx, p, n);
     JS_FreeValue(ctx, hold);
+    return ret;
+}
+
+JSValue qjs_new_string_utf8(JSContext *ctx, const uint8_t *p, size_t n) {
+    if (utf8_check(p, n) == n) return JS_NewStringLen(ctx, (const char *)p, n);
+    /* Each bad byte becomes at most three: U+FFFD. */
+    uint8_t *o = n <= SIZE_MAX / 3 ? js_malloc(ctx, n * 3) : NULL;
+    if (!o) return JS_ThrowOutOfMemory(ctx);
+    size_t w = 0, bad;
+    for (size_t i = 0; i < n; ) {
+        size_t k = utf8_seq(p, n, i, &bad);
+        if (k) { memcpy(o + w, p + i, k); w += k; i += k; continue; }
+        o[w++] = 0xEF; o[w++] = 0xBF; o[w++] = 0xBD;
+        i += bad;
+    }
+    JSValue ret = JS_NewStringLen(ctx, (const char *)o, w);
+    js_free(ctx, o);
     return ret;
 }
 

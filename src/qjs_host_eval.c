@@ -7,6 +7,7 @@
 #include "qjs_llm.h"
 #include "qjs_xml.h"
 #include "js_http_fetch.h"
+#include "fs_ops.h"
 #include "host_match.h"
 #include "qjs_html.h"
 #include "tool_js.h"
@@ -368,19 +369,16 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
 /* If cb is a function, invoke cb(err, result) Node-style and return
  * undefined; otherwise return the result, or throw. A failure names the call
  * and the path — a script probes several paths per call — and keeps "the
- * sandbox refused it" (FS_DENIED, from sandbox_path_check) apart from what
+ * sandbox refused it" (FS_EDENIED, from sandbox_path_check) apart from what
  * the OS said. The refusal is decided on the path alone, so it says nothing
- * about whether a path outside exists. */
-#define FS_DENIED (-1)
-#define FS_DENIED_READ  "outside what this sandbox lets you read"
-#define FS_DENIED_WRITE "outside what this sandbox lets you write"
-
+ * about whether a path outside exists. err is 0 or an fs_ops code (fs_ops.h:
+ * -errno or FS_E*). */
 static JSValue fs_return(JSContext *ctx, JSValueConst cb, JSValue result, int err,
                          const char *fn, const char *path, int write) {
     char msg[384] = "";
     if (err)
-        snprintf(msg, sizeof msg, "%s('%.200s'): %s", fn, path ? path : "", err != FS_DENIED
-                 ? strerror(err) : write ? FS_DENIED_WRITE : FS_DENIED_READ);
+        snprintf(msg, sizeof msg, "%s('%.200s'): %s", fn, path ? path : "",
+                 fs_strerror(err, write));
     if (JS_IsFunction(ctx, cb)) {
         JSValue args[2];
         args[0] = err ? JS_NewString(ctx, msg) : JS_NULL;
@@ -412,6 +410,29 @@ static JSValueConst fs_get_cb(JSContext *ctx, int argc, JSValueConst *argv, int 
 
 /* ── fs.readFile(path[, cb]) ────────────────────────────────────── */
 
+/* The most a whole-file read may hold: 2 MiB, or a quarter of the heap when
+ * that is less (the string, and whatever the script makes of it, must fit
+ * beside each other), and never below 512 KiB. */
+static size_t fs_read_cap(JSContext *ctx) {
+    QjsRuntime *q = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    size_t cap = 2u << 20;
+    if (q && q->memory_limit && q->memory_limit / 4 < cap) cap = q->memory_limit / 4;
+    return cap < (512u << 10) ? 512u << 10 : cap;
+}
+
+/* The over-cap refusal: how big the file is and what the cap is. */
+static JSValue fs_throw_too_big(JSContext *ctx, const char *path, int fd) {
+    struct stat st;
+    QjsRuntime *q = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    char size[48] = "more than the cap";
+    if (fstat(fd, &st) == 0 && (size_t)st.st_size > fs_read_cap(ctx))
+        snprintf(size, sizeof size, "%lld bytes", (long long)st.st_size);
+    return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): too large to read whole"
+        " (%s; a whole read holds at most %zu KiB with this %zu MB heap)",
+        path, size, fs_read_cap(ctx) >> 10,
+        q && q->memory_limit ? q->memory_limit >> 20 : 0);
+}
+
 static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv) {
     (void)this_val;
@@ -420,25 +441,20 @@ static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readFile: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
-    FILE *f = e ? NULL : fopen(path, "rb");
-    long sz = -1;
+    struct stat st;
     char *buf = NULL;
-    if (f && !e) {
-        fseek(f, 0, SEEK_END);
-        sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (sz < 0) e = EIO;
-        else if (!(buf = malloc(sz > 0 ? (size_t)sz : 1))) e = ENOMEM;
-    } else if (!e) {
-        e = errno;
+    size_t len = 0;
+    int fd = fs_open_read(path, &st), e = fd < 0 ? fd : 0;
+    if (!e) e = fs_read_all(fd, fs_read_cap(ctx), &buf, &len);
+    if (e == FS_ETOOBIG) {
+        /* not a callback's err: a cap the script must change course for */
+        JSValue ex = fs_throw_too_big(ctx, path, fd);
+        close(fd);
+        JS_FreeCString(ctx, path);
+        return ex;
     }
-    JSValue content = JS_NULL;
-    if (!e) {
-        size_t nread = fread(buf, 1, (size_t)sz, f);
-        content = JS_NewStringLen(ctx, buf, nread);
-    }
-    if (f) fclose(f);
+    if (fd >= 0) close(fd);
+    JSValue content = e ? JS_NULL : JS_NewStringLen(ctx, buf, len);
     free(buf);
     JSValue ret = fs_return(ctx, cb, content, e, "fs.readFile", path, 0);
     JS_FreeCString(ctx, path);
@@ -517,19 +533,20 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
         bytes = (const uint8_t *)content;
     }
 
-    int err = sandbox_path_check(path, 1) != 0 ? FS_DENIED : 0;
-    FILE *f = err ? NULL : fopen(path, "wb");
-    size_t written = 0;
-    if (f) {
-        written = clen ? fwrite(bytes, 1, clen, f) : 0;
-        if (ferror(f)) err = errno ? errno : EIO;
-        if (fclose(f) != 0 && !err) err = errno;
-    } else if (!err) {
-        err = errno;
-    }
+    /* Through a temporary: stopped partway (an error, the call's deadline
+     * killing this process), the old file is still whole. */
+    int touched = 0;
+    int err = fs_write_file(path, bytes, clen, &touched);
     if (content) JS_FreeCString(ctx, content);
     JS_FreeValue(ctx, hold);
-    JSValue ret = fs_return(ctx, cb, JS_NewInt32(ctx, (int32_t)written), err,
+    if (err && touched) {
+        JSValue ex = JS_ThrowTypeError(ctx, "fs.writeFile('%.200s'): %s while copying"
+                                       " into it; the file may be incomplete", path,
+                                       fs_strerror(err, 1));
+        JS_FreeCString(ctx, path);
+        return ex;
+    }
+    JSValue ret = fs_return(ctx, cb, JS_NewInt64(ctx, (int64_t)clen), err,
                             "fs.writeFile", path, 1);
     JS_FreeCString(ctx, path);
     return ret;
@@ -554,10 +571,10 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readdir: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
+    int e = sandbox_path_check(path, 0) != 0 ? FS_EDENIED : 0;
     DIR *d = e ? NULL : opendir(path);
     if (!d) {
-        JSValue ret = fs_return(ctx, cb, JS_NULL, e ? e : errno, "fs.readdir", path, 0);
+        JSValue ret = fs_return(ctx, cb, JS_NULL, e ? e : -errno, "fs.readdir", path, 0);
         JS_FreeCString(ctx, path);
         return ret;
     }
@@ -591,8 +608,8 @@ static JSValue js_fs_stat_impl(JSContext *ctx, int argc, JSValueConst *argv,
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
     struct stat st;
-    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
-    if (!e && (use_lstat ? lstat(path, &st) : stat(path, &st)) != 0) e = errno;
+    int e = sandbox_path_check(path, 0) != 0 ? FS_EDENIED : 0;
+    if (!e && (use_lstat ? lstat(path, &st) : stat(path, &st)) != 0) e = -errno;
     if (e) {
         JSValue ret = fs_return(ctx, cb, JS_NULL, e, fn, path, 0);
         JS_FreeCString(ctx, path);
@@ -629,7 +646,7 @@ static JSValue js_fs_cwd(JSContext *ctx, JSValueConst this_val,
     (void)this_val; (void)argc; (void)argv;
     char buf[4096];
     if (!getcwd(buf, sizeof(buf)))
-        return fs_return(ctx, JS_UNDEFINED, JS_NULL, errno, "fs.cwd", "", 0);
+        return fs_return(ctx, JS_UNDEFINED, JS_NULL, -errno, "fs.cwd", "", 0);
     return JS_NewString(ctx, buf);
 }
 
@@ -1017,28 +1034,21 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         eval_code = (char *)code;  /* borrowed */
     } else {
         eval_name = filename;
-        int denied = sandbox_path_check(filename, 0) != 0;
-        FILE *f = denied ? NULL : fopen(filename, "r");
-        if (!f) {
+        struct stat st;
+        size_t flen = 0;
+        int fd = fs_open_read(filename, &st);
+        int rc = fd < 0 ? fd : fs_read_all(fd, QJS_EVAL_MAX_FILE, &fbuf, &flen);
+        if (fd >= 0) close(fd);
+        if (rc) {
             char *r = NULL;
-            if (asprintf(&r, "error: cannot open %s: %s", filename,
-                         denied ? FS_DENIED_READ : strerror(errno)) < 0)
+            if (rc == FS_ETOOBIG ? asprintf(&r, "error: %s is too large to run (over %d KiB)",
+                                            filename, QJS_EVAL_MAX_FILE >> 10) < 0
+                                 : asprintf(&r, "error: cannot open %s: %s", filename,
+                                            fs_strerror(rc, 0)) < 0)
                 r = NULL;
             JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
             return tool_fail_js2(is_error, r, "error: cannot open file");
         }
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        if (sz < 0 || sz > QJS_EVAL_MAX_FILE) {
-            fclose(f); JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
-            return tool_fail_js(is_error, "error: file too large or unreadable");
-        }
-        fseek(f, 0, SEEK_SET);
-        fbuf = malloc((size_t)sz + 1);
-        if (!fbuf) { fclose(f); JS_FreeContext(ctx); qjs_runtime_destroy(qrt); return tool_fail_js(is_error, "error: out of memory"); }
-        size_t rd = fread(fbuf, 1, (size_t)sz, f);
-        fclose(f);
-        fbuf[rd] = '\0';
         /* A file is always a function body with `args` in scope — the tool
          * handler contract — so one file runs the same from js_eval, a cron
          * fire, a hook or a promoted tool. The newline before the tail ends a

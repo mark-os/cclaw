@@ -23,6 +23,7 @@ typedef struct {
     JSRuntime *rt;
     int64_t deadline_ms;    /* CLOCK_MONOTONIC ms; QJS_NO_DEADLINE = none */
     int timed_out;          /* the deadline fired (or a native found none left) */
+    size_t memory_limit;    /* the heap cap it was created with; 0 = none */
 } QjsRuntime;
 
 #define QJS_NO_DEADLINE 0

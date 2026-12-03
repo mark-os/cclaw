@@ -8,6 +8,7 @@
 #include "test_util.h"
 #include "qjs_helpers.h"
 #include <assert.h>
+#include <sys/stat.h>
 
 static const char *WORK_DIR = "/tmp/test_qjs_host_eval_work";
 
@@ -120,6 +121,44 @@ static void test_write_bytes(void) {
         if (!ok) fprintf(stderr, "row %zu: %zu bytes on disk\n", i, n);
         assert(ok);
     }
+}
+
+/* fs.readFile reads what a whole read can hold, and refuses the rest at
+ * once. On 0982390 the FIFO row blocked forever in open(), the directory
+ * row returned "", /proc/self/status came back "" (sized by ftell), and a
+ * file of any size was read into the heap. The cap is 2 MiB, or a quarter
+ * of the heap when that is less, never under 512 KiB. heap: CCLAW_JS_HEAP_MB
+ * (NULL = default 8). want_error: the result is an error containing want. */
+static void test_read_whole(void) {
+    static const struct { const char *file, *heap, *code, *want; int want_error; } t[] = {
+        { "fifo",      NULL, "fs.readFile(P)",                   "not a regular file", 1 },
+        { "",          NULL, "fs.readFile(P)",                   "Is a directory", 1 },
+        { "/proc/self/status", NULL, "/^Name:/.test(fs.readFile(P))", "true", 0 },
+        { "600k.txt",  NULL, "fs.readFile(P).length",            "614400", 0 },
+        { "600k.txt",  "1",  "fs.readFile(P)",                   "at most 512 KiB", 1 },
+        { "600k.txt",  "2",  "fs.readFile(P)",                   "at most 512 KiB", 1 },
+        { "3m.txt",    NULL, "fs.readFile(P)",                   "3145728 bytes", 1 },
+        { "3m.txt",    "64", "fs.readFile(P)",                   "at most 2048 KiB", 1 },
+        /* the cap is not the callback's err: it throws either way */
+        { "3m.txt",    NULL, "fs.readFile(P, function(){})",     "too large", 1 },
+    };
+    char p[512], cmd[700], code[900];
+    snprintf(p, sizeof(p), "%s/fifo", WORK_DIR);
+    assert(mkfifo(p, 0600) == 0);
+    snprintf(cmd, sizeof(cmd), "head -c 614400 /dev/zero > %s/600k.txt && "
+             "head -c 3145728 /dev/zero > %s/3m.txt", WORK_DIR, WORK_DIR);
+    assert(system(cmd) == 0);
+    alarm(10);   /* the FIFO row hangs on the old code: fail here, not at make's wrapper */
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (t[i].file[0] == '/') snprintf(p, sizeof(p), "%s", t[i].file);
+        else snprintf(p, sizeof(p), "%s%s%s", WORK_DIR, t[i].file[0] ? "/" : "", t[i].file);
+        if (t[i].heap) setenv("CCLAW_JS_HEAP_MB", t[i].heap, 1);
+        else unsetenv("CCLAW_JS_HEAP_MB");
+        snprintf(code, sizeof(code), "\"var P = '%s'; %s\"", p, t[i].code);
+        expect(code, t[i].want, t[i].want_error);
+    }
+    alarm(0);
+    unsetenv("CCLAW_JS_HEAP_MB");
 }
 
 /* ~500KB generated JSON string: would OOM on the old 1MB heap. */
@@ -276,6 +315,7 @@ int main(void) {
     setup();
     RUN(test_fs);
     RUN(test_write_bytes);
+    RUN(test_read_whole);
     RUN(test_large_json_parse);
     RUN(test_console_capture);
     RUN(test_prelude_traps);

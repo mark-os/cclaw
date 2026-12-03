@@ -425,7 +425,7 @@ static void test_iteration_hold(void) {
 
     /* A hook that times out: the same. */
     install_hook("midslow", "MidSlow", "ContextThreshold", ",\"timeout\":1",
-                 "fs.readFile('" ROOT "/ws/never.fifo'); return '{}';");
+                 "for (;;) {} return '{}';");
     sid = seed_mid_turn("MidSlow");
     out = advance_session(g_db, sid, 0);
     assert(out.action == ADVANCE_RUN_HOOKS);
@@ -467,7 +467,7 @@ static void test_iteration_hold(void) {
 /* A session held for a hook holds a slot of session_max_concurrent: another
  * session's autonomous turn defers while it lasts. */
 static void test_hold_is_a_resource(void) {
-    install("res", "Res", "fs.readFile('" ROOT "/ws/never.fifo'); return '{}';");
+    install("res", "Res", "for (;;) {} return '{}';");
     int64_t held = seed_turn("Res", 10);
     int64_t other = seed_turn("Res", 10);
     assert(config_set(g_db, "session_max_concurrent", "1") == 0);

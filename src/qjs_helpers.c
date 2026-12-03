@@ -31,6 +31,7 @@ QjsRuntime *qjs_runtime_create(size_t memory_limit) {
 
     if (memory_limit > 0)
         JS_SetMemoryLimit(qrt->rt, memory_limit);
+    qrt->memory_limit = memory_limit;
     JS_SetInterruptHandler(qrt->rt, qjs_interrupt_handler, qrt);
     JS_SetRuntimeOpaque(qrt->rt, qrt);   /* natives find the deadline */
     return qrt;

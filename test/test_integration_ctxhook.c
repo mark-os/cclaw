@@ -363,7 +363,6 @@ int main(void) {
     mkdir(ROOT, 0755);
     mkdir(WS, 0755);
     mkdir(BUNDLE, 0755);
-    if (mkfifo(WS "/never.fifo", 0600) != 0) FAIL("mkfifo");
 
     char exe[PATH_MAX];
     if (!realpath("build/cclaw", exe)) FAIL("realpath build/cclaw (run from repo root)");
@@ -430,7 +429,7 @@ int main(void) {
 
     /* (c) A script that outlives its own one-second timeout. */
     if (install_hook(agent, ",\"timeout\":1",
-                     "fs.readFile('" WS "/never.fifo'); return '{}';") != 0) {
+                     "for (;;) {} return '{}';") != 0) {
         fprintf(stderr, "FAIL: install (c)\n");
         goto done;
     }

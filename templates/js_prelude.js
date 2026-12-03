@@ -43,11 +43,11 @@ var API_SPEC = {
     },
     "fs.readFile": {
         sig: "fs.readFile(path) -> string", also: ["fs.readFileSync"],
-        doc: "The whole file as UTF-8 text. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
+        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
     },
     "fs.writeFile": {
         sig: "fs.writeFile(path, data) -> bytes written", also: ["fs.writeFileSync"],
-        doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused."
+        doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused. The data goes to a temporary that replaces the file whole, so a write that fails leaves the old file."
     },
     "fs.readdir": {
         sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],

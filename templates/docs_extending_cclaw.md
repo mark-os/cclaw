@@ -192,9 +192,13 @@ an unknown option throws an error that names the right one.
   the error text in `body`. A symlink is written through to the file it
   points at, as `fs.writeFile` does.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` — workspace-scoped file access. `fs.writeFile` writes a string as
+  `fs.cwd` — workspace-scoped file access. `fs.readFile` returns a whole
+  file of up to 2 MiB (a quarter of the heap when that is less) and throws
+  for a bigger one, a directory or a FIFO. `fs.writeFile` writes a string as
   UTF-8 and an `ArrayBuffer`, typed array or `DataView` as its bytes; any
-  other object is refused (`JSON.stringify` it). A failure throws (or is passed to
+  other object is refused (`JSON.stringify` it). It writes a temporary that
+  replaces the file whole, so a write that fails or is cut off leaves the old
+  file, and writes through a symlink. A failure throws (or is passed to
   the callback) naming the call, the path and why — e.g.
   `fs.readFile('x.json'): No such file or directory`, or "outside what this
   sandbox lets you read".

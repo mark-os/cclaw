@@ -1,0 +1,94 @@
+#ifndef CCLAW_FS_OPS_H
+#define CCLAW_FS_OPS_H
+
+/* The file operations the file tools (tool_file.c), the js fs globals
+ * (qjs_host_eval.c) and http_request's save_to (js_http_fetch.c) share: one
+ * way to open a file to read, and one way to replace a file whole. Every
+ * call passes the sandbox's path check (sandbox_path_check) before it opens
+ * anything. No QuickJS here: callers format the result.
+ *
+ * Failures are negative codes: -errno, or one of the FS_E* below.
+ * fs_strerror says what one means. */
+
+#include <limits.h>
+#include <stddef.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#define FS_EDENIED (-0x10000)  /* the path check refused it (decided on the path
+                                  alone: says nothing of whether it exists) */
+#define FS_ENOTREG (-0x10001)  /* a FIFO, socket or device */
+#define FS_ETOOBIG (-0x10002)  /* more bytes than the caller's cap */
+#define FS_ELINK   (-0x10003)  /* a symlink to a file that does not exist */
+
+/* What a code means, for a message; `write` picks the refusal's wording. */
+const char *fs_strerror(int code, int write);
+
+/* Open a regular file to read: the path check, then
+ * O_RDONLY|O_CLOEXEC|O_NONBLOCK (a FIFO with no writer would block the
+ * open), then fstat into *st. A directory is -EISDIR; any other non-regular
+ * file is FS_ENOTREG. Returns the fd, or a negative code. Read to EOF:
+ * st_size is 0 for /proc-style files that do have content. */
+int fs_open_read(const char *path, struct stat *st);
+
+/* read() until n bytes or EOF, through short reads and EINTR. Returns the
+ * count, or -errno. */
+ssize_t fs_read_upto(int fd, char *buf, size_t n);
+
+/* write() all n bytes, through short writes and EINTR. 0, or -errno. */
+int fs_write_all(int fd, const void *data, size_t n);
+
+/* The rest of fd, to EOF, as a malloc'd NUL-terminated buffer; FS_ETOOBIG
+ * when it holds more than cap bytes (decided from st_size first, when that
+ * already says so). 0 with *out, *len set, or a negative code. */
+int fs_read_all(int fd, size_t cap, char **out, size_t *len);
+
+/* Open a file to write in place (O_WRONLY|O_CLOEXEC plus `flags`, e.g.
+ * O_CREAT|O_TRUNC or O_APPEND): the path check, a dangling symlink refused
+ * (FS_ELINK: the open would create its target, which nothing has checked),
+ * and anything but a regular file refused once open (O_NONBLOCK, so a FIFO
+ * with no reader fails rather than blocks). Returns the fd, or a negative
+ * code. Whole-file writes use FsReplace instead. */
+int fs_open_write(const char *path, int flags, mode_t mode);
+
+/* Replacing a file whole, so a write that stops partway (an error, the disk
+ * filling, the call's deadline killing the process) leaves the old file, not
+ * a truncated one. The new content goes to a temporary that replaces the
+ * file only at commit:
+ *  - beside it, then renamed over it. A symlink is written through: `real`
+ *    is the file it points at, and the link stays a link. The file's mode is
+ *    kept, and its owner and group when the process can set them.
+ *  - or in the agent's scratch directory (TMPDIR), then copied into the file
+ *    in place, keeping its inode, when a rename would lose something or
+ *    cannot be done: a file with other hard links, an owner the process
+ *    cannot give the temporary, a mount point (a file granted alone in the
+ *    mount namespace), or a directory nothing can be created in (a grant
+ *    naming that one file under the path check or Landlock). Only a copy
+ *    that fails partway can damage the file, and commit says so.
+ * A process killed before commit leaves the old file and the temporary
+ * ("<file>.<pid>-<n>.part" beside it, or "cclaw-save-*" in scratch). */
+typedef struct {
+    char real[PATH_MAX];   /* the file, through its symlinks */
+    char tmp[PATH_MAX];    /* the temporary */
+    int beside;            /* tmp is beside real (rename) or in scratch (copy) */
+    int fd;                /* tmp, open to write; -1 once the caller owns or closed it */
+} FsReplace;
+
+/* Start replacing `path`: the path check, the target resolved (a dangling
+ * link is FS_ELINK; an existing directory -EISDIR, anything else that is not
+ * a regular file FS_ENOTREG), the temporary created. 0, or a negative code
+ * with nothing left behind. */
+int fs_replace_open(FsReplace *r, const char *path);
+
+/* Put the finished temporary in place and remove it. *touched is set when a
+ * copy failed after opening the file, which may now be incomplete. 0, or a
+ * negative code; the temporary is gone either way. */
+int fs_replace_commit(FsReplace *r, int *touched);
+
+/* Drop the temporary: the file stays as it was. */
+void fs_replace_abort(FsReplace *r);
+
+/* fs_replace_open + write all of data + fs_replace_commit. */
+int fs_write_file(const char *path, const void *data, size_t len, int *touched);
+
+#endif

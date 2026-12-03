@@ -43,13 +43,10 @@ typedef struct {
  * caller frees with js_http_result_free(). */
 /* headers: NULL, or a NULL-terminated array of "Name: Value" strings.
  * save_to: NULL, or a file to stream a 2xx body into (max_bytes caps it; 0 =
- * JS_HTTP_SAVE_MAX_DEFAULT), written through a symlink as fopen would (a
- * dangling one is refused). The body goes to a temporary — beside the real
- * file, renamed over it; or, where nothing can be created there (a grant
- * naming that one file), in TMPDIR, copied in — only when saved=1: a non-2xx
- * answer, a failed transfer and an over-cap body leave whatever was at
- * save_to untouched. save_to and the temporary both pass the path check
- * (sandbox_path_check) first.
+ * JS_HTTP_SAVE_MAX_DEFAULT), replaced whole through fs_ops' FsReplace (a
+ * temporary renamed over it or copied in; through a symlink, a dangling one
+ * refused) only when saved=1: a non-2xx answer, a failed transfer and an
+ * over-cap body leave whatever was at save_to untouched.
  * proxy_unix: NULL, or the broker's proxy socket, which every connection
  * then goes through (NE_CODE; http.h). */
 JsHttpResult js_http_fetch_exec(const char *url, const char *method,

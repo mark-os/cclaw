@@ -77,7 +77,7 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "{tools:[{google_search:{}}]}), full:true -> {text, model, id, "
                           "status, body}}. Falls through your routing list on failure; "
                           "throws when no routed model matches or every candidate fails. "
-                          "File globals: fs.readFile(path) returns string, "
+                          "File globals: fs.readFile(path) returns the text (whole files up to 2MB), "
                           "fs.writeFile(path, data) writes a string, or the bytes of a "
                           "Uint8Array/ArrayBuffer, and returns bytes written, "
                           "fs.readdir(path) returns [{name,type},...], "

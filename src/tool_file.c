@@ -2,8 +2,10 @@
 #define _DEFAULT_SOURCE
 #include "tool_file.h"
 #include "buf.h"
+#include "fs_ops.h"
 #include "run_tool.h"
 #include <dirent.h>
+#include <errno.h>
 #include <fnmatch.h>
 #include <limits.h>
 #include <regex.h>
@@ -124,6 +126,34 @@ static char *path_grant_hint(const FileReadCtx *ctx, const char *fullpath,
     return msg;
 }
 
+/* Replace fullpath whole with data through a temporary (fs_ops.h), so a
+ * write that stops partway leaves the old file. NULL on success, or the
+ * failure in the words these tools use: a grant hint when the path is
+ * outside the granted areas (suggest_parent as for path_grant_hint). */
+static char *replace_whole(const FileReadCtx *ctx, const char *fullpath, const char *data,
+                           size_t len, int suggest_parent, int *is_error) {
+    FsReplace r;
+    int rc = fs_replace_open(&r, fullpath), touched = 0;
+    if (rc == FS_ENOTREG || rc == FS_ELINK || rc == -EISDIR)
+        return tool_fail(is_error, "error: cannot open file for writing: %s",
+                         fs_strerror(rc, 1));
+    if (rc)
+        return tool_fail_hint(is_error, path_grant_hint(ctx, fullpath, 1, suggest_parent),
+                              "error: cannot open file for writing");
+    if ((rc = fs_write_all(r.fd, data, len)) != 0) {
+        fs_replace_abort(&r);
+        return tool_fail(is_error, "error: write failed (%s); the file is as it was",
+                         fs_strerror(rc, 1));
+    }
+    rc = fs_replace_commit(&r, &touched);
+    if (rc && touched)
+        return tool_fail(is_error, "error: incomplete write (%s)", fs_strerror(rc, 1));
+    if (rc)
+        return tool_fail_hint(is_error, path_grant_hint(ctx, fullpath, 1, suggest_parent),
+                              "error: cannot open file for writing");
+    return NULL;
+}
+
 /* ── file_read ────────────────────────────────────────────────────────── */
 
 static const char *FILE_READ_PARAMS_JSON =
@@ -144,18 +174,21 @@ static char *file_read_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     else
         snprintf(fullpath, sizeof(fullpath), "%s/%s", workspace, req_path);
 
-    FILE *f = sandbox_path_check(fullpath, 0) == 0 ? fopen(fullpath, "rb") : NULL;
-    if (!f) {
+    struct stat st;
+    int fd = fs_open_read(fullpath, &st);
+    if (fd == FS_ENOTREG || fd == -EISDIR)
+        return tool_fail(is_error, "error: cannot open file: %s", fs_strerror(fd, 0));
+    if (fd < 0) {
         char *hint = path_grant_hint(ctx, fullpath, 0, 0);
         return tool_fail_hint(is_error, hint, "error: cannot open file");
     }
 
     char *buf = malloc(FILE_READ_MAX + 1);
-    if (!buf) { fclose(f); return tool_fail(is_error, "error: out of memory"); }
+    if (!buf) { close(fd); return tool_fail(is_error, "error: out of memory"); }
 
-    size_t n = fread(buf, 1, FILE_READ_MAX, f);
-    fclose(f);
-    buf[n] = '\0';
+    ssize_t n = fs_read_upto(fd, buf, FILE_READ_MAX);
+    close(fd);
+    buf[n > 0 ? n : 0] = '\0';
     return buf;
 }
 
@@ -222,22 +255,13 @@ static char *file_write_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_er
         }
     }
 
-    FILE *f = fopen(fullpath, "wb");
-    if (!f) {
-        char *hint = path_grant_hint(ctx, fullpath, 1, 1);
-        return tool_fail_hint(is_error, hint, "error: cannot open file for writing");
-    }
-
     size_t content_len = strlen(content);
-    size_t written = fwrite(content, 1, content_len, f);
-    fclose(f);
-
-    if (written != content_len)
-        return tool_fail(is_error, "error: incomplete write");
+    char *fail = replace_whole(ctx, fullpath, content, content_len, 1, is_error);
+    if (fail) return fail;
 
     char *result = malloc(64);
     if (!result) return strdup("ok");
-    snprintf(result, 64, "wrote %zu bytes", written);
+    snprintf(result, 64, "wrote %zu bytes", content_len);
     return result;
 }
 
@@ -542,20 +566,20 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     if (req_path[0] == '/') snprintf(fullpath, sizeof(fullpath), "%s", req_path);
     else snprintf(fullpath, sizeof(fullpath), "%s/%s", ctx->workspace, req_path);
 
-    FILE *f = sandbox_path_check(fullpath, 1) == 0 ? fopen(fullpath, "rb") : NULL;
-    if (!f) {
+    struct stat st;
+    int fd = sandbox_path_check(fullpath, 1) == 0 ? fs_open_read(fullpath, &st) : FS_EDENIED;
+    if (fd == FS_ENOTREG || fd == -EISDIR)
+        return tool_fail(is_error, "error: cannot open file: %s", fs_strerror(fd, 0));
+    if (fd < 0) {
         char *hint = path_grant_hint(ctx, fullpath, 1, 0);
         return tool_fail_hint(is_error, hint, "error: cannot open file");
     }
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    if (fsz < 0 || fsz > FILE_EDIT_MAX_FILE) { fclose(f); return tool_fail(is_error, "error: file too large"); }
-    fseek(f, 0, SEEK_SET);
-    char *orig = malloc((size_t)fsz + 1);
-    if (!orig) { fclose(f); return tool_fail(is_error, "error: OOM"); }
-    size_t olen = fread(orig, 1, (size_t)fsz, f);
-    fclose(f);
-    orig[olen] = '\0';
+    char *orig = NULL;
+    size_t olen = 0;
+    int rc = fs_read_all(fd, FILE_EDIT_MAX_FILE, &orig, &olen);
+    close(fd);
+    if (rc == FS_ETOOBIG) return tool_fail(is_error, "error: file too large");
+    if (rc) return tool_fail(is_error, "error: cannot read file: %s", fs_strerror(rc, 0));
 
     EditOp ops[FILE_EDIT_MAX_EDITS];
     int nedits = 0;
@@ -606,16 +630,9 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     edits_free(ops, nedits);
     free(orig);
 
-    f = fopen(fullpath, "wb");
-    if (!f) {
-        free(out);
-        char *hint = path_grant_hint(ctx, fullpath, 1, 0);
-        return tool_fail_hint(is_error, hint, "error: cannot open file for writing");
-    }
-    size_t written = fwrite(out, 1, w, f);
-    fclose(f);
+    char *fail = replace_whole(ctx, fullpath, out, w, 0, is_error);
     free(out);
-    if (written != w) return tool_fail(is_error, "error: incomplete write");
+    if (fail) return fail;
 
     char *res = malloc(48);
     if (!res) return strdup("ok");

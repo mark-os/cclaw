@@ -234,6 +234,68 @@ static void test_js_http_through_proxy(void) {
     mock_server_stop();
 }
 
+/* Temporaries a save_to download left in dir: beside the file or in scratch. */
+static int save_leftovers(const char *dir) {
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "ls -A %s | grep -cE 'part$|^cclaw-save-' >/dev/null", dir);
+    return system(cmd) == 0;
+}
+
+/* save_to naming a file granted alone: its directory is not the agent's, so
+ * no temporary can sit beside it (the path check and Landlock refuse one;
+ * in the mount namespace the file is a bind mount on the sandbox's own root
+ * tmpfs). The body waits in scratch and is copied in when complete; a failed
+ * fetch keeps the old content. The download used to be refused outright.
+ * `fe`: the enforcer the planner must pick for `row` under the current mask;
+ * `ip`: the mock's address as the child reaches it through the proxy. */
+static void js_save_to_file_grant(const char *row, FilesEnforcer fe, const char *ip) {
+    char one[160], file[192], code[768], grant_ip[80];
+    snprintf(one, sizeof(one), "%s/one", root);
+    snprintf(file, sizeof(file), "%s/f.bin", one);
+    mkdir(one, 0755);
+    put(file, "OLD");
+    Sandbox c = named(row);
+    static char *writes[1];
+    writes[0] = file;
+    c.write_paths = writes;
+    c.write_path_count = 1;
+    int port = mock_server_start();
+    assert(port > 0);
+    mock_server_enqueue(500, "broken");
+    mock_server_enqueue(200, "NEW-BYTES");
+    snprintf(code, sizeof(code),
+        "function g(){var r=http_request('http://%s:%d/v1/chat/completions',"
+        "{save_to:'%s'});return r.status+':'+r.path+':'+r.error+':'+"
+        "fs.readFile('%s').trim()}g()+'|'+g()", ip, port, file, file);
+    RunToolReq req;
+    char why[640];
+    assert(run_tool_req_init(&req, EXEC_JS, "js_eval", &c, ws, NULL, db, why, sizeof(why)) == 0);
+    assert(req.plan.fe == fe);
+    req.tmp_dir = scratch;
+    req.agent_dir = agent_dir;
+    snprintf(grant_ip, sizeof(grant_ip), "%s/32", ip);
+    const char *grant[] = { grant_ip };
+    req.host_rules = grant;
+    req.host_count = 1;
+    req.timeout = 15;
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    char want[400];
+    snprintf(want, sizeof(want), "500:undefined:undefined:OLD|200:%s:undefined:NEW-BYTES", file);
+    int ok = r && strstr(r, want) && !save_leftovers(one) && !save_leftovers(scratch);
+    if (!ok) printf("    save_to grant (%s): %s\n", row, r ? r : "(null)");
+    assert(ok);
+    free(r);
+    mock_server_stop();
+}
+
+static void test_js_save_to_file_grant(void) {
+    js_save_to_file_grant("basic", g_fe, "127.0.0.1");
+}
+
 /* What a bare host cannot keep is refused by the parent with the reason and
  * a sandbox that works — never planned weaker. */
 static void test_refused_not_weakened(void) {
@@ -804,6 +866,7 @@ int main(void) {
     RUN(test_file_tools_confined);
     RUN(test_js_fs_confined);
     RUN(test_js_http_through_proxy);
+    RUN(test_js_save_to_file_grant);
     RUN(test_refused_not_weakened);
 
     /* No namespaces, with Landlock and seccomp. */
@@ -816,11 +879,25 @@ int main(void) {
         RUN(test_file_tools_confined);
         RUN(test_js_fs_confined);
         RUN(test_js_http_through_proxy);
+        RUN(test_js_save_to_file_grant);
         RUN(test_file_kernel_backstop);
         RUN(test_shell_landlock);
         RUN(test_shell_seccomp_none);
         RUN(test_shell_advisory_deep_dir);
         RUN(test_firewalled_needs_notif);
+    }
+
+    /* The same download in the mount namespace (sandbox standard), where
+     * loopback is the namespace's own: the mock is reached at a host address. */
+    char ip[64];
+    host_ip(ip, sizeof(ip));
+    if (!(host & SANDBOX_CAP_MOUNTNS) || !ip[0]) {
+        printf("  SKIP: save_to grant in the mount namespace needs user namespaces"
+               " and a non-loopback IPv4 address\n");
+    } else {
+        unsetenv("CCLAW_SANDBOX_CAPS_MASK");
+        printf("  test_js_save_to_file_grant (mount namespace)\n");
+        js_save_to_file_grant("standard", FE_MOUNTNS, ip);
     }
 
     RUN(test_dns_stub_parser);

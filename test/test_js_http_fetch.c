@@ -31,11 +31,13 @@ static const unsigned char BIN[] = {
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01,
     0x80, 0x81, 0xFE, 0xC0, 0x00, 0xFF, 0xD9
 };
-#define BIN_CONNS 7
+/* 7 base requests, 2 through a symlink, 2 into a read-only directory
+ * (those 2 only when not root: see test_binary_download) */
+static int bin_conns = 11;
 
 static void *bin_server(void *arg) {
     int lfd = *(int *)arg;
-    for (int i = 0; i < BIN_CONNS; i++) {
+    for (int i = 0; i < bin_conns; i++) {
         int c = accept(lfd, NULL, NULL);
         if (c < 0) break;              /* SO_RCVTIMEO: the client never came */
         char req[1024];
@@ -83,6 +85,21 @@ static void write_old(const char *path) {
     assert(f && fputs("OLD", f) >= 0 && fclose(f) == 0);
 }
 
+static int is_link(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+/* One save_to download; returns js's "status path" line (path undefined when
+ * nothing was saved). */
+static char *save(int port, const char *what, const char *to) {
+    char code[512];
+    snprintf(code, sizeof(code),
+        "{\"code\":\"var r = http_request('http://127.0.0.1:%d/%s', {save_to:'%s'});"
+        " r.status + ' ' + r.path + ' ' + r.error\"}", port, what, to);
+    return test_js_eval_run_json(code);
+}
+
 static int is_old(const char *path) {
     char buf[8] = "";
     FILE *f = fopen(path, "rb");
@@ -104,6 +121,7 @@ static void test_binary_download(void) {
            listen(lfd, 4) == 0 &&
            getsockname(lfd, (struct sockaddr *)&a, &al) == 0);
     setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (geteuid() == 0) bin_conns -= 2;
     pthread_t th;
     pthread_create(&th, NULL, bin_server, &lfd);
 
@@ -176,6 +194,60 @@ static void test_binary_download(void) {
     assert(r && file_size(out) == (int)sizeof(BIN) && dir_count(dir) == 1);
     free(r);
     unlink(out);
+
+    /* 7. through a symlink: the file it points at is written (as fopen and
+     * fs.writeFile do) and the link stays a link — a rename over save_to
+     * used to replace the link with a regular file */
+    char link[96], scratch[96];
+    snprintf(link, sizeof(link), "%s/link.jpg", dir);
+    snprintf(scratch, sizeof(scratch), "%s_scratch", dir);
+    mkdir(scratch, 0700);
+    setenv("TMPDIR", scratch, 1);
+    write_old(out);
+    assert(symlink("f.jpg", link) == 0);
+    r = save(port, "missing", link);
+    assert(r && strstr(r, "404 undefined") && is_link(link) && is_old(out));
+    free(r);
+    r = save(port, "img", link);
+    assert(r && strstr(r, "200 "));
+    assert(is_link(link) && file_size(out) == (int)sizeof(BIN) && dir_count(dir) == 2);
+    free(r);
+
+    /* 8. a dangling link is refused before any request, and creates nothing
+     * (the path check never saw where it points) */
+    unlink(out);
+    r = save(port, "img", link);
+    assert(r && strstr(r, "-1 undefined") && strstr(r, "symbolic link"));
+    assert(is_link(link) && access(out, F_OK) != 0 && dir_count(dir) == 1);
+    free(r);
+    unlink(link);
+
+    /* 9. no file can be made beside the target (a grant naming that one
+     * file; here a read-only directory): the body waits in scratch (TMPDIR)
+     * and is copied in only when complete. It used to fail outright. */
+    char ro[96], ro_file[128];
+    snprintf(ro, sizeof(ro), "%s/ro", dir);
+    snprintf(ro_file, sizeof(ro_file), "%s/f.bin", ro);
+    mkdir(ro, 0700);
+    write_old(ro_file);
+    chmod(ro, 0500);
+    if (geteuid() == 0) {
+        printf("  SKIP: save_to copy-in-place (root ignores a read-only directory)\n");
+    } else {
+        r = save(port, "missing", ro_file);
+        assert(r && strstr(r, "404 undefined") && is_old(ro_file));
+        assert(dir_count(ro) == 1 && dir_count(scratch) == 0);
+        free(r);
+        r = save(port, "img", ro_file);
+        assert(r && strstr(r, "200 ") && file_size(ro_file) == (int)sizeof(BIN));
+        assert(dir_count(ro) == 1 && dir_count(scratch) == 0);
+        free(r);
+    }
+    chmod(ro, 0700);
+    unlink(ro_file);
+    rmdir(ro);
+    rmdir(scratch);
+    unsetenv("TMPDIR");
     rmdir(dir);
 
     pthread_join(th, NULL);

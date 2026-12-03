@@ -178,7 +178,8 @@ no `Atomics`; use the provided host bridges:
   `{status, path, bytes}`. `max_bytes` caps the file (default 64 MiB); a
   non-2xx answer, a failed transfer or an over-cap body writes nothing — an
   existing file of that name is left as it was — and a non-2xx answer returns
-  the error text in `body`.
+  the error text in `body`. A symlink is written through to the file it
+  points at, as `fs.writeFile` does.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
   `fs.cwd` — workspace-scoped file access.
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images}])` — a

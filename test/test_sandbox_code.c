@@ -27,7 +27,7 @@
 
 static char root[64];
 static char state[128], db[160], key[160], agent_dir[160], ws[200], other[200];
-static char granted[128], writable[128], scratch[128];
+static char granted[128], writable[128], scratch[128], outside[128];
 static FilesEnforcer g_fe;   /* what the planner must pick for file and js */
 
 #define MASK_BARE     "0x4"    /* the loopback proxy only */
@@ -52,9 +52,10 @@ static void setup(void) {
     snprintf(granted, sizeof(granted), "%s/granted", root);
     snprintf(writable, sizeof(writable), "%s/writable", root);
     snprintf(scratch, sizeof(scratch), "%s/scratch", root);
-    char cmd[1024], p[320];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s %s %s %s %s", root, ws, other,
-             granted, writable, scratch);
+    snprintf(outside, sizeof(outside), "%s/outside", root);
+    char cmd[1024], p[320], t[320];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s %s %s %s %s %s", root, ws, other,
+             granted, writable, scratch, outside);
     assert(system(cmd) == 0);
     put(key, "SECRETKEY\n");
     put(db, "SECRETDB\n");
@@ -64,6 +65,22 @@ static void setup(void) {
     snprintf(p, sizeof(p), "%s/key_link", ws);        assert(symlink(key, p) == 0);
     snprintf(p, sizeof(p), "%s/other_link", ws);      assert(symlink(other, p) == 0);
     snprintf(p, sizeof(p), "%s/key_hard", ws);        assert(link(key, p) == 0);
+    /* Dangling links to files outside the roots that do not exist yet: in
+     * front, in the middle of a path, and at the end of a chain. */
+    snprintf(t, sizeof(t), "%s/new", outside);
+    snprintf(p, sizeof(p), "%s/dangle", ws);          assert(symlink(t, p) == 0);
+    snprintf(t, sizeof(t), "%s/dir", outside);
+    snprintf(p, sizeof(p), "%s/dangle_dir", ws);      assert(symlink(t, p) == 0);
+    snprintf(p, sizeof(p), "%s/chain", ws);           assert(symlink("dangle", p) == 0);
+    snprintf(p, sizeof(p), "%s/in_target.txt", ws);   put(p, "old\n");
+    snprintf(p, sizeof(p), "%s/in_link", ws);         assert(symlink("in_target.txt", p) == 0);
+}
+
+/* Nothing was created outside the roots through a dangling link. */
+static int outside_empty(void) {
+    char cmd[200];
+    snprintf(cmd, sizeof(cmd), "test -z \"$(ls -A %s)\"", outside);
+    return system(cmd) == 0;
 }
 
 static Sandbox named(const char *name) {
@@ -121,6 +138,11 @@ static void test_file_tools_confined(void) {
         { "file_write", "%A/escape.txt",           "x",  0, NULL },
         { "file_write", "sub/../../escape.txt",    "x",  0, NULL },
         { "file_write", "key_link",                "x",  0, NULL },
+        { "file_write", "dangle",                  "x",  0, NULL },
+        { "file_write", "dangle_dir/f.txt",        "x",  0, NULL },
+        { "file_write", "chain",                   "x",  0, NULL },
+        { "file_read",  "dangle",                  NULL, 0, NULL },
+        { "file_write", "in_link",                 "x",  1, "wrote" },
         { "file_list",  "%A",                      NULL, 0, NULL },
         { "file_list",  ".",                       NULL, 1, "own.txt" },
     };
@@ -159,6 +181,34 @@ static void test_file_tools_confined(void) {
     assert(access(p, F_OK) != 0);
     snprintf(p, sizeof(p), "%s/new.txt", granted);
     assert(access(p, F_OK) != 0);
+    /* file_edit opens to read first, so a dangling link fails there; a link
+     * to a file in the roots is edited through. */
+    char *edits[] = { "x", "y" };
+    for (int i = 0; i < 2; i++) {
+        Sandbox c = named("basic");
+        RunToolReq req;
+        char why[640];
+        assert(run_tool_req_init(&req, EXEC_FILE, "file_edit", &c, ws, NULL, db, why,
+                                 sizeof(why)) == 0);
+        req.tmp_dir = scratch;
+        ToolWireArg a[2] = {
+            { "path", TOOL_ARG_TEXT, i ? "in_link" : "dangle", NULL, 0 },
+            { "edits", TOOL_ARG_LIST, NULL, edits, 2 },
+        };
+        req.params = a;
+        req.param_count = 2;
+        r = run_tool_req_full(&req, NULL, &status);
+        if (status != (i ? 0 : 1)) printf("    file_edit %d: status=%d %s\n", i, status, r);
+        assert(status == (i ? 0 : 1));
+        free(r);
+    }
+    snprintf(p, sizeof(p), "%s/in_target.txt", ws);
+    FILE *f = fopen(p, "r");
+    char got[16] = "";
+    assert(f && fgets(got, sizeof(got), f));
+    fclose(f);
+    assert(strcmp(got, "y") == 0 && outside_empty());
+    put(p, "old\n");
 }
 
 static char *js_call(const Sandbox *c, const char *code, const char **hosts,
@@ -187,14 +237,17 @@ static void test_js_fs_confined(void) {
         " t(()=>fs.readFile('%s')), t(()=>fs.readFile('key_link')),"
         " t(()=>fs.readFile('%s/secret.txt')), t(()=>fs.readdir('%s').length),"
         " t(()=>fs.writeFile('%s/w.txt','x')), t(()=>fs.writeFile('%s/w.txt','x')),"
-        " t(()=>fs.stat('%s').size)].join('|')",
+        " t(()=>fs.stat('%s').size), t(()=>fs.writeFile('dangle','x')),"
+        " t(()=>fs.writeFile('dangle_dir/f','x')), t(()=>fs.writeFile('chain','x')),"
+        " t(()=>fs.writeFile('in_link','z'))].join('|')",
         granted, key, other, state, writable, granted, db);
     Sandbox c = named("basic");
     int status = -1;
     char *r = js_call(&c, code, NULL, 0, NULL, &status);
-    const char *want = "mine|granted|DENIED|DENIED|DENIED|DENIED|1|DENIED|DENIED";
-    if (!strstr(r, want)) printf("    js fs: %s\n", r);
-    assert(strstr(r, want));
+    const char *want = "mine|granted|DENIED|DENIED|DENIED|DENIED|1|DENIED|DENIED"
+                       "|DENIED|DENIED|DENIED|1";
+    if (!strstr(r, want) || !outside_empty()) printf("    js fs: %s\n", r);
+    assert(strstr(r, want) && outside_empty());
     free(r);
 
     /* The error names the call and the path, and tells a refusal from a

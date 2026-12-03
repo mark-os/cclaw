@@ -266,7 +266,9 @@ static int path_within(const char *base, const char *p) {
 /* realpath of the deepest existing ancestor plus the part that does not
  * exist yet (a file about to be created). A symlink anywhere in the existing
  * part resolves to where it really points; a '..' in the missing part is
- * refused, since it could climb back out once created. */
+ * refused, since it could climb back out once created. So is a missing part
+ * that starts at a dangling symlink: fopen/mkdir would follow it and create
+ * its target, a path nothing has checked. */
 static int resolve_for_check(const char *path, char *out) {
     char abs[PATH_MAX], head[PATH_MAX], cwd[PATH_MAX];
     if (path[0] == '/') snprintf(abs, sizeof(abs), "%s", path);
@@ -289,10 +291,16 @@ static int resolve_for_check(const char *path, char *out) {
         s += len + (s[len] == '/');
     }
     if (tail[0]) {
-        size_t o = strlen(out);
+        size_t o = strlen(out), first = strcspn(tail, "/");
         if (snprintf(out + o, PATH_MAX - o, "%s%s", o > 1 ? "/" : "", tail)
                 >= (int)(PATH_MAX - o))
             return -1;
+        char *end = out + o + (o > 1) + first, c = *end;
+        struct stat st;
+        *end = '\0';
+        int dangling = first && lstat(out, &st) == 0 && S_ISLNK(st.st_mode);
+        *end = c;
+        if (dangling) return -1;
     }
     return 0;
 }

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -776,7 +777,8 @@ int proxy_bind(ProxyContext *ctx, const char *dir,
         snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s",
                  dirfd, strrchr(ctx->sock_path, '/') + 1);
     }
-    int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    /* Owner-only, as the LLM bridge's socket beside it (llm_bridge.c). */
+    int brc = fchmod(fd, 0600) == 0 ? bind(fd, (struct sockaddr *)&addr, sizeof(addr)) : -1;
     if (dirfd >= 0) { int e = errno; close(dirfd); errno = e; }
     if (brc != 0) goto fail;
 

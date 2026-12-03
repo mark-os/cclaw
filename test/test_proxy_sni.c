@@ -345,6 +345,8 @@ static void sni_sensitive_host_denied(char *allow, const char *sni) {
     char *deny[]  = {"secret.example.com"};
     ProxyContext ctx;
     assert(proxy_bind(&ctx, tmpdir, hosts, 3, deny, 1) == 0);
+    struct stat st;   /* owner-only: it was left to the umask */
+    assert(stat(proxy_sock_path(&ctx), &st) == 0 && (st.st_mode & 0777) == 0600);
     assert(proxy_serve(&ctx) == 0);
 
     int fd = uds_connect(proxy_sock_path(&ctx));

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -207,7 +208,11 @@ LlmBridge *llm_bridge_start(const char *agent_dir, const char *db_path,
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     /* fits: n was checked against sun_path above */
     memcpy(addr.sun_path, b->sock_path, (size_t)n + 1);
-    if (bind(b->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+    /* Owner-only: Linux creates the socket file with the socket's own mode
+     * (less umask), so set it here rather than through umask(), which is
+     * process-wide and this process has threads. */
+    if (fchmod(b->listen_fd, 0600) != 0 ||
+        bind(b->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         listen(b->listen_fd, 4) != 0) {
         LOG_WARN_("llm_bridge: bind %s failed: %s", b->sock_path, strerror(errno));
         close(b->listen_fd);

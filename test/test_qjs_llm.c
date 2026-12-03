@@ -154,6 +154,8 @@ static char *req(const char *agent, const char *request_json) {
 static char *bridge_run(const char *source, const char *js, int *is_error) {
     LlmBridge *b = llm_bridge_start(BRIDGE_DIR, DB_PATH, "t", source, 7, 42);
     assert(b);
+    struct stat st;   /* owner-only: it was left to the umask */
+    assert(stat(llm_bridge_sock(b), &st) == 0 && (st.st_mode & 0777) == 0600);
     setenv("CCLAW_LLM_SOCK", llm_bridge_sock(b), 1);
     *is_error = 0;
     char *r = qjs_eval_run(js, NULL, NULL, NULL, 30, is_error);

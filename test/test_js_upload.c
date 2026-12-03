@@ -21,7 +21,6 @@
 #define DIR "/tmp/test_js_upload_work"
 
 static int lfd = -1, conns;
-static volatile int stopping;
 
 /* A header's value in the request head, or "-". */
 static void header(const char *head, const char *name, char *out, size_t cap) {

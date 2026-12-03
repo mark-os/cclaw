@@ -165,6 +165,9 @@ static void js_secret_binding_check(const char *url, const unsigned char *used,
 
 /* ── http_request(url[, opts]) ─────────────────────────────────── */
 
+static JSValue parse_json_bytes(JSContext *ctx, const char *buf, size_t len, const char *who);
+static int opt_parse_json(JSContext *ctx, JSValueConst opts, const char *who);
+
 static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv) {
     (void)this_val;
@@ -178,6 +181,9 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
     int left = qjs_seconds_left(ctx);
     if (left < 1) return qjs_throw_timeout(ctx, "http_request");
 
+    int parse = argc >= 2 && JS_IsObject(argv[1])
+        ? opt_parse_json(ctx, argv[1], "http_request") : 0;
+    if (parse < 0) return JS_EXCEPTION;
     const char *url = JS_ToCString(ctx, argv[0]);
     if (!url)
         return JS_ThrowTypeError(ctx, "http_request: url must be a string");
@@ -256,9 +262,14 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
      * enforce each used secret's host binding. Errors throw before anything
      * is sent, naming the actual cause at the JS call site. */
     char errbuf[512] = "";
+    if (parse && (save_to || markdownify))
+        snprintf(errbuf, sizeof errbuf, "parse:'json' cannot be combined with %s",
+                 save_to ? "save_to: the body goes to the file, so read it with"
+                           " fs.readFile(file, {parse:'json'})"
+                         : "markdownify: markdown is not JSON");
     unsigned char *used = g_js_secret_count
         ? calloc(g_js_secret_count, 1) : NULL;
-    char *r_url = js_resolve_secrets(url, used, errbuf, sizeof(errbuf));
+    char *r_url = errbuf[0] ? NULL : js_resolve_secrets(url, used, errbuf, sizeof(errbuf));
     char *r_body = errbuf[0] ? NULL
         : js_resolve_secrets(body, used, errbuf, sizeof(errbuf));
     for (size_t i = 0; i < hdr_n && !errbuf[0]; i++) {
@@ -290,6 +301,9 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
     char *hint = (r.status < 0 &&
                   (g_js_net_enforcer == NE_CODE || g_js_net_enforcer == NE_NETNS))
         ? js_http_denied_hint(url, g_js_hosts, g_js_host_count) : NULL;
+    /* The url as the script wrote it: a resolved secret never goes in a message. */
+    char who[256];
+    snprintf(who, sizeof who, "http_request('%.200s')", url);
     free(r_url);
     free(r_body);
     free(used);
@@ -315,7 +329,7 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
         JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx,
             hint ? hint : r.error ? r.error : "http_request failed"));
         if (hint) JS_SetPropertyStr(ctx, result, "denied", JS_TRUE);
-        JS_SetPropertyStr(ctx, result, "body", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, result, "body", parse ? JS_NULL : JS_NewString(ctx, ""));
         free(hint);
         js_http_result_free(&r);
         return result;
@@ -342,6 +356,28 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
             "http_request: the response is binary (%zu bytes, HTTP %d) and "
             "cannot be returned as a string — pass {save_to:'<file>'} to "
             "write it to a file instead", n, r.status);
+    }
+
+    if (parse) {
+        /* Parsed from the C bytes: no JS string of the text is ever made. A
+         * cut document cannot parse, so say it was cut rather than report the
+         * syntax error at its end; an empty body (a 204) is null. Any status
+         * is parsed: an API's 4xx is often JSON worth reading. */
+        JSValue v = JS_NULL;
+        if (r.truncated)
+            v = JS_ThrowRangeError(ctx, "%s: the response passed the %u MB body cap and"
+                " was cut, so it cannot be parsed — ask for less (a page, fewer fields),"
+                " or save it with save_to:'file'", who, JS_HTTP_BODY_MAX >> 20);
+        else if (r.body && r.body_len) {
+            char w[300];
+            if (r.status >= 200 && r.status < 300) snprintf(w, sizeof w, "%s", who);
+            else snprintf(w, sizeof w, "%s: HTTP %d, and the body", who, r.status);
+            v = parse_json_bytes(ctx, r.body, r.body_len, w);
+        }
+        js_http_result_free(&r);
+        if (JS_IsException(v)) { JS_FreeValue(ctx, result); return v; }
+        JS_SetPropertyStr(ctx, result, "body", v);
+        return result;
     }
 
     if (r.body && markdownify) {
@@ -408,7 +444,12 @@ static JSValueConst fs_get_cb(JSContext *ctx, int argc, JSValueConst *argv, int 
     return JS_UNDEFINED;
 }
 
-/* ── fs.readFile(path[, cb]) ────────────────────────────────────── */
+/* ── fs.readFile(path[, opts][, cb]) and fs.eachLine ─────────────── */
+
+/* A ranged read returns at most this many lines and bytes; no line, in a
+ * ranged read or fs.eachLine, may be longer than the byte limit. */
+#define FS_RANGE_MAX_LINES 2000
+#define FS_LINE_MAX_BYTES  (1024 * 1024)
 
 /* The most a whole-file read may hold: 2 MiB, or a quarter of the heap when
  * that is less (the string, and whatever the script makes of it, must fit
@@ -420,45 +461,269 @@ static size_t fs_read_cap(JSContext *ctx) {
     return cap < (512u << 10) ? 512u << 10 : cap;
 }
 
-/* The over-cap refusal: how big the file is and what the cap is. */
-static JSValue fs_throw_too_big(JSContext *ctx, const char *path, int fd) {
+/* The over-cap refusal: how big the file is, what the cap is, and what
+ * reads a file that size. */
+static JSValue fs_throw_too_big(JSContext *ctx, const char *path, int fd, int parse) {
     struct stat st;
     QjsRuntime *q = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
     char size[48] = "more than the cap";
     if (fstat(fd, &st) == 0 && (size_t)st.st_size > fs_read_cap(ctx))
         snprintf(size, sizeof size, "%lld bytes", (long long)st.st_size);
-    return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): too large to read whole"
-        " (%s; a whole read holds at most %zu KiB with this %zu MB heap)",
-        path, size, fs_read_cap(ctx) >> 10,
-        q && q->memory_limit ? q->memory_limit >> 20 : 0);
+    return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): too large to %s whole"
+        " (%s; a whole read holds at most %zu KiB with this %zu MB heap) — %s",
+        path, parse ? "parse" : "read", size, fs_read_cap(ctx) >> 10,
+        q && q->memory_limit ? q->memory_limit >> 20 : 0,
+        parse ? "keep less of it in the file (one record per line can be read"
+                " with fs.eachLine and parsed line by line)"
+              : "read it in parts with fs.readFile(path, {lines:[from, to]}) or"
+                " fs.eachLine(path, fn)");
+}
+
+/* JSON from C bytes (NUL-terminated at len) without a JS string of the
+ * text: about half the peak heap of JSON.parse on a string, which holds the
+ * text twice over (UTF-16, then back to UTF-8) beside the tree. A syntax
+ * error names `who` (the call and its path or URL) and where the text
+ * failed; anything else (out of memory, the deadline) passes unchanged. */
+static JSValue parse_json_bytes(JSContext *ctx, const char *buf, size_t len, const char *who) {
+    JSValue v = JS_ParseJSON(ctx, buf, len, "<json>");
+    if (!JS_IsException(v)) return v;
+    JSValue e = JS_GetException(ctx);
+    const char *m = JS_IsError(ctx, e) ? JS_ToCString(ctx, e) : NULL;
+    if (!m || strncmp(m, "SyntaxError: ", 13) != 0) {
+        if (m) JS_FreeCString(ctx, m);
+        return JS_Throw(ctx, e);
+    }
+    int line = 0, col = 0;
+    JSValue st = JS_GetPropertyStr(ctx, e, "stack");
+    const char *sp = JS_IsString(st) ? JS_ToCString(ctx, st) : NULL;
+    const char *at = sp ? strstr(sp, "<json>:") : NULL;
+    if (!at || sscanf(at + 7, "%d:%d", &line, &col) != 2) line = col = 0;
+    char where[48] = "";
+    if (line > 0) snprintf(where, sizeof where, " at line %d col %d", line, col);
+    JSValue ex = JS_ThrowSyntaxError(ctx, "%s: not valid JSON: %s%s", who, m + 13, where);
+    if (sp) JS_FreeCString(ctx, sp);
+    JS_FreeValue(ctx, st);
+    JS_FreeCString(ctx, m);
+    JS_FreeValue(ctx, e);
+    return ex;
+}
+
+/* opts.lines = [from, to]: whole line numbers, 1 <= from <= to. 0, or -1
+ * with a TypeError thrown. */
+static int fs_opt_lines(JSContext *ctx, JSValueConst v, int64_t *from, int64_t *to) {
+    int64_t n[2] = {0, 0}, len = 0;
+    int ok = JS_IsArray(ctx, v) > 0;
+    if (ok) {
+        JSValue l = JS_GetPropertyStr(ctx, v, "length");
+        ok = JS_ToInt64(ctx, &len, l) == 0 && len == 2;
+        JS_FreeValue(ctx, l);
+    }
+    for (int i = 0; ok && i < 2; i++) {
+        JSValue x = JS_GetPropertyUint32(ctx, v, (uint32_t)i);
+        double d = 0;
+        ok = JS_IsNumber(x) && JS_ToFloat64(ctx, &d, x) == 0 && d >= 1 && d <= 9e15 &&
+             d == (double)(int64_t)d;
+        n[i] = (int64_t)d;
+        JS_FreeValue(ctx, x);
+    }
+    if (!ok || n[0] > n[1]) {
+        JS_ThrowTypeError(ctx, "fs.readFile: lines must be [from, to], line numbers"
+                          " counted from 1 with from <= to");
+        return -1;
+    }
+    *from = n[0];
+    *to = n[1];
+    return 0;
+}
+
+/* opts.parse: 'json' is the only value. 1 for it, 0 when absent, -1 with a
+ * TypeError thrown. `who` names the call. */
+static int opt_parse_json(JSContext *ctx, JSValueConst opts, const char *who) {
+    JSValue v = JS_GetPropertyStr(ctx, opts, "parse");
+    if (JS_IsUndefined(v)) return 0;
+    const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    int ok = s && strcmp(s, "json") == 0;
+    if (s) JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, v);
+    if (ok) return 1;
+    JS_ThrowTypeError(ctx, "%s: parse accepts only 'json'", who);
+    return -1;
+}
+
+/* Lines from..to of an open file, as they are in it (newlines included),
+ * streamed: nothing before `from` is held. Past the end it is "". */
+static JSValue fs_read_lines(JSContext *ctx, const char *path, int fd,
+                             int64_t from, int64_t to) {
+    if (to - from + 1 > FS_RANGE_MAX_LINES)
+        return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): lines [%lld, %lld] is %lld"
+            " lines; a ranged read takes at most %d — read in steps, or go through the"
+            " file once with fs.eachLine(path, fn)", path, (long long)from, (long long)to,
+            (long long)(to - from + 1), FS_RANGE_MAX_LINES);
+    FsLines *L = fs_lines_open(fd, FS_LINE_MAX_BYTES);
+    if (!L) return JS_ThrowOutOfMemory(ctx);
+    Buf out = {0};
+    unsigned seen = 0;
+    int rc = 0, timed_out = 0;
+    while ((int64_t)L->lineno < to) {
+        const char *s;
+        size_t n;
+        int keep = (int64_t)L->lineno + 1 >= from;
+        rc = fs_lines_next(L, keep, &s, &n);
+        if (L->chunks != seen && (seen = L->chunks, qjs_past_deadline(ctx))) { timed_out = 1; break; }
+        if (rc <= 0) break;
+        if (keep) buf_append(&out, s, n);
+        if (out.len > FS_LINE_MAX_BYTES) { rc = FS_ETOOBIG; break; }
+    }
+    size_t at = L->lineno;
+    fs_lines_close(L);
+    if (timed_out || rc < 0) buf_free(&out);
+    if (timed_out) return qjs_throw_timeout(ctx, "fs.readFile");
+    if (rc == FS_ELONG)
+        return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): line %zu is past %d KiB;"
+            " no read returns a line that long", path, at, FS_LINE_MAX_BYTES >> 10);
+    if (rc == FS_ETOOBIG)
+        return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): lines %lld to %zu are past"
+            " %d KiB together — read fewer at a time", path, (long long)from, at,
+            FS_LINE_MAX_BYTES >> 10);
+    if (rc < 0) return fs_return(ctx, JS_UNDEFINED, JS_NULL, rc, "fs.readFile", path, 0);
+    if (out.oom) { buf_free(&out); return JS_ThrowOutOfMemory(ctx); }
+    JSValue v = JS_NewStringLen(ctx, out.data ? out.data : "", out.len);
+    buf_free(&out);
+    return v;
 }
 
 static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1) return JS_ThrowTypeError(ctx, "fs.readFile: path required");
+    /* (path, cb), (path, opts|encoding, cb) or no callback at all */
+    int cb_at = argc > 1 && JS_IsFunction(ctx, argv[1]) ? 1 : 2;
+    JSValueConst cb = fs_get_cb(ctx, argc, argv, cb_at);
+    JSValueConst opts = cb_at == 2 && argc > 1 && JS_IsObject(argv[1]) ? argv[1] : JS_UNDEFINED;
+    int64_t from = 0, to = 0;
+    int parse = 0;
+    if (JS_IsObject(opts)) {
+        JSValue lv = JS_GetPropertyStr(ctx, opts, "lines");
+        int bad = !JS_IsUndefined(lv) && fs_opt_lines(ctx, lv, &from, &to) != 0;
+        JS_FreeValue(ctx, lv);
+        if (bad || (parse = opt_parse_json(ctx, opts, "fs.readFile")) < 0) return JS_EXCEPTION;
+        if (parse && from)
+            return JS_ThrowTypeError(ctx, "fs.readFile: parse:'json' reads the whole file,"
+                                     " so it cannot be combined with lines");
+    }
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_ThrowTypeError(ctx, "fs.readFile: path must be a string");
-    JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
     struct stat st;
     char *buf = NULL;
     size_t len = 0;
     int fd = fs_open_read(path, &st), e = fd < 0 ? fd : 0;
+    if (!e && from) {
+        JSValue v = fs_read_lines(ctx, path, fd, from, to);
+        close(fd);
+        JSValue ret = JS_IsException(v) ? v : fs_return(ctx, cb, v, 0, "fs.readFile", path, 0);
+        JS_FreeCString(ctx, path);
+        return ret;
+    }
     if (!e) e = fs_read_all(fd, fs_read_cap(ctx), &buf, &len);
     if (e == FS_ETOOBIG) {
         /* not a callback's err: a cap the script must change course for */
-        JSValue ex = fs_throw_too_big(ctx, path, fd);
+        JSValue ex = fs_throw_too_big(ctx, path, fd, parse);
         close(fd);
         JS_FreeCString(ctx, path);
         return ex;
     }
     if (fd >= 0) close(fd);
-    JSValue content = e ? JS_NULL : JS_NewStringLen(ctx, buf, len);
+    JSValue content = JS_NULL;
+    if (!e && parse) {
+        char who[256];
+        snprintf(who, sizeof who, "fs.readFile('%.200s')", path);
+        content = parse_json_bytes(ctx, buf, len, who);
+    } else if (!e) {
+        content = JS_NewStringLen(ctx, buf, len);
+    }
     free(buf);
+    if (JS_IsException(content)) { JS_FreeCString(ctx, path); return content; }
     JSValue ret = fs_return(ctx, cb, content, e, "fs.readFile", path, 0);
     JS_FreeCString(ctx, path);
     return ret;
+}
+
+/* fs.eachLine(path, fn[, {from}]): fn(line, n) for each line from `from`
+ * (default 1), without "\n" or "\r\n"; returning exactly false stops it.
+ * Returns how many lines fn saw. One line at a time on the heap, whatever
+ * the file's size. It takes no Node callback: fn is the second argument,
+ * and failures throw. */
+static JSValue js_fs_eachLine(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2 || !JS_IsFunction(ctx, argv[1]))
+        return JS_ThrowTypeError(ctx, "fs.eachLine(path, fn[, {from}]): fn must be a"
+                                 " function; it is called as fn(line, n)");
+    int64_t from = 1;
+    if (argc > 2 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+        JSValue f = JS_IsObject(argv[2]) && !JS_IsFunction(ctx, argv[2])
+            ? JS_GetPropertyStr(ctx, argv[2], "from") : JS_NULL;
+        double d = 1;
+        int ok = JS_IsUndefined(f) ||
+                 (JS_IsNumber(f) && JS_ToFloat64(ctx, &d, f) == 0 && d >= 1 &&
+                  d <= 9e15 && d == (double)(int64_t)d);
+        JS_FreeValue(ctx, f);
+        if (!ok)
+            return JS_ThrowTypeError(ctx, "fs.eachLine: the third argument is options"
+                                     " {from: a line number counted from 1}");
+        from = (int64_t)d;
+    }
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) return JS_ThrowTypeError(ctx, "fs.eachLine: path must be a string");
+    struct stat st;
+    int fd = fs_open_read(path, &st);
+    if (fd < 0) {
+        JSValue ex = fs_return(ctx, JS_UNDEFINED, JS_NULL, fd, "fs.eachLine", path, 0);
+        JS_FreeCString(ctx, path);
+        return ex;
+    }
+    FsLines *L = fs_lines_open(fd, FS_LINE_MAX_BYTES);
+    JSValue ret = L ? JS_UNDEFINED : JS_ThrowOutOfMemory(ctx);
+    int64_t seen_lines = 0;
+    unsigned seen = 0;
+    while (L) {
+        const char *s;
+        size_t n;
+        int keep = (int64_t)L->lineno + 1 >= from;
+        int rc = fs_lines_next(L, keep, &s, &n);
+        if (L->chunks != seen && (seen = L->chunks, qjs_past_deadline(ctx))) {
+            ret = qjs_throw_timeout(ctx, "fs.eachLine");
+            break;
+        }
+        if (rc == 0) break;
+        if (rc == FS_ELONG) {
+            ret = JS_ThrowRangeError(ctx, "fs.eachLine('%.200s'): line %zu is past %d KiB",
+                                     path, L->lineno, FS_LINE_MAX_BYTES >> 10);
+            break;
+        }
+        if (rc < 0) {
+            ret = fs_return(ctx, JS_UNDEFINED, JS_NULL, rc, "fs.eachLine", path, 0);
+            break;
+        }
+        if (!keep) continue;
+        if (n && s[n - 1] == '\n') n--;
+        if (n && s[n - 1] == '\r') n--;
+        JSValue args[2] = { JS_NewStringLen(ctx, s, n), JS_NewInt64(ctx, (int64_t)L->lineno) };
+        JSValue r = JS_IsException(args[0]) ? JS_EXCEPTION
+                  : JS_Call(ctx, argv[1], JS_UNDEFINED, 2, args);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+        if (JS_IsException(r)) { ret = JS_EXCEPTION; break; }
+        seen_lines++;
+        int stop = JS_VALUE_GET_TAG(r) == JS_TAG_BOOL && !JS_VALUE_GET_BOOL(r);
+        JS_FreeValue(ctx, r);
+        if (stop) break;
+    }
+    fs_lines_close(L);
+    close(fd);
+    JS_FreeCString(ctx, path);
+    return JS_IsException(ret) ? ret : JS_NewInt64(ctx, seen_lines);
 }
 
 /* ── fs.writeFile(path, content[, cb]) ──────────────────────────── */
@@ -795,6 +1060,7 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     JSValue fs = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, fs, "readFile", JS_NewCFunction(ctx, js_fs_readFile, "readFile", 2));
     JS_SetPropertyStr(ctx, fs, "readFileSync", JS_NewCFunction(ctx, js_fs_readFile, "readFileSync", 1));
+    JS_SetPropertyStr(ctx, fs, "eachLine", JS_NewCFunction(ctx, js_fs_eachLine, "eachLine", 3));
     JS_SetPropertyStr(ctx, fs, "writeFile", JS_NewCFunction(ctx, js_fs_writeFile, "writeFile", 3));
     JS_SetPropertyStr(ctx, fs, "writeFileSync", JS_NewCFunction(ctx, js_fs_writeFile, "writeFileSync", 2));
     JS_SetPropertyStr(ctx, fs, "readdir", JS_NewCFunction(ctx, js_fs_readDir, "readdir", 2));
@@ -929,12 +1195,21 @@ static char *qjs_exception_report(JSContext *ctx, const char *name, const char *
     /* The OOM hint quotes the live cap — a hardcoded number goes stale the
      * moment js_heap_mb is retuned, and "heap limit is 4MB" on an 8MB heap
      * sends the agent chasing the wrong fix. */
-    char oom_hint[192];
+    char oom_hint[320];
     snprintf(oom_hint, sizeof oom_hint,
-             " — heap limit is %dMB; the parsed value costs several times"
-             " the source (JSON ~10x, XML ~3x), so fetch less or extract"
-             " fields instead of parsing the whole document", heap_mb);
+             " — heap limit is %dMB and a parsed value costs several times its"
+             " text (JSON ~10x, XML ~3x): {parse:'json'} on fs.readFile or"
+             " http_request parses from the bytes at half that; a big file reads"
+             " in parts with fs.readFile(path, {lines:[from, to]}) or"
+             " fs.eachLine(path, fn); keep only the fields you need", heap_mb);
+    /* QuickJS throws null when the heap is too full to build an error
+     * (JS_ThrowError2), so a bare null is most likely that, not a script's
+     * own `throw null`. */
+    char null_hint[512];
+    snprintf(null_hint, sizeof null_hint, " — QuickJS throws null when the heap is too"
+             " full to build an error, so this is most likely out of memory%s", oom_hint);
     const char *hint = !msg ? ""
+                     : JS_IsNull(exc) ? null_hint
                      : strstr(msg, "SyntaxError") ? qjs_syntax_hint(msg, src)
                      : strstr(msg, "out of memory") ? oom_hint
                      : "";

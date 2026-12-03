@@ -161,6 +161,177 @@ static void test_read_whole(void) {
     unsetenv("CCLAW_JS_HEAP_MB");
 }
 
+/* Run code in-process with CCLAW_JS_HEAP_MB = heap (NULL: default 8). */
+static char *run_heap(const char *code, const char *heap, int timeout, int *is_error) {
+    if (heap) setenv("CCLAW_JS_HEAP_MB", heap, 1);
+    else unsetenv("CCLAW_JS_HEAP_MB");
+    *is_error = 0;
+    char *r = qjs_eval_run(code, NULL, NULL, NULL, timeout, is_error);
+    unsetenv("CCLAW_JS_HEAP_MB");
+    return r;
+}
+
+static void write_bytes(const char *name, const char *data, size_t n) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", WORK_DIR, name);
+    FILE *f = fopen(p, "wb");
+    assert(f && fwrite(data, 1, n, f) == n);
+    fclose(f);
+}
+
+/* Reading lines without holding the file: {lines:[from, to]} returns those
+ * lines as they are in the file; fs.eachLine calls fn per line without its
+ * newline and stops on false. split.txt puts a 3-byte character across the
+ * 64 KiB chunk boundary; long.txt has a first line over 1 MiB, which a range
+ * past it skips without holding. Each row's code sees P (CRLF, no trailing
+ * newline), S and L as paths. want_error: an error containing want. Neither
+ * call existed on ab5452d. */
+static void test_lines(void) {
+    static const struct { const char *code, *want; int want_error; } t[] = {
+        { "fs.readFile(P, {lines:[1,1]}) === 'one\\r\\n'", "true", 0 },
+        { "fs.readFile(P, {lines:[3,3]})", "three", 0 },
+        { "JSON.stringify(fs.readFile(P, {lines:[2,3]}))", "\"two\\nthree\"", 0 },
+        { "JSON.stringify(fs.readFile(P, {lines:[4,5]}))", "\"\"", 0 },
+        { "fs.readFile(P, {lines:[1,99]}) === fs.readFile(P)", "true", 0 },
+        { "var a = []; fs.eachLine(P, function (l, n) { a.push(n + ':' + l) }) + ' ' + a",
+          "3 1:one,2:two,3:three", 0 },
+        { "var a = []; fs.eachLine(P, function (l, n) { a.push(l) }, {from: 2}) + ' ' + a",
+          "2 two,three", 0 },
+        { "var a = []; fs.eachLine(P, function (l, n) { a.push(l); return n < 2 }) + ' ' + a",
+          "2 one,two", 0 },
+        { "fs.eachLine(P, function () { return 0 }) + fs.eachLine(P, function () { return null })",
+          "6", 0 },
+        { "fs.eachLine(P, function () {}, {from: 9})", "0", 0 },
+        { "var l = fs.readFile(S, {lines:[1,1]}); l.length + ' ' + l.charCodeAt(65534)",
+          "65536 8364", 0 },
+        { "var c = []; fs.eachLine(S, function (l) { c.push(l.length, l.charCodeAt(l.length - 1)) }); c",
+          "[65535,8364,6,100]", 0 },
+        { "fs.readFile(L, {lines:[2,2]}).trim()", "after", 0 },
+        { "var x; fs.readFile(P, {lines:[3,3]}, function (e, r) { x = r }); x", "three", 0 },
+        { "var x; fs.readFile(P, 'utf8', function (e, r) { x = r.length }); x", "14", 0 },
+        { "fs.eachLine(L, function () {})", "line 1 is past 1024 KiB", 1 },
+        { "fs.readFile(L, {lines:[1,1]})", "line 1 is past 1024 KiB", 1 },
+        { "fs.readFile(P, {lines:[1,2001]})", "at most 2000", 1 },
+        { "fs.readFile(P, {lines:[0,2]})", "lines must be [from, to]", 1 },
+        { "fs.readFile(P, {lines:[3,2]})", "lines must be [from, to]", 1 },
+        { "fs.readFile(P, {lines:[1.5,2]})", "lines must be [from, to]", 1 },
+        { "fs.readFile(P, {lines:'1-2'})", "lines must be [from, to]", 1 },
+        { "fs.readFile(P, {range:[1,2]})", "use lines: [from, to]", 1 },
+        { "fs.readFile(P, {lines:[1,2], parse:'json'})", "cannot be combined with lines", 1 },
+        { "fs.eachLine(P, {from: 2})", "fn must be a function", 1 },
+        { "fs.eachLine(P, function () {}, function () {})", "third argument is options", 1 },
+        { "fs.eachLine(P, function () {}, {start: 2})", "use from", 1 },
+        { "fs.eachLine(P, function () {}, {from: 0})", "third argument is options", 1 },
+        { "fs.eachLine(P + '.missing', function () {})", "No such file", 1 },
+    };
+    write_bytes("lines.txt", "one\r\ntwo\nthree", strlen("one\r\ntwo\nthree"));
+    char *split = malloc(65536 + 8);
+    memset(split, 'a', 65534);
+    memcpy(split + 65534, "\xe2\x82\xac\nsecond", 10);   /* the euro sign straddles byte 65536 */
+    write_bytes("split.txt", split, 65544);
+    free(split);
+    size_t big = (1u << 20) + 100;
+    char *lng = malloc(big + 7);
+    memset(lng, 'z', big);
+    memcpy(lng + big, "\nafter\n", 7);
+    write_bytes("long.txt", lng, big + 7);
+    free(lng);
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char code[1024];
+        snprintf(code, sizeof(code), "var P = '%s/lines.txt', S = '%s/split.txt',"
+                 " L = '%s/long.txt'; %s", WORK_DIR, WORK_DIR, WORK_DIR, t[i].code);
+        int is_error;
+        char *r = run_heap(code, NULL, 10, &is_error);
+        int ok = r && (t[i].want_error ? is_error && strstr(r, t[i].want)
+                                       : !is_error && strcmp(r, t[i].want) == 0);
+        if (!ok) fprintf(stderr, "row %zu %s: got %s\n", i, t[i].code, r ? r : "(null)");
+        assert(ok);
+        free(r);
+    }
+}
+
+/* What fn throws comes out of fs.eachLine as it was thrown, located at the
+ * user's line; a slow fn over a long file ends at the call's deadline with
+ * the located timeout, not the broker's kill. */
+static void test_each_line_errors(void) {
+    char code[1024], path[512], cmd[700];
+    snprintf(path, sizeof(path), "%s/many.txt", WORK_DIR);
+    snprintf(cmd, sizeof(cmd), "seq 1 200000 > %s", path);
+    assert(system(cmd) == 0);
+    snprintf(code, sizeof(code),
+        "var n = 0;\n"
+        "fs.eachLine('%s', function (l) {\n"
+        "    if (l === '2') throw new Error('boom ' + l);\n"
+        "});", path);
+    int is_error;
+    char *r = run_heap(code, NULL, 10, &is_error);
+    int ok = r && is_error && strstr(r, "Error: boom 2") && strstr(r, "line 3");
+    if (!ok) fprintf(stderr, "throw: %s\n", r ? r : "(null)");
+    assert(ok);
+    free(r);
+    snprintf(code, sizeof(code),
+        "fs.eachLine('%s', function (l) {\n"
+        "    for (var i = 0; i < 100000; i++) {}\n"
+        "});", path);
+    int64_t t0 = qjs_now_ms();
+    r = run_heap(code, NULL, 2, &is_error);   /* a 2 s call: its deadline is at 1 s */
+    int64_t took = qjs_now_ms() - t0;
+    ok = r && is_error && strstr(r, "timed out") && strstr(r, "line ") && took < 1900;
+    if (!ok) fprintf(stderr, "deadline (%lld ms): %s\n", (long long)took, r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
+/* {parse:'json'} builds the value from the file's bytes: no JS string of the
+ * text. A document with one character above U+00FF, which JSON.parse of the
+ * text cannot parse under a 2 MB heap (the string is 16-bit, then turned back
+ * into UTF-8 beside it), parses under the same heap. A file far larger than
+ * the heap reads by range and by fs.eachLine under it too. A syntax error
+ * says where and names the path. */
+static void test_parse_and_parts(void) {
+    char path[512], code[1024], cmd[700];
+    snprintf(path, sizeof(path), "%s/m.json", WORK_DIR);
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fputc('[', f);
+    for (int i = 0; i < 1600; i++) {
+        fprintf(f, "%s{\"id\":%d,\"name\":\"%s\",\"text\":\"", i ? "," : "", i,
+                i ? "item" : "\xc4\x81");
+        for (int k = 0; k < 200; k++) fputc('x', f);
+        fputs("\"}", f);
+    }
+    fputc(']', f);
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/big.txt", WORK_DIR);
+    snprintf(cmd, sizeof(cmd), "seq -f 'line %%07g ........................................"
+             "..................................................' 1 160000 > %s", path);
+    assert(system(cmd) == 0);   /* 16 MB, eight times the heap */
+    write_bytes("bad.json", "{\"a\": [1,\n 2,}", strlen("{\"a\": [1,\n 2,}"));
+    static const struct { const char *code, *heap, *want; int want_error; } t[] = {
+        { "JSON.parse(fs.readFile(W + '/m.json')).length", "2", "out of memory", 1 },
+        { "var v = fs.readFile(W + '/m.json', {parse:'json'}); v.length + ' ' + v[0].name.charCodeAt(0)",
+          "2", "1600 257", 0 },
+        { "fs.readFile(W + '/big.txt', {lines:[150000,150001]}).slice(0, 13)", "2", "line 0150000 ", 0 },
+        { "var t = 0; fs.eachLine(W + '/big.txt', function (l) { t += l.length }) + ' ' + t",
+          "2", "160000 16480000", 0 },
+        { "fs.readFile(W + '/bad.json', {parse:'json'})", NULL,
+          "bad.json'): not valid JSON: unexpected token: '}' at line 2 col 4", 1 },
+        { "fs.readFile(W + '/bad.json', {parse:'yaml'})", NULL, "accepts only 'json'", 1 },
+        { "fs.readFile(W + '/big.txt', {parse:'json'})", NULL, "too large to parse whole", 1 },
+        { "fs.readFile(W + '/big.txt')", NULL, "fs.readFile(path, {lines:[from, to]})", 1 },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        snprintf(code, sizeof(code), "var W = '%s'; %s", WORK_DIR, t[i].code);
+        int is_error;
+        char *r = run_heap(code, t[i].heap, 20, &is_error);
+        int ok = r && (t[i].want_error ? is_error && strstr(r, t[i].want)
+                                       : !is_error && strcmp(r, t[i].want) == 0);
+        if (!ok) fprintf(stderr, "row %zu %s: got %.300s\n", i, t[i].code, r ? r : "(null)");
+        assert(ok);
+        free(r);
+    }
+}
+
 /* ~500KB generated JSON string: would OOM on the old 1MB heap. */
 static void test_large_json_parse(void) {
     expect("\"var s = '['; for(var i=0;i<10000;i++) s += '{\\\"x\\\":'+i+'},'; "
@@ -316,6 +487,9 @@ int main(void) {
     RUN(test_fs);
     RUN(test_write_bytes);
     RUN(test_read_whole);
+    RUN(test_lines);
+    RUN(test_each_line_errors);
+    RUN(test_parse_and_parts);
     RUN(test_large_json_parse);
     RUN(test_console_capture);
     RUN(test_prelude_traps);

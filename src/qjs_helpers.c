@@ -54,6 +54,11 @@ int qjs_seconds_left(JSContext *ctx) {
     return left < 1 ? 0 : left > INT32_MAX ? INT32_MAX : (int)left;
 }
 
+int qjs_past_deadline(JSContext *ctx) {
+    QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    return qrt && qrt->deadline_ms != QJS_NO_DEADLINE && qjs_now_ms() >= qrt->deadline_ms;
+}
+
 JSValue qjs_throw_timeout(JSContext *ctx, const char *who) {
     QjsRuntime *qrt = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
     if (qrt) qrt->timed_out = 1;

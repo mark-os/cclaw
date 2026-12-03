@@ -168,7 +168,7 @@ no `Atomics`; use the provided host bridges. `help()` inside a script lists
 them all, and `help('fs.readFile')` gives one call's options; a wrong name or
 an unknown option throws an error that names the right one.
 
-- `http_request(url[, {method, body, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes}])` —
+- `http_request(url[, {method, body, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes, parse}])` —
   synchronous HTTP, returns `{status, content_type, body}` (and
   `truncated: true` when the body passed 2 MB and was cut); on transport
   failure it returns `{status: -1, body: "", error}` instead of throwing
@@ -191,10 +191,25 @@ an unknown option throws an error that names the right one.
   existing file of that name is left as it was — and a non-2xx answer returns
   the error text in `body`. A symlink is written through to the file it
   points at, as `fs.writeFile` does.
+  `parse: 'json'` returns `body` as the parsed value, built from the
+  response's bytes: no string of the text is made, which is up to half the
+  heap of `JSON.parse(r.body)`. Any status is parsed (an API's error is often
+  JSON); an empty body is `null`; a body cut at 2 MB, or one that is not
+  JSON, throws with the URL (and the status, when it is not 2xx). It cannot
+  be combined with `save_to` or `markdownify`.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` — workspace-scoped file access. `fs.readFile` returns a whole
-  file of up to 2 MiB (a quarter of the heap when that is less) and throws
-  for a bigger one, a directory or a FIFO. `fs.writeFile` writes a string as
+  `fs.cwd` / `fs.eachLine` — workspace-scoped file access. `fs.readFile`
+  returns a whole file of up to 2 MiB (a quarter of the heap when that is
+  less) and throws for a bigger one, a directory or a FIFO. A bigger file
+  reads in parts: `fs.readFile(path, {lines: [from, to]})` returns those
+  lines (counted from 1, inclusive, newlines kept; at most 2000 lines and
+  1 MiB; `''` past the end) without holding the rest, and
+  `fs.eachLine(path, fn, {from})` calls `fn(line, n)` for every line, without
+  its newline, one line in memory at a time — `fn` returning `false` stops
+  it, and it returns how many lines `fn` saw (one pass; a loop of ranged
+  reads rescans from the top each time). `fs.readFile(path, {parse:
+  'json'})` returns the parsed value built from the file's bytes, at up to
+  half the heap of `JSON.parse(fs.readFile(path))`. `fs.writeFile` writes a string as
   UTF-8 and an `ArrayBuffer`, typed array or `DataView` as its bytes; any
   other object is refused (`JSON.stringify` it). It writes a temporary that
   replaces the file whole, so a write that fails or is cut off leaves the old

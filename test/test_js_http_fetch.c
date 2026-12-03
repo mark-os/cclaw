@@ -13,6 +13,8 @@
 #include <sys/time.h>
 #include "js_http_fetch.h"
 #include "test_util.h"
+#include "mock_server.h"
+#include "qjs_helpers.h"
 
 /* Egress (host/IP/redirect gating) is no longer a pre-flight in js_http_fetch —
  * it moved to the broker proxy's per-hop decide() (see test_proxy_decide.c).
@@ -358,11 +360,60 @@ static void test_binary_download(void) {
     close(lfd);
 }
 
+/* http_request(url, {parse:'json'}): body is the value parsed from the
+ * response's bytes. Any status is parsed (an API's 4xx is often JSON); an
+ * empty body is null, and so is the body of a transport failure; a body the
+ * 2 MB cap cut says it was cut instead of failing at its end; a body that is
+ * not JSON names the URL and, off 2xx, the status. Combinations that cannot
+ * mean anything are refused before any request. want_error: an error
+ * containing want. parse did not exist on ab5452d (an unknown option). */
+static void test_parse_json(void) {
+    int port = mock_server_start();
+    assert(port > 0);
+    char *big = malloc(JS_HTTP_BODY_MAX + 1024);
+    big[0] = '[';
+    for (size_t i = 1; i < JS_HTTP_BODY_MAX + 1000; i += 2) memcpy(big + i, "1,", 2);
+    big[JS_HTTP_BODY_MAX + 1001] = '\0';
+    static const struct { int status; const char *body, *code, *want; int want_error; } t[] = {
+        { 200, "{\"a\":[1,2]}",       "var r = http_request(U, {parse:'json'}); r.status + ' ' + r.body.a[1]", "200 2", 0 },
+        { 404, "{\"error\":\"no\"}",  "var r = http_request(U, {parse:'json'}); r.status + ' ' + r.body.error", "404 no", 0 },
+        { 200, "",                    "http_request(U, {parse:'json'}).body === null", "true", 0 },
+        { 502, "<html>bad gateway</html>", "http_request(U, {parse:'json'})", "HTTP 502, and the body: not valid JSON", 1 },
+        { 200, "{\"a\":",             "http_request(U, {parse:'json'})", "/v1/chat/completions'): not valid JSON", 1 },
+        { 200, NULL,                  "http_request(U, {parse:'json'})", "was cut, so it cannot be parsed", 1 },
+        { 0, NULL, "http_request(U, {parse:'json', save_to:'f.json'})", "cannot be combined with save_to", 1 },
+        { 0, NULL, "http_request(U, {parse:'json', markdownify:true})", "cannot be combined with markdownify", 1 },
+        { 0, NULL, "http_request(U, {parse:'yaml'})", "accepts only 'json'", 1 },
+        { 0, NULL, "var r = http_request('http://127.0.0.1:1/', {parse:'json'}); r.status + ' ' + r.body", "-1 null", 0 },
+    };
+    int sent = 0;
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (t[i].status) {
+            mock_server_enqueue(t[i].status, t[i].body ? t[i].body : big);
+            sent++;
+        }
+        char code[512];
+        snprintf(code, sizeof(code), "var U = 'http://127.0.0.1:%d/v1/chat/completions'; %s",
+                 port, t[i].code);
+        int is_error = 0;
+        char *r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+        int ok = r && (t[i].want_error ? is_error && strstr(r, t[i].want)
+                                       : !is_error && strcmp(r, t[i].want) == 0);
+        if (!ok) printf("    row %zu: %.300s\n", i, r ? r : "(null)");
+        assert(ok);
+        free(r);
+    }
+    assert(mock_server_request_count() == sent);
+    free(big);
+    mock_server_stop();
+}
+
 int main(void) {
     TEST_INIT();
     printf("test_js_http_fetch:\n");
     RUN(test_invalid_scheme);
     RUN(test_method_body);
     RUN(test_binary_download);
+    RUN(test_parse_json);
     return 0;
 }

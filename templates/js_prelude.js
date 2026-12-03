@@ -18,12 +18,12 @@ var __console_buf = [];
 
 var API_SPEC = {
     http_request: {
-        sig: "http_request(url, opts?) -> {status, content_type, body, truncated?, error?, denied?}; with save_to {status, path, bytes}",
-        opts: ["method", "headers", "body", "timeout", "markdownify", "save_to", "max_bytes"],
-        aliases: { data: "body", json: "body: JSON.stringify(obj)", form: "body (a string)",
+        sig: "http_request(url, opts?) -> {status, content_type, body, truncated?, error?, denied?}; with save_to {status, path, bytes}; with parse:'json' body is the parsed value",
+        opts: ["method", "headers", "body", "timeout", "markdownify", "save_to", "max_bytes", "parse"],
+        aliases: { data: "body", json: "body: JSON.stringify(obj) to send, parse:'json' to read", form: "body (a string)",
                    timeout_ms: "timeout (seconds)", params: "a query string in the url",
                    query: "a query string in the url", responseType: "save_to:'file' for binary" },
-        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). A transport failure returns status -1 and error instead of throwing."
+        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). A transport failure returns status -1 and error instead of throwing. parse:'json' parses the body from its bytes, at about half the heap of JSON.parse(r.body): null when empty, and a cut or invalid body throws."
     },
     LLM: {
         sig: "LLM(prompt | {messages:[{role, content}]}, opts?) -> string; with full:true {text, model, id, status, body}",
@@ -42,8 +42,17 @@ var API_SPEC = {
         doc: "This list; help('fs') for a namespace; help('fs.readFile') or help(fs.readFile) for one call."
     },
     "fs.readFile": {
-        sig: "fs.readFile(path) -> string", also: ["fs.readFileSync"],
-        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
+        sig: "fs.readFile(path, opts?) -> string; with parse:'json' the parsed value", also: ["fs.readFileSync"],
+        opts: ["lines", "parse", "encoding"],
+        aliases: { range: "lines: [from, to]", start: "lines: [from, to]", end: "lines: [from, to]",
+                   json: "parse: 'json'", flag: "nothing: fs.readFile only reads" },
+        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. lines:[from, to] returns only those lines (from 1, inclusive; at most 2000 lines and 1 MiB), newlines kept, '' past the end, without holding the rest. parse:'json' returns the parsed value, built from the bytes at about half the heap of JSON.parse. encoding is ignored: text is UTF-8. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
+    },
+    "fs.eachLine": {
+        sig: "fs.eachLine(path, fn(line, n), opts?) -> lines seen",
+        opts: ["from"],
+        aliases: { start: "from", line: "from" },
+        doc: "Calls fn for each line (without its newline; n counts from 1), holding one line at a time whatever the file's size; fn returning false stops it. from starts at that line. A line over 1 MiB throws; it takes no callback(err), failures throw."
     },
     "fs.writeFile": {
         sig: "fs.writeFile(path, data) -> bytes written", also: ["fs.writeFileSync"],
@@ -214,11 +223,12 @@ function checkOpts(name, o) {
     }
 }
 
-/* The native behind name, with its options object (argument `at`) checked
- * against the row first. Same name and length; the native still does all
- * of the work, and a thrown error still points at the caller's line. */
-function checked(name, at) {
-    var fn = g[name];
+/* The native behind name (fn, or the global of that name), with its options
+ * object (argument `at`) checked against the row first. Same name and
+ * length; the native still does all of the work, and a thrown error still
+ * points at the caller's line. */
+function checked(name, at, fn) {
+    fn = fn || g[name];
     var w = ({ [name]() {
         var o = arguments[at];
         if (o !== null && typeof o === "object") checkOpts(name, o);
@@ -230,6 +240,8 @@ function checked(name, at) {
 
 g.http_request = checked("http_request", 1);
 g.LLM = checked("LLM", 1);
+g.fs.readFile = g.fs.readFileSync = checked("fs.readFile", 1, g.fs.readFile);
+g.fs.eachLine = checked("fs.eachLine", 2, g.fs.eachLine);
 g.fs = guard("fs");
 g.console = guard("console");
 g.HTML = guard("HTML");

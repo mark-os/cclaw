@@ -10,6 +10,7 @@
  * Failures are negative codes: -errno, or one of the FS_E* below.
  * fs_strerror says what one means. */
 
+#include "buf.h"
 #include <limits.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -20,6 +21,7 @@
 #define FS_ENOTREG (-0x10001)  /* a FIFO, socket or device */
 #define FS_ETOOBIG (-0x10002)  /* more bytes than the caller's cap */
 #define FS_ELINK   (-0x10003)  /* a symlink to a file that does not exist */
+#define FS_ELONG   (-0x10004)  /* a line longer than the reader's max */
 
 /* What a code means, for a message; `write` picks the refusal's wording. */
 const char *fs_strerror(int code, int write);
@@ -42,6 +44,33 @@ int fs_write_all(int fd, const void *data, size_t n);
  * when it holds more than cap bytes (decided from st_size first, when that
  * already says so). 0 with *out, *len set, or a negative code. */
 int fs_read_all(int fd, size_t cap, char **out, size_t *len);
+
+/* Lines of an open file in fixed memory, whatever its size: read in
+ * FS_LINE_CHUNK pieces, a line kept only when asked for, and only up to
+ * `max` bytes. A line ends at '\n'; a last line without one counts. '\n'
+ * never occurs inside a UTF-8 sequence, so a character split across two
+ * chunks comes out whole. */
+#define FS_LINE_CHUNK (64 * 1024)
+typedef struct {
+    int fd;               /* borrowed */
+    size_t max;           /* longest line kept, not counting "\n" or "\r\n" */
+    size_t lineno;        /* lines read so far: the last one returned */
+    unsigned chunks;      /* reads done; a caller checks its deadline when this moves */
+    size_t pos, len;
+    int eof;
+    Buf line;
+    char buf[FS_LINE_CHUNK];
+} FsLines;
+
+FsLines *fs_lines_open(int fd, size_t max);   /* NULL when out of memory */
+
+/* The next line. keep: *line and *len are the line as it is in the file, its
+ * "\n" (or "\r\n") included, valid until the next call; otherwise it is
+ * only counted (NULL, 0) and never held. 1, 0 at EOF, or a negative code:
+ * FS_ELONG for a kept line over max (lineno is that line), or -errno. */
+int fs_lines_next(FsLines *r, int keep, const char **line, size_t *len);
+
+void fs_lines_close(FsLines *r);
 
 /* Open a file to write in place (O_WRONLY|O_CLOEXEC plus `flags`, e.g.
  * O_CREAT|O_TRUNC or O_APPEND): the path check, a dangling symlink refused

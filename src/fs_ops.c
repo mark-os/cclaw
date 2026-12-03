@@ -84,6 +84,59 @@ int fs_read_all(int fd, size_t cap, char **out, size_t *len) {
     return 0;
 }
 
+FsLines *fs_lines_open(int fd, size_t max) {
+    FsLines *r = calloc(1, sizeof(*r));
+    if (r) { r->fd = fd; r->max = max; }
+    return r;
+}
+
+int fs_lines_next(FsLines *r, int keep, const char **line, size_t *len) {
+    int have = 0;
+    r->line.len = 0;
+    *line = NULL;
+    *len = 0;
+    for (;;) {
+        if (r->pos == r->len) {
+            if (r->eof) break;
+            ssize_t n = read(r->fd, r->buf, sizeof(r->buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return -errno;
+            r->chunks++;
+            if (n == 0) { r->eof = 1; break; }
+            r->pos = 0;
+            r->len = (size_t)n;
+        }
+        const char *s = r->buf + r->pos;
+        const char *nl = memchr(s, '\n', r->len - r->pos);
+        size_t take = nl ? (size_t)(nl - s) + 1 : r->len - r->pos;
+        r->pos += take;
+        have = 1;
+        if (keep) {
+            /* +2: room for the "\r\n"; never hold more than that */
+            if (r->line.len + take > r->max + 2) { r->lineno++; return FS_ELONG; }
+            buf_append(&r->line, s, take);
+            if (r->line.oom) return -ENOMEM;
+        }
+        if (nl) break;
+    }
+    if (!have) return 0;
+    r->lineno++;
+    if (!keep) return 1;
+    size_t n = r->line.len;
+    if (n && r->line.data[n - 1] == '\n') n--;
+    if (n && r->line.data[n - 1] == '\r') n--;
+    if (n > r->max) return FS_ELONG;
+    *line = r->line.data;
+    *len = r->line.len;
+    return 1;
+}
+
+void fs_lines_close(FsLines *r) {
+    if (!r) return;
+    buf_free(&r->line);
+    free(r);
+}
+
 /* ── Writing ──────────────────────────────────────────────────────────── */
 
 int fs_write_all(int fd, const void *data, size_t n) {

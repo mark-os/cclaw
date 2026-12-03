@@ -328,6 +328,63 @@ static void test_edit_heap(void) {
     free(now);
 }
 
+/* rename, copyFile, unlink, mkdir, rmdir, appendFile, exists and the
+ * readdir cap: the contract of each, in one table. Each row works in its
+ * own names under V. None of the verbs existed on fd5f21b. */
+static void test_verbs(void) {
+    sh("mkdir -p %s/v/many && cd %s/v/many && seq 1 5001 | xargs touch && "
+       "truncate -s 65M %s/v/huge && printf 'old' > %s/v/keep", W, W, W, W);
+    static const Row t[] = {
+        { "fs.writeFile(V + '/a', 'A'); fs.rename(V + '/a', V + '/b');"
+          " [fs.exists(V + '/a'), fs.readFile(V + '/b')].join()", "false,A", 0 },
+        { "fs.writeFile(V + '/c', 'C'); fs.writeFile(V + '/d', 'D'); fs.rename(V + '/c', V + '/d');"
+          " fs.readFile(V + '/d')", "C", 0 },
+        { "fs.mkdir(V + '/rd'); fs.rename(V + '/rd', V + '/rd2'); fs.stat(V + '/rd2').isDir", "true", 0 },
+        { "fs.rename(V + '/nope', V + '/x')", "fs.rename('", 1 },
+        { "fs.rename(V + '/nope', V + '/x')", "nope', '", 1 },
+        { "fs.rename(V + '/nope', V + '/x')", "No such file or directory", 1 },
+        { "fs.writeFile(V + '/e', 'hello'); [fs.copyFile(V + '/e', V + '/f'), fs.readFile(V + '/f'),"
+          " fs.readFile(V + '/e')].join()", "5,hello,hello", 0 },
+        { "fs.writeFile(V + '/g', 'new'); fs.writeFile(V + '/h', 'longer old');"
+          " fs.copyFile(V + '/g', V + '/h'); fs.readFile(V + '/h')", "new", 0 },
+        { "fs.copyFile(V, V + '/x')", "Is a directory", 1 },
+        { "fs.copyFile(V + '/nope', V + '/x')", "No such file or directory", 1 },
+        { "fs.copyFile(V + '/huge', V + '/keep')", "over the 64 MiB a copy takes", 1 },
+        { "fs.readFile(V + '/keep') + ' ' + fs.readdir(V).filter(function (e) {"
+          " return /part$/.test(e.name); }).length", "old 0", 0 },
+        { "fs.writeFile(V + '/i', 'x'); fs.unlink(V + '/i'); fs.exists(V + '/i')", "false", 0 },
+        { "fs.mkdir(V + '/j'); fs.unlink(V + '/j')", "a directory — fs.rmdir", 1 },
+        { "fs.unlink(V + '/nope')", "fs.unlink('", 1 },
+        { "fs.mkdir(V + '/k'); fs.stat(V + '/k').isDir", "true", 0 },
+        { "fs.mkdir(V + '/l'); fs.mkdir(V + '/l')", "File exists", 1 },
+        { "fs.mkdir(V + '/m/n/o')", "No such file or directory", 1 },
+        { "fs.mkdir(V + '/p/q/r/', {recursive: true}); fs.mkdir(V + '/p/q', {recursive: true});"
+          " fs.stat(V + '/p/q/r').isDir", "true", 0 },
+        { "fs.writeFile(V + '/s', ''); fs.mkdir(V + '/s/t', {recursive: true})", "Not a directory", 1 },
+        { "fs.mkdir(V + '/u', {mode: 0o755})", "use nothing: the mode comes from the umask", 1 },
+        { "fs.mkdir(V + '/w'); fs.rmdir(V + '/w'); fs.exists(V + '/w')", "false", 0 },
+        { "fs.mkdir(V + '/y'); fs.writeFile(V + '/y/z', ''); fs.rmdir(V + '/y')", "not empty", 1 },
+        { "fs.writeFile(V + '/x1', ''); fs.rmdir(V + '/x1')", "Not a directory", 1 },
+        { "[fs.appendFile(V + '/ap', 'ab'), fs.appendFile(V + '/ap', new Uint8Array([99, 100])),"
+          " fs.readFile(V + '/ap')].join()", "2,2,abcd", 0 },
+        { "fs.appendFile(V + '/ap2', {a: 1})", "content is an object", 1 },
+        { "fs.appendFile(V + '/ap3')", "content is null or undefined", 1 },
+        { "fs.appendFile(V + '/nodir/f', 'x')", "fs.appendFile('", 1 },
+        { "[fs.exists(V), fs.exists(V + '/nope'), fs.existsSync(V + '/keep')].join()", "true,false,true", 0 },
+        { "fs.readdir(V + '/many')", "more than 5000 entries", 1 },
+        { "fs.unlink(V + '/keep', function () {})", "takes no callback", 1 },
+        { "fs.rename(V + '/keep')", "the path is a string", 1 },
+    };
+    Row rows[sizeof(t) / sizeof(t[0])];
+    char codes[sizeof(t) / sizeof(t[0])][512];
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        snprintf(codes[i], sizeof(codes[i]), "var V = W + '/v'; %s", t[i].code);
+        rows[i] = t[i];
+        rows[i].code = codes[i];
+    }
+    run_rows(rows, sizeof(rows) / sizeof(rows[0]), 10);
+}
+
 int main(void) {
     TEST_INIT();
     snprintf(W, sizeof(W), "/tmp/cclaw_qjs_fs_%d", (int)getpid());
@@ -338,6 +395,7 @@ int main(void) {
     RUN(test_grep_deadline);
     RUN(test_edit);
     RUN(test_edit_heap);
+    RUN(test_verbs);
     sh("rm -rf %s", W);
     return 0;
 }

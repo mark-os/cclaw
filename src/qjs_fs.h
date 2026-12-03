@@ -3,9 +3,26 @@
 
 #include "qjs_helpers.h"
 
-/* fs.find, fs.grep and fs.edit: the walks and the edit of src/fs_ops.c,
- * shared with file_find, file_grep and file_edit, bound onto the js_eval
- * `fs` object. */
+/* fs.find, fs.grep, fs.edit and the verbs that rearrange files (rename,
+ * copyFile, unlink, mkdir, rmdir, appendFile, exists): the walks, the edit
+ * and the writes of src/fs_ops.c, shared with the file tools, bound onto the
+ * js_eval `fs` object. */
 void qjs_fs_register(JSContext *ctx, JSValueConst fs);
+
+/* The data argument of fs.writeFile and fs.appendFile: the bytes of an
+ * ArrayBuffer, typed array or DataView, or a string (a number or boolean)
+ * as its UTF-8 text. Any other object, null and undefined are refused: they
+ * would be written as "[object Object]" or "undefined" and reported a
+ * success. 0 with *d set (free with qjs_fs_data_free), or -1 with a
+ * TypeError thrown naming fn and path. */
+typedef struct {
+    const uint8_t *p;
+    size_t n;
+    const char *str;     /* the string's C copy, when it was one */
+    JSValue hold;        /* keeps the buffer alive */
+} QjsFsData;
+
+int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path, QjsFsData *d);
+void qjs_fs_data_free(JSContext *ctx, QjsFsData *d);
 
 #endif

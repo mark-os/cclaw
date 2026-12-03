@@ -729,43 +729,6 @@ static JSValue js_fs_eachLine(JSContext *ctx, JSValueConst this_val,
 
 /* ── fs.writeFile(path, content[, cb]) ──────────────────────────── */
 
-/* The bytes in an ArrayBuffer itself, or in the window a typed array or a
- * DataView has on one (its buffer, byteOffset, byteLength). 1 with *p, *n
- * set, *hold keeping the buffer alive; 0 when v is neither. The window's
- * numbers come from JS getters a script can redefine, so they are checked
- * against the real buffer, and a window outside it is -1. */
-static int fs_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n,
-                    JSValue *hold) {
-    size_t size = 0;
-    *hold = JS_UNDEFINED;
-    uint8_t *d = JS_GetArrayBuffer(ctx, &size, v);
-    if (d || !JS_HasException(ctx)) {
-        *p = d; *n = size; *hold = JS_DupValue(ctx, v);
-        return 1;
-    }
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    JSValue buf = JS_GetPropertyStr(ctx, v, "buffer");
-    d = JS_GetArrayBuffer(ctx, &size, buf);
-    if (!d && JS_HasException(ctx)) {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, buf);
-        return 0;
-    }
-    JSValue o = JS_GetPropertyStr(ctx, v, "byteOffset");
-    JSValue l = JS_GetPropertyStr(ctx, v, "byteLength");
-    int64_t off = -1, len = -1;
-    if (JS_ToInt64(ctx, &off, o) != 0 || JS_ToInt64(ctx, &len, l) != 0)
-        JS_FreeValue(ctx, JS_GetException(ctx));
-    JS_FreeValue(ctx, o);
-    JS_FreeValue(ctx, l);
-    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > size) {
-        JS_FreeValue(ctx, buf);
-        return -1;
-    }
-    *p = d ? d + off : d; *n = (size_t)len; *hold = buf;
-    return 1;
-}
-
 static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv) {
     (void)this_val;
@@ -774,37 +737,18 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.writeFile: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 2);
 
-    /* Bytes are written as bytes; a string as its UTF-8; a number or boolean
-     * as its text. Any other object — or nothing — would be written as
-     * "65,66,255", "[object Object]" or "undefined" and reported a success,
-     * so it is refused. */
-    const uint8_t *bytes = NULL;
-    size_t clen = 0;
-    const char *content = NULL;
-    JSValue hold = JS_UNDEFINED;
-    int kind = JS_IsObject(argv[1]) ? fs_bytes(ctx, argv[1], &bytes, &clen, &hold) : 0;
-    const char *refuse = kind < 0 ? "its byteOffset/byteLength lie outside its buffer"
-        : kind == 0 && JS_IsObject(argv[1]) ? "content is an object — pass a string "
-              "(JSON.stringify(obj) for data) or a Uint8Array/ArrayBuffer for bytes"
-        : JS_IsUndefined(argv[1]) || JS_IsNull(argv[1]) ? "content is null or undefined"
-        : NULL;
-    if (refuse) {
-        JSValue ex = JS_ThrowTypeError(ctx, "fs.writeFile('%.200s'): %s", path, refuse);
+    QjsFsData d;
+    if (qjs_fs_data(ctx, argv[1], "fs.writeFile", path, &d) != 0) {
         JS_FreeCString(ctx, path);
-        return ex;
-    }
-    if (kind == 0) {
-        content = JS_ToCStringLen(ctx, &clen, argv[1]);
-        if (!content) { JS_FreeCString(ctx, path); return JS_ThrowTypeError(ctx, "fs.writeFile: content must be a string"); }
-        bytes = (const uint8_t *)content;
+        return JS_EXCEPTION;
     }
 
     /* Through a temporary: stopped partway (an error, the call's deadline
      * killing this process), the old file is still whole. */
     int touched = 0;
-    int err = fs_write_file(path, bytes, clen, &touched);
-    if (content) JS_FreeCString(ctx, content);
-    JS_FreeValue(ctx, hold);
+    size_t clen = d.n;
+    int err = fs_write_file(path, d.p, d.n, &touched);
+    qjs_fs_data_free(ctx, &d);
     if (err && touched) {
         JSValue ex = JS_ThrowTypeError(ctx, "fs.writeFile('%.200s'): %s while copying"
                                        " into it; the file may be incomplete", path,
@@ -819,6 +763,10 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
 }
 
 /* ── fs.readdir(path[, cb]) ─────────────────────────────────────── */
+
+/* A listing of more is refused rather than built: fs.find takes a glob and
+ * a limit. */
+#define FS_READDIR_MAX 5000
 
 static const char *dtype_str(unsigned char d_type) {
     switch (d_type) {
@@ -844,7 +792,6 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
         JS_FreeCString(ctx, path);
         return ret;
     }
-    JS_FreeCString(ctx, path);
 
     JSValue entries = JS_NewArray(ctx);
     struct dirent *ent;
@@ -853,13 +800,23 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
         if (ent->d_name[0] == '.' &&
             (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0')))
             continue;
+        if (idx == FS_READDIR_MAX) {
+            /* not a callback's err: a cap the script must change course for */
+            closedir(d);
+            JS_FreeValue(ctx, entries);
+            JSValue ex = JS_ThrowRangeError(ctx, "fs.readdir('%.200s'): more than %d entries"
+                " — list it in parts with fs.find(path, {maxDepth: 0, glob, limit})", path,
+                FS_READDIR_MAX);
+            JS_FreeCString(ctx, path);
+            return ex;
+        }
         JSValue obj = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, ent->d_name));
         JS_SetPropertyStr(ctx, obj, "type", JS_NewString(ctx, dtype_str(ent->d_type)));
         JS_SetPropertyUint32(ctx, entries, idx++, obj);
     }
     closedir(d);
-
+    JS_FreeCString(ctx, path);
     return fs_return(ctx, cb, entries, 0, NULL, NULL, 0);
 }
 

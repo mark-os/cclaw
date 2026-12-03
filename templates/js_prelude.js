@@ -46,7 +46,7 @@ var API_SPEC = {
         opts: ["lines", "parse", "encoding"],
         aliases: { range: "lines: [from, to]", start: "lines: [from, to]", end: "lines: [from, to]",
                    json: "parse: 'json'", flag: "nothing: fs.readFile only reads" },
-        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. lines:[from, to] returns only those lines (from 1, inclusive; at most 2000 lines and 1 MiB), newlines kept, '' past the end, without holding the rest. parse:'json' returns the parsed value, built from the bytes at about half the heap of JSON.parse. encoding is ignored: text is UTF-8. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
+        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. lines:[from, to] returns only those lines (from 1, inclusive; at most 2000 lines and 1 MiB), newlines kept, '' past the end, without holding the rest. parse:'json' returns the parsed value, built from the bytes at about half the heap of JSON.parse. encoding is ignored: text is UTF-8. It throws on failure (a Node callback(err, result) as the last argument also works)."
     },
     "fs.eachLine": {
         sig: "fs.eachLine(path, fn(line, n), opts?) -> lines seen",
@@ -78,7 +78,37 @@ var API_SPEC = {
     },
     "fs.readdir": {
         sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],
-        doc: "The directory's entries, without . and .."
+        doc: "The directory's entries, without . and .. — at most 5000; a bigger directory throws (fs.find(path, {maxDepth: 0, glob, limit}) lists part of it)."
+    },
+    "fs.rename": {
+        sig: "fs.rename(from, to)", also: ["fs.renameSync"],
+        doc: "Move or rename a file or directory, replacing a file at to. Both paths must be writable. Across filesystems it throws: fs.copyFile, then fs.unlink."
+    },
+    "fs.copyFile": {
+        sig: "fs.copyFile(from, to) -> bytes copied", also: ["fs.copyFileSync"],
+        doc: "Copy a file of up to 64 MiB without reading it into the script; to is replaced whole, as by fs.writeFile, so a copy that fails leaves the old one."
+    },
+    "fs.appendFile": {
+        sig: "fs.appendFile(path, data) -> bytes written", also: ["fs.appendFileSync"],
+        doc: "Add a string (as UTF-8) or bytes to the end of the file, creating it when missing. Written in place: a failure partway leaves what was written so far."
+    },
+    "fs.unlink": {
+        sig: "fs.unlink(path)", also: ["fs.unlinkSync"],
+        doc: "Delete a file (a symlink itself, not what it points at). A directory throws: fs.rmdir removes an empty one."
+    },
+    "fs.mkdir": {
+        sig: "fs.mkdir(path, opts?)", also: ["fs.mkdirSync"],
+        opts: ["recursive"],
+        aliases: { mode: "nothing: the mode comes from the umask", parents: "recursive", p: "recursive" },
+        doc: "Make a directory. recursive:true makes the missing ones on the way too, and an existing directory is not an error."
+    },
+    "fs.rmdir": {
+        sig: "fs.rmdir(path)", also: ["fs.rmdirSync"],
+        doc: "Remove an empty directory. There is no recursive delete: fs.unlink the files in it first."
+    },
+    "fs.exists": {
+        sig: "fs.exists(path) -> true | false", also: ["fs.existsSync"],
+        doc: "Whether the path is there (through symlinks). false too for a path outside what the sandbox lets you read."
     },
     "fs.stat": {
         sig: "fs.stat(path) -> {size, mode, mtime, isDir, isLink}", also: ["fs.statSync"],
@@ -119,13 +149,11 @@ var MISSING = {
     "process.exit": "return a value, or throw, to end the script",
     "process.platform": "",
     "module.exports": "return your value: the last expression of inline code, or return in a file",
-    "fs.existsSync": "call fs.stat(path) in try/catch: it throws when the path does not exist",
-    "fs.exists": "call fs.stat(path) in try/catch: it throws when the path does not exist",
     "fs.glob": "use fs.find(dir, {glob: '*.js'})",
     "fs.globSync": "use fs.find(dir, {glob: '*.js'})",
+    "fs.rm": "fs.unlink(path) for a file, fs.rmdir(path) for an empty directory; there is no recursive delete",
+    "fs.rmSync": "fs.unlink(path) for a file, fs.rmdir(path) for an empty directory; there is no recursive delete",
     "fs.promises": "fs calls are synchronous: fs.readFile(path) returns the text",
-    "fs.appendFile": "fs.writeFile(path, fs.readFile(path) + text)",
-    "fs.appendFileSync": "fs.writeFile(path, fs.readFile(path) + text)",
     "console.info": "use console.log",
     "console.debug": "use console.log",
     "console.dir": "use console.log"
@@ -264,6 +292,7 @@ g.fs.readFile = g.fs.readFileSync = checked("fs.readFile", 1, g.fs.readFile);
 g.fs.eachLine = checked("fs.eachLine", 2, g.fs.eachLine);
 g.fs.find = checked("fs.find", 1, g.fs.find);
 g.fs.grep = checked("fs.grep", 2, g.fs.grep);
+g.fs.mkdir = g.fs.mkdirSync = checked("fs.mkdir", 1, g.fs.mkdir);
 g.fs = guard("fs");
 g.console = guard("console");
 g.HTML = guard("HTML");

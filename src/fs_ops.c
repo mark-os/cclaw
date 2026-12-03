@@ -337,6 +337,31 @@ int fs_write_file(const char *path, const void *data, size_t len, int *touched) 
     return fs_replace_commit(&r, touched);
 }
 
+int fs_copy_fd(int in, const char *dst, size_t cap, int (*stop)(void *u), void *u,
+               size_t *bytes, int *touched) {
+    *bytes = 0;
+    *touched = 0;
+    FsReplace r;
+    int rc = fs_replace_open(&r, dst);
+    if (rc) return rc;
+    char *buf = malloc(FS_LINE_CHUNK);
+    if (!buf) rc = -ENOMEM;
+    while (!rc) {
+        ssize_t n = fs_read_upto(in, buf, FS_LINE_CHUNK);
+        if (n <= 0) { rc = (int)n; break; }
+        if (*bytes + (size_t)n > cap) { rc = FS_ETOOBIG; break; }
+        *bytes += (size_t)n;
+        if ((rc = fs_write_all(r.fd, buf, (size_t)n)) != 0) break;
+        if (stop && (rc = stop(u)) != 0) break;
+    }
+    free(buf);
+    if (rc) {
+        fs_replace_abort(&r);
+        return rc;
+    }
+    return fs_replace_commit(&r, touched);
+}
+
 /* ── Walking a tree ───────────────────────────────────────────────────── */
 
 /* Skipped everywhere (Pi's default ignores). */

@@ -5,6 +5,7 @@
 #include "libregexp.h"
 #include "sandbox.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,13 +19,14 @@
 #define GREP_LIMIT_MAX     1000
 #define WALK_DEPTH_DEFAULT 16
 #define GREP_TEXT_MAX      512
+#define COPY_MAX           (64u << 20)
 
 /* Why a walk stopped, besides fs_ops' own codes and a limit reached (1). */
 #define STOP_TIMEOUT (-0x20000)   /* the call's deadline */
 #define STOP_JS      (-0x20001)   /* a JS exception is pending (out of memory) */
 
-static JSValue throw_fs(JSContext *ctx, const char *fn, const char *path, int code) {
-    return JS_ThrowTypeError(ctx, "%s('%.200s'): %s", fn, path, fs_strerror(code, 0));
+static JSValue throw_fs(JSContext *ctx, const char *fn, const char *path, int code, int write) {
+    return JS_ThrowTypeError(ctx, "%s('%.200s'): %s", fn, path, fs_strerror(code, write));
 }
 
 /* ── Options ───────────────────────────────────────────────────────────
@@ -133,7 +135,7 @@ static JSValue walk_end(JSContext *ctx, int rc, const char *fn, const char *path
     if (rc == STOP_TIMEOUT) return qjs_throw_timeout(ctx, fn);
     if (rc == STOP_JS) return JS_EXCEPTION;
     if (rc == -ENOMEM) return JS_ThrowOutOfMemory(ctx);
-    return throw_fs(ctx, fn, path, rc);
+    return throw_fs(ctx, fn, path, rc, 0);
 }
 
 /* ── fs.find(dir, {glob, type, maxDepth, limit}) ───────────────────── */
@@ -588,8 +590,278 @@ static JSValue js_fs_edit(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return ret;
 }
 
+/* The bytes in an ArrayBuffer itself, or in the window a typed array or a
+ * DataView has on one (its buffer, byteOffset, byteLength). 1 with *p, *n
+ * set, *hold keeping the buffer alive; 0 when v is neither. The window's
+ * numbers come from JS getters a script can redefine, so they are checked
+ * against the real buffer, and a window outside it is -1. */
+static int fs_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n,
+                    JSValue *hold) {
+    size_t size = 0;
+    *hold = JS_UNDEFINED;
+    uint8_t *d = JS_GetArrayBuffer(ctx, &size, v);
+    if (d || !JS_HasException(ctx)) {
+        *p = d; *n = size; *hold = JS_DupValue(ctx, v);
+        return 1;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JSValue buf = JS_GetPropertyStr(ctx, v, "buffer");
+    d = JS_GetArrayBuffer(ctx, &size, buf);
+    if (!d && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, buf);
+        return 0;
+    }
+    JSValue o = JS_GetPropertyStr(ctx, v, "byteOffset");
+    JSValue l = JS_GetPropertyStr(ctx, v, "byteLength");
+    int64_t off = -1, len = -1;
+    if (JS_ToInt64(ctx, &off, o) != 0 || JS_ToInt64(ctx, &len, l) != 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, o);
+    JS_FreeValue(ctx, l);
+    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > size) {
+        JS_FreeValue(ctx, buf);
+        return -1;
+    }
+    *p = d ? d + off : d; *n = (size_t)len; *hold = buf;
+    return 1;
+}
+
+int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path, QjsFsData *d) {
+    *d = (QjsFsData){ .hold = JS_UNDEFINED };
+    int kind = JS_IsObject(v) ? fs_bytes(ctx, v, &d->p, &d->n, &d->hold) : 0;
+    const char *refuse = kind < 0 ? "its byteOffset/byteLength lie outside its buffer"
+        : kind == 0 && JS_IsObject(v) ? "content is an object — pass a string "
+              "(JSON.stringify(obj) for data) or a Uint8Array/ArrayBuffer for bytes"
+        : JS_IsUndefined(v) || JS_IsNull(v) ? "content is null or undefined"
+        : NULL;
+    if (refuse) {
+        JS_ThrowTypeError(ctx, "%s('%.200s'): %s", fn, path, refuse);
+        return -1;
+    }
+    if (kind == 0) {
+        d->str = JS_ToCStringLen(ctx, &d->n, v);
+        if (!d->str) {
+            if (!JS_HasException(ctx)) JS_ThrowTypeError(ctx, "%s: content must be a string", fn);
+            return -1;
+        }
+        d->p = (const uint8_t *)d->str;
+    }
+    return 0;
+}
+
+void qjs_fs_data_free(JSContext *ctx, QjsFsData *d) {
+    if (d->str) JS_FreeCString(ctx, d->str);
+    JS_FreeValue(ctx, d->hold);
+    d->str = NULL;
+    d->hold = JS_UNDEFINED;
+}
+
+/* ── Rearranging files: rename, copyFile, unlink, mkdir, rmdir, appendFile,
+ * exists. Each path a call writes passes the write check first, so a
+ * refusal says nothing of what exists there; none takes a callback. */
+
+/* The path argument at argv[i]: a string, required. NULL with a TypeError
+ * thrown. Free with JS_FreeCString. */
+static const char *arg_req_path(JSContext *ctx, int argc, JSValueConst *argv, int i,
+                                const char *usage) {
+    if (argc > i && JS_IsString(argv[i])) return JS_ToCString(ctx, argv[i]);
+    JS_ThrowTypeError(ctx, "%s: the path is a string", usage);
+    return NULL;
+}
+
+static JSValue throw_fs2(JSContext *ctx, const char *fn, const char *a, const char *b, int code,
+                         int write) {
+    return JS_ThrowTypeError(ctx, "%s('%.200s', '%.200s'): %s", fn, a, b, fs_strerror(code, write));
+}
+
+static JSValue js_fs_rename(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 2, "fs.rename", "undefined", &none)) return JS_EXCEPTION;
+    const char *a = arg_req_path(ctx, argc, argv, 0, "fs.rename(from, to)"), *b = NULL;
+    if (!a || !(b = arg_req_path(ctx, argc, argv, 1, "fs.rename(from, to)"))) {
+        JS_FreeCString(ctx, a);
+        return JS_EXCEPTION;
+    }
+    int rc = sandbox_path_check(a, 1) != 0 || sandbox_path_check(b, 1) != 0 ? FS_EDENIED
+           : rename(a, b) != 0 ? -errno : 0;
+    JSValue ret = JS_UNDEFINED;
+    if (rc == -EXDEV)
+        ret = JS_ThrowTypeError(ctx, "fs.rename('%.200s', '%.200s'): they are on different"
+                                " filesystems, which a rename cannot cross — fs.copyFile, then"
+                                " fs.unlink", a, b);
+    else if (rc)
+        ret = throw_fs2(ctx, "fs.rename", a, b, rc, 1);
+    JS_FreeCString(ctx, a);
+    JS_FreeCString(ctx, b);
+    return ret;
+}
+
+static int copy_stop(void *u) {
+    return qjs_past_deadline((JSContext *)u) ? STOP_TIMEOUT : 0;
+}
+
+static JSValue js_fs_copyFile(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 2, "fs.copyFile", "the bytes copied", &none)) return JS_EXCEPTION;
+    const char *a = arg_req_path(ctx, argc, argv, 0, "fs.copyFile(from, to)"), *b = NULL;
+    if (!a || !(b = arg_req_path(ctx, argc, argv, 1, "fs.copyFile(from, to)"))) {
+        JS_FreeCString(ctx, a);
+        return JS_EXCEPTION;
+    }
+    struct stat st;
+    size_t bytes = 0;
+    int touched = 0, in = fs_open_read(a, &st);
+    int rc = in < 0 ? in : fs_copy_fd(in, b, COPY_MAX, copy_stop, ctx, &bytes, &touched);
+    if (in >= 0) close(in);
+    JSValue ret;
+    if (rc == 0)
+        ret = JS_NewFloat64(ctx, (double)bytes);
+    else if (rc == STOP_TIMEOUT)
+        ret = qjs_throw_timeout(ctx, "fs.copyFile");
+    else if (rc == FS_ETOOBIG)
+        ret = JS_ThrowRangeError(ctx, "fs.copyFile('%.200s', '%.200s'): over the %u MiB a copy"
+                                 " takes; nothing was written", a, b, COPY_MAX >> 20);
+    else if (touched)
+        ret = JS_ThrowTypeError(ctx, "fs.copyFile('%.200s', '%.200s'): %s while copying into"
+                                " it; the file may be incomplete", a, b, fs_strerror(rc, 1));
+    else
+        ret = throw_fs2(ctx, "fs.copyFile", a, b, rc, in >= 0);
+    JS_FreeCString(ctx, a);
+    JS_FreeCString(ctx, b);
+    return ret;
+}
+
+static JSValue js_fs_unlink(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 1, "fs.unlink", "undefined", &none)) return JS_EXCEPTION;
+    const char *p = arg_req_path(ctx, argc, argv, 0, "fs.unlink(path)");
+    if (!p) return JS_EXCEPTION;
+    struct stat st;
+    int rc = sandbox_path_check(p, 1) != 0 ? FS_EDENIED : lstat(p, &st) != 0 ? -errno
+           : S_ISDIR(st.st_mode) ? -EISDIR : unlink(p) != 0 ? -errno : 0;
+    JSValue ret = JS_UNDEFINED;
+    if (rc == -EISDIR)
+        ret = JS_ThrowTypeError(ctx, "fs.unlink('%.200s'): a directory — fs.rmdir removes an"
+                                " empty one", p);
+    else if (rc)
+        ret = throw_fs(ctx, "fs.unlink", p, rc, 1);
+    JS_FreeCString(ctx, p);
+    return ret;
+}
+
+/* mkdir, and with `recursive` each missing directory on the way, every one
+ * write-checked before it is made; one that is already a directory is
+ * passed. 0, or a negative code. */
+static int make_dirs(const char *path, int recursive) {
+    if (sandbox_path_check(path, 1) != 0) return FS_EDENIED;
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s", path) >= (int)sizeof(p)) return -ENAMETOOLONG;
+    struct stat st;
+    for (char *s = recursive ? p + 1 : p + strlen(p); ; s++) {
+        if (*s != '/' && *s != '\0') continue;
+        char c = *s;
+        *s = '\0';
+        int last = c == '\0' || s[1] == '\0';
+        if (p[0] && !last && stat(p, &st) == 0 && !S_ISDIR(st.st_mode)) return -ENOTDIR;
+        if (p[0] && (stat(p, &st) != 0 || !S_ISDIR(st.st_mode) || (last && !recursive))) {
+            if (sandbox_path_check(p, 1) != 0) return FS_EDENIED;
+            if (mkdir(p, 0777) != 0 && !(recursive && errno == EEXIST &&
+                                         stat(p, &st) == 0 && S_ISDIR(st.st_mode)))
+                return -errno;
+        }
+        *s = c;
+        if (last) return 0;
+    }
+}
+
+static JSValue js_fs_mkdir(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst opts;
+    if (arg_opts(ctx, argc, argv, 1, "fs.mkdir", "undefined", &opts)) return JS_EXCEPTION;
+    int recursive = 0;
+    if (opt_bool(ctx, opts, "fs.mkdir", "recursive", &recursive)) return JS_EXCEPTION;
+    const char *p = arg_req_path(ctx, argc, argv, 0, "fs.mkdir(path, {recursive})");
+    if (!p) return JS_EXCEPTION;
+    int rc = make_dirs(p, recursive);
+    JSValue ret = rc ? throw_fs(ctx, "fs.mkdir", p, rc, 1) : JS_UNDEFINED;
+    JS_FreeCString(ctx, p);
+    return ret;
+}
+
+static JSValue js_fs_rmdir(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 1, "fs.rmdir", "undefined", &none)) return JS_EXCEPTION;
+    const char *p = arg_req_path(ctx, argc, argv, 0, "fs.rmdir(path)");
+    if (!p) return JS_EXCEPTION;
+    int rc = sandbox_path_check(p, 1) != 0 ? FS_EDENIED : rmdir(p) != 0 ? -errno : 0;
+    JSValue ret = JS_UNDEFINED;
+    if (rc == -ENOTEMPTY || rc == -EEXIST)
+        ret = JS_ThrowTypeError(ctx, "fs.rmdir('%.200s'): not empty — it removes only an empty"
+                                " directory: fs.unlink what is in it first", p);
+    else if (rc)
+        ret = throw_fs(ctx, "fs.rmdir", p, rc, 1);
+    JS_FreeCString(ctx, p);
+    return ret;
+}
+
+/* Appends in place (O_APPEND): unlike writeFile, a write cut off partway
+ * leaves what it wrote so far. */
+static JSValue js_fs_appendFile(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 2, "fs.appendFile", "the bytes written", &none)) return JS_EXCEPTION;
+    const char *p = arg_req_path(ctx, argc, argv, 0, "fs.appendFile(path, data)");
+    if (!p) return JS_EXCEPTION;
+    QjsFsData d;
+    if (qjs_fs_data(ctx, argc > 1 ? argv[1] : JS_UNDEFINED, "fs.appendFile", p, &d) != 0) {
+        JS_FreeCString(ctx, p);
+        return JS_EXCEPTION;
+    }
+    int fd = fs_open_write(p, O_CREAT | O_APPEND, 0666);
+    int rc = fd < 0 ? fd : fs_write_all(fd, d.p, d.n);
+    if (fd >= 0 && close(fd) != 0 && !rc) rc = -errno;
+    JSValue ret = rc ? throw_fs(ctx, "fs.appendFile", p, rc, 1) : JS_NewFloat64(ctx, (double)d.n);
+    qjs_fs_data_free(ctx, &d);
+    JS_FreeCString(ctx, p);
+    return ret;
+}
+
+/* false for a path the sandbox refuses as well as for one that is not
+ * there: which of the two is not said. Follows symlinks, as stat does. */
+static JSValue js_fs_exists(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 1, "fs.exists", "true or false", &none)) return JS_EXCEPTION;
+    const char *p = arg_req_path(ctx, argc, argv, 0, "fs.exists(path)");
+    if (!p) return JS_EXCEPTION;
+    struct stat st;
+    int yes = sandbox_path_check(p, 0) == 0 && stat(p, &st) == 0;
+    JS_FreeCString(ctx, p);
+    return JS_NewBool(ctx, yes);
+}
+
 void qjs_fs_register(JSContext *ctx, JSValueConst fs) {
     JS_SetPropertyStr(ctx, fs, "edit", JS_NewCFunction(ctx, js_fs_edit, "edit", 3));
     JS_SetPropertyStr(ctx, fs, "find", JS_NewCFunction(ctx, js_fs_find, "find", 2));
     JS_SetPropertyStr(ctx, fs, "grep", JS_NewCFunction(ctx, js_fs_grep, "grep", 3));
+    static const struct { const char *name, *sync; JSCFunction *fn; int len; } verbs[] = {
+        { "rename", "renameSync", js_fs_rename, 2 },
+        { "copyFile", "copyFileSync", js_fs_copyFile, 2 },
+        { "unlink", "unlinkSync", js_fs_unlink, 1 },
+        { "mkdir", "mkdirSync", js_fs_mkdir, 2 },
+        { "rmdir", "rmdirSync", js_fs_rmdir, 1 },
+        { "appendFile", "appendFileSync", js_fs_appendFile, 2 },
+        { "exists", "existsSync", js_fs_exists, 1 },
+    };
+    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        JS_SetPropertyStr(ctx, fs, verbs[i].name,
+                          JS_NewCFunction(ctx, verbs[i].fn, verbs[i].name, verbs[i].len));
+        JS_SetPropertyStr(ctx, fs, verbs[i].sync,
+                          JS_NewCFunction(ctx, verbs[i].fn, verbs[i].sync, verbs[i].len));
+    }
 }

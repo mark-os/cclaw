@@ -358,7 +358,7 @@ static void test_console_capture(void) {
 
 /* A wrong guess fails loud at the caller's line, naming the right call:
  * missing Node/browser globals, a member a namespace lacks, an option a call
- * does not take. Before templates/js_prelude.js, fs.exists failed as "not a
+ * does not take. Before templates/js_prelude.js, fs.exists (then missing) failed as "not a
  * function" and an unknown option ({data:...}, {maxTokens:...}) was silently
  * ignored. want == NULL rows are correct calls that must not be refused: an
  * option C reads that the table forgot would break working scripts. Port 1
@@ -376,7 +376,7 @@ static void test_prelude_traps(void) {
         { "fetch('http://x/')", "http_request" },
         { "Buffer.from('x')", "Buffer" },
         { "setTimeout(function(){}, 1)", "event loop" },
-        { "fs.exists('x')", "fs.stat" },
+        { "fs.rm('x')", "fs.unlink" },
         { "fs.readfile('x')", "fs.readFile" },
         { "XML.stringify({})", "parse" },
         { "http_request('http://127.0.0.1:1/', {data: 'x'})", "body" },

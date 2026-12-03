@@ -197,8 +197,10 @@ an unknown option throws an error that names the right one.
   JSON); an empty body is `null`; a body cut at 2 MB, or one that is not
   JSON, throws with the URL (and the status, when it is not 2xx). It cannot
   be combined with `save_to` or `markdownify`.
-- `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` / `fs.edit` — workspace-scoped file access. `fs.readFile`
+- `fs.readFile` / `fs.writeFile` / `fs.appendFile` / `fs.readdir` / `fs.stat` /
+  `fs.lstat` / `fs.exists` / `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` /
+  `fs.edit` / `fs.rename` / `fs.copyFile` / `fs.unlink` / `fs.mkdir` /
+  `fs.rmdir` — workspace-scoped file access. `fs.readFile`
   returns a whole file of up to 2 MiB (a quarter of the heap when that is
   less) and throws for a bigger one, a directory or a FIFO. A bigger file
   reads in parts: `fs.readFile(path, {lines: [from, to]})` returns those
@@ -243,6 +245,18 @@ an unknown option throws an error that names the right one.
   fixes it — edits may not overlap, at most 32 go in one call and the file
   may be up to 1 MiB. A refused edit changes nothing, and the file is
   replaced whole like `fs.writeFile`.
+  To rearrange files: `fs.rename(from, to)` moves a file or directory
+  (across filesystems it throws: copy, then unlink); `fs.copyFile(from, to)`
+  copies up to 64 MiB without reading it into your script and replaces `to`
+  whole; `fs.appendFile(path, data)` adds a string or bytes to the end,
+  creating the file; `fs.unlink(path)` deletes a file (a directory throws);
+  `fs.mkdir(path, {recursive: true})` makes the directories on the way too;
+  `fs.rmdir(path)` removes an empty directory — there is no recursive
+  delete. `fs.exists(path)` is `true` or `false` (false too for a path you
+  may not read). Every path one of these writes must be one you may write.
+  `fs.readdir` lists at most 5000 entries and throws for a bigger directory
+  (`fs.find` with a glob and a limit lists part of it). Each of these has a
+  `…Sync` name too; none takes a callback.
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images, extra, full}])` — a
   completion from your own model routing list, returned as a string
   (`full: true` returns `{text, model, id, status, body}`; `extra` is merged

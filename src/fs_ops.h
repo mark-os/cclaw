@@ -137,6 +137,14 @@ void fs_replace_abort(FsReplace *r);
 /* fs_replace_open + write all of data + fs_replace_commit. */
 int fs_write_file(const char *path, const void *data, size_t len, int *touched);
 
+/* Copy the rest of an open file into `dst`, replacing it whole (FsReplace):
+ * a copy that fails or is stopped leaves dst as it was. More than cap bytes
+ * is FS_ETOOBIG. stop(u) is polled per FS_LINE_CHUNK copied (a deadline);
+ * nonzero ends the copy and is returned. *bytes is the size copied;
+ * *touched as for fs_replace_commit. 0, or a negative code. */
+int fs_copy_fd(int in, const char *dst, size_t cap, int (*stop)(void *u), void *u,
+               size_t *bytes, int *touched);
+
 /* ── Walking a tree: file_find, file_grep, fs.find, fs.grep ──────────── */
 
 #define FS_WALK_MAX_DEPTH 32   /* the deepest any walk goes below its root */

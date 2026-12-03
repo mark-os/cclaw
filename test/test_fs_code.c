@@ -69,6 +69,9 @@ static void setup(void) {
     snprintf(p, sizeof(p), "%s/in_dir", ws);       assert(mkdir(p, 0755) == 0);
     snprintf(p, sizeof(p), "%s/in_dir/inner.txt", ws); put(p, "SECRET? no: inside\n");
     snprintf(p, sizeof(p), "%s/in_link", ws);      assert(symlink("in_dir", p) == 0);
+    /* for the write verbs: a link to a file outside that does not exist */
+    snprintf(cmd, sizeof(cmd), "%s/new.txt", outside);
+    snprintf(p, sizeof(p), "%s/dangle", ws);       assert(symlink(cmd, p) == 0);
 }
 
 /* Temporaries left anywhere a write could have put one. */
@@ -205,6 +208,64 @@ static void edit_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* The verbs that rearrange files work inside (a directory made, filled,
+ * renamed, copied, emptied and removed; a copy into the file granted alone)
+ * and refuse, leaving the outside as it was, every one aimed outside the
+ * roots, and a write through a link to a file outside that does not exist
+ * (which would create it). exists says false outside. None of these verbs
+ * existed on fd5f21b. */
+static void verb_rows(const char *row, FilesEnforcer fe) {
+    char code[2400];
+    snprintf(code, sizeof(code),
+        "function m(f){try{var r=f();return r===undefined?'ok':String(r)}catch(e){return e.message}}"
+        "[m(()=>{fs.mkdir('mv/a',{recursive:true});fs.appendFile('mv/a/x','1');"
+        "fs.rename('mv/a/x','mv/a/y');fs.copyFile('mv/a/y','mv/z');fs.unlink('mv/a/y');"
+        "fs.rmdir('mv/a');fs.unlink('mv/z');fs.rmdir('mv')}), m(()=>fs.copyFile('target.txt','%s')),"
+        " m(()=>fs.rename('target.txt','%s/moved.txt')), m(()=>fs.copyFile('target.txt','%s/copy.txt')),"
+        " m(()=>fs.unlink('%s/secret.txt')), m(()=>fs.mkdir('%s/d',{recursive:true})),"
+        " m(()=>fs.rmdir('%s')), m(()=>fs.appendFile('%s/secret.txt','X')),"
+        " m(()=>fs.exists('%s/secret.txt')), m(()=>fs.appendFile('dangle','X')),"
+        " m(()=>fs.copyFile('target.txt','dangle'))].join('|')",
+        alone, outside, outside, outside, outside, outside, outside, outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char target[320], newf[320];
+    snprintf(target, sizeof(target), "%s/target.txt", ws);
+    snprintf(newf, sizeof(newf), "%s/new.txt", outside);
+    char before[128];
+    snprintf(before, sizeof(before), "%s", slurp(target));
+    char *r = run_tool_req_full(&req, NULL, &status);
+    const char *refused = "outside what this sandbox lets you write";
+    char want[2400];
+    snprintf(want, sizeof(want), "ok|%zu|fs.rename('target.txt', '%s/moved.txt'): %s|"
+             "fs.copyFile('target.txt', '%s/copy.txt'): %s|fs.unlink('%s/secret.txt'): %s|"
+             "fs.mkdir('%s/d'): %s|fs.rmdir('%s'): %s|fs.appendFile('%s/secret.txt'): %s|false|"
+             "fs.appendFile('dangle'): ", strlen(before), outside, refused, outside, refused,
+             outside, refused, outside, refused, outside, refused, outside, refused);
+    char sub[320];
+    snprintf(sub, sizeof(sub), "%s/d", outside);
+    /* In the mount namespace a path outside the roots is on the sandbox's
+     * own root: mkdir -p there succeeds and never reaches the host, so only
+     * the host is checked. */
+    size_t cmp = fe == FE_MOUNTNS ? (size_t)(strchr(strchr(want, '|') + 1, '|') - want)
+                                  : strlen(want);
+    int ok = r && status == 0 && strncmp(r, want, cmp) == 0 &&
+             strstr(r, "|fs.appendFile('dangle'): ") &&
+             strstr(r, "|fs.copyFile('target.txt', 'dangle'): ") &&
+             strcmp(slurp(alone), before) == 0 && strcmp(slurp(target), before) == 0 &&
+             access(newf, F_OK) != 0 && access(sub, F_OK) != 0 && !leftovers();
+    char secret[320];
+    snprintf(secret, sizeof(secret), "%s/secret.txt", outside);
+    ok = ok && strcmp(slurp(secret), "SECRET\n") == 0;
+    if (!ok) printf("    js verbs (%s): status=%d %s\n    want %s...\n", row, status,
+                    r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -297,6 +358,7 @@ int main(void) {
     file_rows("basic", FE_CODE);
     walk_rows("basic", FE_CODE);
     edit_rows("basic", FE_CODE);
+    verb_rows("basic", FE_CODE);
     broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=
@@ -309,6 +371,7 @@ int main(void) {
         file_rows("basic", FE_LANDLOCK);
         walk_rows("basic", FE_LANDLOCK);
         edit_rows("basic", FE_LANDLOCK);
+        verb_rows("basic", FE_LANDLOCK);
     }
 
     if (!(host & SANDBOX_CAP_MOUNTNS)) {
@@ -320,6 +383,7 @@ int main(void) {
         file_rows("standard", FE_MOUNTNS);
         walk_rows("standard", FE_MOUNTNS);
         edit_rows("standard", FE_MOUNTNS);
+        verb_rows("standard", FE_MOUNTNS);
     }
 
     char cmd[128];

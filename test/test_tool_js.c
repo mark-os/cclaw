@@ -125,6 +125,12 @@ static void test_deadline(void) {
          * the last call before it; a loop that calls anything is exact. */
         { "var n = 0;\nwhile(true){ Math.abs(n++) }", 2, 1,
           "timed out after 2s", "line 2", ": while(true){ Math.abs(n++) }" },
+        /* A deadline that ran out at the loop's jump named the line before
+         * the loop; the row above passed or failed on the parity of the
+         * calls made before it (the prelude's included). QuickJS patch:
+         * jumps save their pc when they poll. */
+        { "Math.abs(0);\nvar n = 0;\nwhile(true){ n++ }", 2, 1,
+          "timed out after 2s", "line 3", ": while(true){ n++ }" },
         { "console.log('a');\nPromise.resolve().then(()=>{while(true){}})", 2, 1,
           "a\n", "timed out after 2s", "" },
         { "1 + 1", 2, 0, "2", "", "" },

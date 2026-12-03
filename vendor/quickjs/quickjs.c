@@ -7896,6 +7896,17 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+/* CClaw patch: an interrupt at a jump builds its backtrace at once, from
+   the frame's saved pc, which a jump never updates. So a deadline that ran
+   out at a loop's jump named the last position anything else had saved
+   (often the line before the loop), and one that ran out at the loop's call
+   named the loop: which one depended only on the interrupt counter's parity.
+   The jumps poll before jumping, with pc still inside the jump itself, and
+   save it when the counter has run out. */
+#define js_poll_interrupts_at(ctx, sf, pc)                              \
+    (unlikely(--(ctx)->interrupt_counter <= 0) ?                        \
+     ((sf)->cur_pc = (pc), __js_poll_interrupts(ctx)) : 0)
+
 static void JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj)
 {
     JSObject *p;
@@ -18833,20 +18844,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
+            if (js_poll_interrupts_at(ctx, sf, pc))
                 goto exception;
+            pc += (int32_t)get_u32(pc);
             BREAK;
 #if SHORT_OPCODES
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
+            if (js_poll_interrupts_at(ctx, sf, pc))
                 goto exception;
+            pc += (int16_t)get_u16(pc);
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
-            if (unlikely(js_poll_interrupts(ctx)))
+            if (js_poll_interrupts_at(ctx, sf, pc))
                 goto exception;
+            pc += (int8_t)pc[0];
             BREAK;
 #endif
         CASE(OP_if_true):
@@ -18862,11 +18873,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (js_poll_interrupts_at(ctx, sf, pc))
+                    goto exception;
                 if (res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_if_false):
@@ -18883,11 +18894,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (js_poll_interrupts_at(ctx, sf, pc))
+                    goto exception;
                 if (!res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
 #if SHORT_OPCODES
@@ -18904,11 +18915,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (js_poll_interrupts_at(ctx, sf, pc))
+                    goto exception;
                 if (res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_if_false8):
@@ -18924,11 +18935,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     res = JS_ToBoolFree(ctx, op1);
                 }
                 sp--;
+                if (js_poll_interrupts_at(ctx, sf, pc))
+                    goto exception;
                 if (!res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
 #endif

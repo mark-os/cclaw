@@ -328,8 +328,19 @@ deny:
     return -1;
 }
 
+/* Of /dev, only the nodes every program expects, read-write, under the path
+ * check and Landlock alike: never /dev/shm, which holds other programs'
+ * shared memory. The mount namespace builds a private /dev of its own. */
+static const char *const DEV_NODES[] = { "/dev/null", "/dev/zero", "/dev/full",
+    "/dev/random", "/dev/urandom", "/dev/tty", NULL };
+
+static int is_dev_node(const char *p) {
+    for (int i = 0; DEV_NODES[i]; i++) if (strcmp(p, DEV_NODES[i]) == 0) return 1;
+    return 0;
+}
+
 static int confine_arm(const SandboxConfig *cfg, const char *ws) {
-    size_t n = cfg->extra_mount_count + 10;
+    size_t n = cfg->extra_mount_count + 24;
     SandboxMountReq *req = calloc(n, sizeof(*req));
     g_conf.roots = calloc(n, sizeof(*g_conf.roots));
     if (!req || !g_conf.roots) { free(req); return -1; }
@@ -337,7 +348,9 @@ static int confine_arm(const SandboxConfig *cfg, const char *ws) {
     if (ws && ws[0]) req[k++] = (SandboxMountReq){ ws, 0 };
     if (cfg->tmp_dir && cfg->tmp_dir[0]) req[k++] = (SandboxMountReq){ cfg->tmp_dir, 0 };
     for (int i = 0; SANDBOX_SYS_DIRS[i]; i++)
-        req[k++] = (SandboxMountReq){ SANDBOX_SYS_DIRS[i], 1 };
+        if (strcmp(SANDBOX_SYS_DIRS[i], "/dev") != 0)
+            req[k++] = (SandboxMountReq){ SANDBOX_SYS_DIRS[i], 1 };
+    for (int i = 0; DEV_NODES[i]; i++) req[k++] = (SandboxMountReq){ DEV_NODES[i], 0 };
     for (size_t i = 0; i < cfg->extra_mount_count; i++) req[k++] = cfg->extra_mounts[i];
     g_conf.n = sandbox_plan_mounts(req, k, g_conf.roots);
     free(req);
@@ -366,23 +379,23 @@ static int confine_arm(const SandboxConfig *cfg, const char *ws) {
     return 0;
 }
 
-/* FE_LANDLOCK: the same roots, as kernel rules. /dev is not one: only the
- * nodes every program expects, read-write (never /dev/shm). /proc is
+/* FE_LANDLOCK: the same roots, as kernel rules, the device nodes with the
+ * device rights (read, write, truncate, ioctl; not execute). /proc is
  * readable: tools need /proc/self, and Landlock's ptrace scoping refuses
  * other processes' sensitive files (environ, fd, mem) there. The key and the
  * DB are in no rule, so they cannot be opened. */
 static int confine_landlock(void) {
-    static const char *const extra[] = { "/dev/null", "/dev/zero", "/dev/full",
-        "/dev/random", "/dev/urandom", "/dev/tty", "/proc", NULL };
-    SandboxMount *r = calloc(g_conf.n + 7, sizeof(*r));
+    SandboxMount *r = calloc(g_conf.n + 8, sizeof(*r));
     if (!r) return -1;
     size_t k = 0;
     for (size_t i = 0; i < g_conf.n; i++)
-        if (strcmp(g_conf.roots[i].path, "/dev") != 0) r[k++] = g_conf.roots[i];
-    for (int i = 0; extra[i]; i++, k++) {
-        snprintf(r[k].path, sizeof(r[k].path), "%s", extra[i]);
-        r[k].ro = extra[i][1] == 'p' ? SANDBOX_LL_RO : SANDBOX_LL_DEV;
+        if (!is_dev_node(g_conf.roots[i].path)) r[k++] = g_conf.roots[i];
+    for (int i = 0; DEV_NODES[i]; i++, k++) {
+        snprintf(r[k].path, sizeof(r[k].path), "%s", DEV_NODES[i]);
+        r[k].ro = SANDBOX_LL_DEV;
     }
+    snprintf(r[k].path, sizeof(r[k].path), "/proc");
+    r[k++].ro = SANDBOX_LL_RO;
     int rc = sandbox_landlock(r, k);
     free(r);
     return rc;

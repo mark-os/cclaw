@@ -254,9 +254,9 @@ is present, and the child refuses to run without it.
   shadow it read-only.
 
 For file and js, the path check runs first and Landlock closes its
-symlink-swap race. One difference is visible: the path check allows the
-system directories, `/dev` included, so under `FE_CODE` a file in the host's
-`/dev/shm` is readable; Landlock refuses it.
+symlink-swap race. Both take the same device nodes from `/dev` (the table
+above) and nothing else of it, so a file in the host's `/dev/shm` is refused
+under either.
 
 ## files `confined` without a namespace or Landlock: the path check
 
@@ -265,7 +265,8 @@ the file tools, js `fs.*`, `http_request`'s `save_to`, `LLM()`'s `images`, a
 js `filename`, and every file js `sqlite()` opens (through a VFS of its own,
 [js-sqlite.md](js-sqlite.md)). It allows what the mount namespace would bind: workspace and
 scratch rw, grants with their ro/rw (the deepest matching grant decides), the
-system dirs read-only. The path is resolved first — `realpath` of the deepest
+system dirs read-only except `/dev`, of which only the device nodes Landlock
+grants are allowed (read-write; never `/dev/shm`). The path is resolved first — `realpath` of the deepest
 existing ancestor, plus the part not yet created, where a `..` is refused — so
 a symlink in the workspace cannot point out. `.cclaw_key` and `cclaw.db*` are
 refused by resolved path and by inode (a hard link has no other name).

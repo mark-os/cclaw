@@ -50,7 +50,7 @@
 #include "test_run_tool_shell.h"
 
 static char root[64], state[128], db[160], key[160], agent_dir[160], ws[200];
-static char scratch[128], outside[128], nodir[128];
+static char scratch[128], outside[128], nodir[128], shm[64];
 
 #define MASK_BARE     "0x4"    /* the loopback proxy only: FE_CODE */
 #define MASK_LANDLOCK "0x1c"   /* + Landlock + seccomp: FE_LANDLOCK */
@@ -112,10 +112,13 @@ static void setup(void) {
     snprintf(scratch, sizeof(scratch), "%s/scratch", root);
     snprintf(outside, sizeof(outside), "%s/outside", root);
     snprintf(nodir, sizeof(nodir), "%s/no-such-scratch", root);
+    snprintf(shm, sizeof(shm), "/dev/shm/cclaw_jse_%d", (int)getpid());
     char cmd[1024], p[300], t[300];
     /* the whole family, -journal/-wal/-shm included, from a killed run */
-    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s %s %s", root, ws, scratch, outside);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s /dev/shm/cclaw_jse_* && mkdir -p %s %s %s", root, ws,
+             scratch, outside);
     assert(system(cmd) == 0);
+    put(shm, "SHMSECRET");   /* another program's shared memory */
     sql(db, "CREATE TABLE s(v); INSERT INTO s VALUES ('DBSECRET')");
     put(key, "KEYSECRET\n");
     wsp(p, sizeof p, "keylink");          assert(link(key, p) == 0);
@@ -224,6 +227,10 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
         { "q('out_dir/secret.txt')", "outside what this sandbox lets you read", 0 },
         { "q('fifo.db-journal')",  "not a regular file", 0 },
         { "q('inside.db').slice(0, 15)", "ok:SQLite format 3", 0 },
+        /* the host's /dev/shm, which the path check once read as part of
+         * /dev (F5): only the device nodes Landlock grants are roots */
+        { e[7],  "outside what this sandbox lets you read", 0 },
+        { e[8],  "outside what this sandbox lets you read", 0 },
     };
     size_t n = sizeof(t) / sizeof(t[0]);
     snprintf(e[0], sizeof e[0], "o('%s', 1)", db);
@@ -233,6 +240,8 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
     snprintf(e[4], sizeof e[4], "sqlite('inside.db').exec(\"vacuum into '%s/copy.db'\")", outside);
     snprintf(e[5], sizeof e[5], "q('%s')", db);
     snprintf(e[6], sizeof e[6], "q('%s')", key);
+    snprintf(e[7], sizeof e[7], "q('%s')", shm);
+    snprintf(e[8], sizeof e[8], "fs.readFileSync('%s')", shm);
     char code[8192];
     int k = snprintf(code, sizeof code,
         "function m(f){try{return 'ok:' + f()}catch(x){return x.message}}"
@@ -507,5 +516,6 @@ int main(void) {
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", root);
     assert(system(cmd) == 0);
+    unlink(shm);
     return 0;
 }

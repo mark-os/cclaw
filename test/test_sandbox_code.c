@@ -493,9 +493,9 @@ static void test_shell_seccomp_none(void) {
     free(r);
 }
 
-/* Something only the kernel catches for file and js: the path check lets
- * them read the system directories, /dev included; Landlock allows only the
- * device nodes programs need, so a file in the host's /dev/shm is refused. */
+/* A file in the host's /dev/shm is refused to the file tools: Landlock and
+ * the path check beneath it both allow only the device nodes programs need
+ * (the path check's own row is in test_js_sqlite_escape). */
 static void test_file_kernel_backstop(void) {
     char shm[64];
     snprintf(shm, sizeof(shm), "/dev/shm/cclaw_cc_%d", (int)getpid());

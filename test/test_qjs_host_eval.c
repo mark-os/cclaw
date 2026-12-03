@@ -377,6 +377,7 @@ static void test_prelude_traps(void) {
         { "Buffer.from('x')", "Buffer" },
         { "setTimeout(function(){}, 1)", "event loop" },
         { "fs.rm('x')", "fs.unlink" },
+        { "fs.edit('x', 'a', 'b')", "file_edit" },
         { "fs.readfile('x')", "fs.readFile" },
         { "XML.stringify({})", "parse" },
         { "http_request('http://127.0.0.1:1/', {data: 'x'})", "body" },

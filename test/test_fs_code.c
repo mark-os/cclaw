@@ -177,37 +177,6 @@ static void walk_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
-/* fs.edit writes the file granted alone (copied in: its directory takes no
- * temporary) and refuses, without touching it, the file outside reached by
- * name or through a link, and a FIFO. fs.edit did not exist on e425e44. */
-static void edit_rows(const char *row, FilesEnforcer fe) {
-    put(alone, "OLD");
-    char code[1024], secret[200];
-    snprintf(secret, sizeof(secret), "%s/secret.txt", outside);
-    snprintf(code, sizeof(code),
-        "function m(f){try{return JSON.stringify(f())}catch(e){return e.message}}"
-        "[m(()=>fs.edit('%s','OLD','EDITED')), m(()=>fs.edit('out_file','SECRET','X')),"
-        " m(()=>fs.edit('%s','SECRET','X')), m(()=>fs.edit('fifo','a','b'))].join('|')",
-        alone, secret);
-    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
-    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
-    req.params = &a;
-    req.param_count = 1;
-    int status = -1;
-    char *r = run_tool_req_full(&req, NULL, &status);
-    const char *refused = fe == FE_MOUNTNS ? "No such file or directory"
-                                           : "outside what this sandbox lets you write";
-    char want[640];
-    snprintf(want, sizeof(want), "{\"edits\":1,\"bytes\":6}|fs.edit('out_file'): %s|"
-             "fs.edit('%s'): %s|fs.edit('fifo'): not a regular file (a FIFO, socket or device)",
-             refused, secret, refused);
-    int ok = r && status == 0 && strcmp(r, want) == 0 && strcmp(slurp(alone), "EDITED") == 0 &&
-             strcmp(slurp(secret), "SECRET\n") == 0 && !leftovers();
-    if (!ok) printf("    js edit (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
-    assert(ok);
-    free(r);
-}
-
 /* The verbs that rearrange files work inside (a directory made, filled,
  * renamed, copied, emptied and removed; a copy into the file granted alone)
  * and refuse, leaving the outside as it was, every one aimed outside the
@@ -357,7 +326,6 @@ int main(void) {
     js_rows("basic", FE_CODE);
     file_rows("basic", FE_CODE);
     walk_rows("basic", FE_CODE);
-    edit_rows("basic", FE_CODE);
     verb_rows("basic", FE_CODE);
     broker_kill_row();
 
@@ -370,7 +338,6 @@ int main(void) {
         js_rows("basic", FE_LANDLOCK);
         file_rows("basic", FE_LANDLOCK);
         walk_rows("basic", FE_LANDLOCK);
-        edit_rows("basic", FE_LANDLOCK);
         verb_rows("basic", FE_LANDLOCK);
     }
 
@@ -382,7 +349,6 @@ int main(void) {
         js_rows("standard", FE_MOUNTNS);
         file_rows("standard", FE_MOUNTNS);
         walk_rows("standard", FE_MOUNTNS);
-        edit_rows("standard", FE_MOUNTNS);
         verb_rows("standard", FE_MOUNTNS);
     }
 

@@ -199,8 +199,8 @@ an unknown option throws an error that names the right one.
   be combined with `save_to` or `markdownify`.
 - `fs.readFile` / `fs.writeFile` / `fs.appendFile` / `fs.readdir` / `fs.stat` /
   `fs.lstat` / `fs.exists` / `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` /
-  `fs.edit` / `fs.rename` / `fs.copyFile` / `fs.unlink` / `fs.mkdir` /
-  `fs.rmdir` — workspace-scoped file access. `fs.readFile`
+  `fs.rename` / `fs.copyFile` / `fs.unlink` / `fs.mkdir` / `fs.rmdir` —
+  workspace-scoped file access. `fs.readFile`
   returns a whole file of up to 2 MiB (a quarter of the heap when that is
   less) and throws for a bigger one, a directory or a FIFO. A bigger file
   reads in parts: `fs.readFile(path, {lines: [from, to]})` returns those
@@ -237,14 +237,10 @@ an unknown option throws an error that names the right one.
   first 1 MiB) and skips binary files (named alone, one throws). A pattern
   that backtracks without end stops at the call's timeout. Neither takes a
   callback.
-  `fs.edit(path, oldText, newText)`, or `fs.edit(path, [{oldText, newText},
-  ...])` for several at once, changes a file without reading it into your
-  script and returns `{edits, bytes}` (the new size). As with `file_edit`,
-  each `oldText` must occur exactly once in the file as it was — when it
-  occurs more often the error says how many times, and a longer snippet
-  fixes it — edits may not overlap, at most 32 go in one call and the file
-  may be up to 1 MiB. A refused edit changes nothing, and the file is
-  replaced whole like `fs.writeFile`.
+  To edit a file in a script, read, replace and write it:
+  `s.replace(old, () => text)` keeps a `$` in `text` literal and changes only
+  the first occurrence, and `s.split(old).length - 1` counts occurrences when
+  it must be exactly one (the `file_edit` tool does that check for you).
   To rearrange files: `fs.rename(from, to)` moves a file or directory
   (across filesystems it throws: copy, then unlink); `fs.copyFile(from, to)`
   copies up to 64 MiB without reading it into your script and replaces `to`

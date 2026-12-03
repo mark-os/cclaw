@@ -3,10 +3,10 @@
 
 #include "qjs_helpers.h"
 
-/* fs.find, fs.grep, fs.edit and the verbs that rearrange files (rename,
- * copyFile, unlink, mkdir, rmdir, appendFile, exists): the walks, the edit
- * and the writes of src/fs_ops.c, shared with the file tools, bound onto the
- * js_eval `fs` object. */
+/* fs.find, fs.grep and the verbs that rearrange files (rename, copyFile,
+ * unlink, mkdir, rmdir, appendFile, exists): the walks and the writes of
+ * src/fs_ops.c, shared with the file tools, bound onto the js_eval `fs`
+ * object. */
 void qjs_fs_register(JSContext *ctx, JSValueConst fs);
 
 /* The data argument of fs.writeFile and fs.appendFile: the bytes of an

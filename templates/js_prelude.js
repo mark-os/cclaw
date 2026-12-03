@@ -56,7 +56,7 @@ var API_SPEC = {
     },
     "fs.writeFile": {
         sig: "fs.writeFile(path, data) -> bytes written", also: ["fs.writeFileSync"],
-        doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused. The data goes to a temporary that replaces the file whole, so a write that fails leaves the old file."
+        doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused. The data goes to a temporary that replaces the file whole, so a write that fails leaves the old file. To edit, read, replace and write: s.replace(old, () => text) keeps a $ in text literal and changes only the first occurrence; s.split(old).length - 1 counts occurrences when it must be exactly one."
     },
     "fs.find": {
         sig: "fs.find(dir, opts?) -> {entries: [{path, type, size, mtime}], truncated}",
@@ -71,10 +71,6 @@ var API_SPEC = {
                    i: "ignoreCase", flags: "a RegExp: fs.grep(/x/i, path)", include: "glob",
                    fixed: "literal", regex: "the pattern itself (a string or a RegExp)" },
         doc: "Lines matching a JS regex (a string or a RegExp; literal:true matches the string as it is) in one file, or in every file under a directory (default '.'; paths relative to it). line counts from 1; text is the line without its newline, cut to 512 bytes around the match (marked …), invalid UTF-8 as U+FFFD. Reads files of any size a line at a time (a line over 1 MiB is searched in its first 1 MiB) and skips binary ones; glob and maxDepth as for fs.find; limit default 200, max 1000, and truncated is true when matches were left out. A pattern that backtracks without end stops at the call's timeout."
-    },
-    "fs.edit": {
-        sig: "fs.edit(path, oldText, newText) or fs.edit(path, [{oldText, newText}, ...]) -> {edits, bytes}",
-        doc: "Replace text in a file without reading it into the script: each oldText must occur exactly once in the file as it was (widen the snippet when it occurs more often), edits may not overlap, at most 32 of them, files up to 1 MiB. bytes is the new size. A refused edit changes nothing; the file is replaced whole, so a failed write leaves the old one. No callback."
     },
     "fs.readdir": {
         sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],
@@ -149,6 +145,7 @@ var MISSING = {
     "process.exit": "return a value, or throw, to end the script",
     "process.platform": "",
     "module.exports": "return your value: the last expression of inline code, or return in a file",
+    "fs.edit": "fs.readFile, then s.replace(old, () => text), then fs.writeFile — or the file_edit tool",
     "fs.glob": "use fs.find(dir, {glob: '*.js'})",
     "fs.globSync": "use fs.find(dir, {glob: '*.js'})",
     "fs.rm": "fs.unlink(path) for a file, fs.rmdir(path) for an empty directory; there is no recursive delete",

@@ -84,6 +84,43 @@ static void test_fs(void) {
     assert(chdir(old_cwd) == 0);
 }
 
+/* fs.writeFile writes what it is given or refuses it. In the field a
+ * Uint8Array was written as the 14 characters "65,66,255,0,16" and reported
+ * success; an object became "[object Object]". want == NULL: refused, and
+ * the file left as it was. */
+static void test_write_bytes(void) {
+    static const struct { const char *content, *want; size_t len; } cases[] = {
+        { "new Uint8Array([0x41,0x42,0xFF,0x00,0x10])", "AB\xff\x00\x10", 5 },
+        { "new Uint8Array([1,2,3,4,5]).subarray(1,3)",  "\x02\x03", 2 },
+        { "new DataView(new Uint8Array([9,8,7,6]).buffer, 2, 2)", "\x07\x06", 2 },
+        { "new Uint8Array([0x61,0x62]).buffer",         "ab", 2 },
+        { "'h\\u00e9'",                                 "h\xc3\xa9", 3 },
+        { "42",                                         "42", 2 },
+        { "({a:1})",                                    NULL, 0 },
+        { "[1,2]",                                      NULL, 0 },
+        { "undefined",                                  NULL, 0 },
+    };
+    char path[512], code[1024];
+    snprintf(path, sizeof(path), "%s/bytes.bin", WORK_DIR);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        write_file(path, "old");
+        snprintf(code, sizeof(code), "\"fs.writeFile('%s', %s)\"", path, cases[i].content);
+        char want_n[24];
+        snprintf(want_n, sizeof(want_n), "%zu", cases[i].len);
+        if (cases[i].want) expect(code, want_n, 0);
+        else expect(code, "fs.writeFile", 1);
+        char got[64] = "";
+        FILE *f = fopen(path, "rb");
+        assert(f);
+        size_t n = fread(got, 1, sizeof(got), f);
+        fclose(f);
+        int ok = cases[i].want ? n == cases[i].len && memcmp(got, cases[i].want, n) == 0
+                               : n == 3 && memcmp(got, "old", 3) == 0;
+        if (!ok) fprintf(stderr, "row %zu: %zu bytes on disk\n", i, n);
+        assert(ok);
+    }
+}
+
 /* ~500KB generated JSON string: would OOM on the old 1MB heap. */
 static void test_large_json_parse(void) {
     expect("\"var s = '['; for(var i=0;i<10000;i++) s += '{\\\"x\\\":'+i+'},'; "
@@ -160,6 +197,7 @@ int main(void) {
     TEST_INIT();
     setup();
     RUN(test_fs);
+    RUN(test_write_bytes);
     RUN(test_large_json_parse);
     RUN(test_console_capture);
     RUN(test_prelude_traps);

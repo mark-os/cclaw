@@ -186,7 +186,9 @@ no `Atomics`; use the provided host bridges:
   the error text in `body`. A symlink is written through to the file it
   points at, as `fs.writeFile` does.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` — workspace-scoped file access. A failure throws (or is passed to
+  `fs.cwd` — workspace-scoped file access. `fs.writeFile` writes a string as
+  UTF-8 and an `ArrayBuffer`, typed array or `DataView` as its bytes; any
+  other object is refused (`JSON.stringify` it). A failure throws (or is passed to
   the callback) naming the call, the path and why — e.g.
   `fs.readFile('x.json'): No such file or directory`, or "outside what this
   sandbox lets you read".

@@ -441,6 +441,43 @@ static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
 
 /* ── fs.writeFile(path, content[, cb]) ──────────────────────────── */
 
+/* The bytes in an ArrayBuffer itself, or in the window a typed array or a
+ * DataView has on one (its buffer, byteOffset, byteLength). 1 with *p, *n
+ * set, *hold keeping the buffer alive; 0 when v is neither. The window's
+ * numbers come from JS getters a script can redefine, so they are checked
+ * against the real buffer, and a window outside it is -1. */
+static int fs_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n,
+                    JSValue *hold) {
+    size_t size = 0;
+    *hold = JS_UNDEFINED;
+    uint8_t *d = JS_GetArrayBuffer(ctx, &size, v);
+    if (d || !JS_HasException(ctx)) {
+        *p = d; *n = size; *hold = JS_DupValue(ctx, v);
+        return 1;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JSValue buf = JS_GetPropertyStr(ctx, v, "buffer");
+    d = JS_GetArrayBuffer(ctx, &size, buf);
+    if (!d && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, buf);
+        return 0;
+    }
+    JSValue o = JS_GetPropertyStr(ctx, v, "byteOffset");
+    JSValue l = JS_GetPropertyStr(ctx, v, "byteLength");
+    int64_t off = -1, len = -1;
+    if (JS_ToInt64(ctx, &off, o) != 0 || JS_ToInt64(ctx, &len, l) != 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, o);
+    JS_FreeValue(ctx, l);
+    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > size) {
+        JS_FreeValue(ctx, buf);
+        return -1;
+    }
+    *p = d ? d + off : d; *n = (size_t)len; *hold = buf;
+    return 1;
+}
+
 static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv) {
     (void)this_val;
@@ -449,21 +486,43 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.writeFile: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 2);
 
+    /* Bytes are written as bytes; a string as its UTF-8; a number or boolean
+     * as its text. Any other object — or nothing — would be written as
+     * "65,66,255", "[object Object]" or "undefined" and reported a success,
+     * so it is refused. */
+    const uint8_t *bytes = NULL;
     size_t clen = 0;
-    const char *content = JS_ToCStringLen(ctx, &clen, argv[1]);
-    if (!content) { JS_FreeCString(ctx, path); return JS_ThrowTypeError(ctx, "fs.writeFile: content must be a string"); }
+    const char *content = NULL;
+    JSValue hold = JS_UNDEFINED;
+    int kind = JS_IsObject(argv[1]) ? fs_bytes(ctx, argv[1], &bytes, &clen, &hold) : 0;
+    const char *refuse = kind < 0 ? "its byteOffset/byteLength lie outside its buffer"
+        : kind == 0 && JS_IsObject(argv[1]) ? "content is an object — pass a string "
+              "(JSON.stringify(obj) for data) or a Uint8Array/ArrayBuffer for bytes"
+        : JS_IsUndefined(argv[1]) || JS_IsNull(argv[1]) ? "content is null or undefined"
+        : NULL;
+    if (refuse) {
+        JSValue ex = JS_ThrowTypeError(ctx, "fs.writeFile('%.200s'): %s", path, refuse);
+        JS_FreeCString(ctx, path);
+        return ex;
+    }
+    if (kind == 0) {
+        content = JS_ToCStringLen(ctx, &clen, argv[1]);
+        if (!content) { JS_FreeCString(ctx, path); return JS_ThrowTypeError(ctx, "fs.writeFile: content must be a string"); }
+        bytes = (const uint8_t *)content;
+    }
 
     int err = sandbox_path_check(path, 1) != 0 ? FS_DENIED : 0;
     FILE *f = err ? NULL : fopen(path, "wb");
     size_t written = 0;
     if (f) {
-        written = fwrite(content, 1, clen, f);
+        written = clen ? fwrite(bytes, 1, clen, f) : 0;
         if (ferror(f)) err = errno ? errno : EIO;
         if (fclose(f) != 0 && !err) err = errno;
     } else if (!err) {
         err = errno;
     }
-    JS_FreeCString(ctx, content);
+    if (content) JS_FreeCString(ctx, content);
+    JS_FreeValue(ctx, hold);
     JSValue ret = fs_return(ctx, cb, JS_NewInt32(ctx, (int32_t)written), err,
                             "fs.writeFile", path, 1);
     JS_FreeCString(ctx, path);

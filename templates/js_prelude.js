@@ -46,11 +46,13 @@ var API_SPEC = {
         doc: "This list; help('fs') for a namespace; help('fs.readFile') or help(fs.readFile) for one call."
     },
     "fs.readFile": {
-        sig: "fs.readFile(path, opts?) -> string; with parse:'json' the parsed value", also: ["fs.readFileSync"],
-        opts: ["lines", "parse", "encoding"],
-        aliases: { range: "lines: [from, to]", start: "lines: [from, to]", end: "lines: [from, to]",
+        sig: "fs.readFile(path, opts?) -> string; with parse:'json' the parsed value; with bytes:true a Uint8Array", also: ["fs.readFileSync"],
+        opts: ["lines", "parse", "bytes", "offset", "length", "encoding"],
+        aliases: { range: "lines: [from, to]", start: "lines: [from, to], or offset with bytes:true",
+                   end: "lines: [from, to]", position: "offset (with bytes:true)",
+                   binary: "bytes: true", raw: "bytes: true",
                    json: "parse: 'json'", flag: "nothing: fs.readFile only reads" },
-        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. lines:[from, to] returns only those lines (from 1, inclusive; at most 2000 lines and 1 MiB), newlines kept, '' past the end, without holding the rest. parse:'json' returns the parsed value, built from the bytes at about half the heap of JSON.parse. encoding is ignored: text is UTF-8. It throws on failure (a Node callback(err, result) as the last argument also works)."
+        doc: "The whole file as UTF-8 text, up to 2 MiB (a quarter of the heap when that is less); a bigger file, a directory or a FIFO throws. lines:[from, to] returns only those lines (from 1, inclusive; at most 2000 lines and 1 MiB), newlines kept, '' past the end, without holding the rest. parse:'json' returns the parsed value, built from the bytes at about half the heap of JSON.parse. bytes:true returns the file as a Uint8Array (same cap); offset and length read a slice of any file (a length of up to 4 MiB, or half the heap), and past the end is an empty one. encoding may only be 'utf8': {bytes:true} then .toBase64() or .toHex() covers the others. It throws on failure (a Node callback(err, result) as the last argument also works)."
     },
     "fs.eachLine": {
         sig: "fs.eachLine(path, fn(line, n), opts?) -> lines seen",
@@ -122,6 +124,31 @@ var API_SPEC = {
         sig: "fs.cwd() -> string",
         doc: "The working directory that relative paths resolve against."
     },
+    TextEncoder: {
+        sig: "TextEncoder: new TextEncoder().encode(str) -> Uint8Array",
+        doc: "A string as its UTF-8 bytes (a lone surrogate becomes U+FFFD). There is no encodeInto."
+    },
+    TextDecoder: {
+        sig: "TextDecoder: new TextDecoder('utf-8'?, opts?).decode(bytes) -> string",
+        opts: ["fatal", "ignoreBOM"],
+        doc: "UTF-8 bytes (Uint8Array, ArrayBuffer or DataView) as a string. Only utf-8; a leading BOM is dropped unless ignoreBOM; an invalid sequence becomes U+FFFD, or with fatal:true throws naming its offset. No streaming."
+    },
+    btoa: {
+        sig: "btoa(latin1) -> base64",
+        doc: "A string of characters up to U+00FF as base64 (Basic auth: btoa(user + ':' + pass)). For bytes use u8.toBase64(); for other text new TextEncoder().encode(s).toBase64()."
+    },
+    atob: {
+        sig: "atob(base64) -> latin1",
+        doc: "Base64 to a string of characters up to U+00FF, one per byte. For bytes use Uint8Array.fromBase64(s); then new TextDecoder().decode(u8) for UTF-8 text."
+    },
+    "Uint8Array.fromBase64": {
+        sig: "Uint8Array.fromBase64(str, {alphabet: 'base64'|'base64url'}?) -> Uint8Array; u8.toBase64({alphabet?, omitPadding?}) -> string",
+        doc: "Base64 and base64url both ways, on bytes (standard JavaScript)."
+    },
+    "Uint8Array.fromHex": {
+        sig: "Uint8Array.fromHex(str) -> Uint8Array; u8.toHex() -> string",
+        doc: "Hex both ways, on bytes (standard JavaScript; toHex is lower case)."
+    },
     "XML.parse": {
         sig: "XML.parse(str) -> object", also: ["xml.parse"],
         doc: "XML/RSS/Atom to a plain object: elements as keys, attributes as '@_name', repeated siblings as arrays (a single one is not), values always strings."
@@ -140,7 +167,7 @@ var API_SPEC = {
 var MISSING = {
     require: "there are no modules; fs, http_request, LLM, XML and HTML are already globals",
     fetch: "use http_request(url, {method, headers, body}): it is synchronous and returns {status, body}",
-    Buffer: "fs.writeFile takes a Uint8Array for bytes, and http_request(url, {save_to:'file'}) downloads binary",
+    Buffer: "use new TextEncoder().encode(str), Uint8Array.fromBase64(s), Uint8Array.fromHex(s), or fs.readFile(path, {bytes:true}); fs.writeFile takes a Uint8Array",
     setTimeout: "there is no event loop: code runs top to bottom, and http_request and LLM block until done; sleep(ms) waits",
     setInterval: "there is no event loop: code runs top to bottom; loop with sleep(ms) between rounds",
     "process.env": "a setting is getConfig(key), and a secret is {{SECRET:NAME}} inside a string",
@@ -310,6 +337,69 @@ keys(MISSING).forEach(function (n) {
     var fail = function () { throw new TypeError(notAvailable(n)); };
     Object.defineProperty(g[root], n.slice(dot + 1), { get: fail, set: fail });
 });
+
+/* TextEncoder and TextDecoder over the hidden UTF-8 natives (qjs_bytes.c),
+ * which scripts do not see. */
+var utf8 = g.__utf8;
+delete g.__utf8;
+var UTF8_LABELS = ["utf-8", "utf8", "unicode-1-1-utf-8"];
+
+class TextEncoder {
+    get encoding() { return "utf-8"; }
+    encode(s) { return utf8.encode(s); }
+    encodeInto() {
+        throw new TypeError("TextEncoder.encodeInto is not available — encode(str) returns a new Uint8Array");
+    }
+}
+
+class TextDecoder {
+    constructor(label, o) {
+        var l = label === undefined ? "utf-8" : String(label).trim().toLowerCase();
+        if (UTF8_LABELS.indexOf(l) < 0) throw new RangeError("TextDecoder: only utf-8 is supported");
+        if (o !== undefined && o !== null && typeof o !== "object")
+            throw new TypeError("TextDecoder: options are an object {fatal, ignoreBOM}");
+        if (o) checkOpts("TextDecoder", o);
+        Object.defineProperty(this, "fatal", { value: !!(o && o.fatal) });
+        Object.defineProperty(this, "ignoreBOM", { value: !!(o && o.ignoreBOM) });
+    }
+    get encoding() { return "utf-8"; }
+    decode(input, o) {
+        if (o && o.stream) throw new TypeError("TextDecoder: streaming decode is not supported");
+        return utf8.decode(input, this.fatal, this.ignoreBOM);
+    }
+}
+
+function btoa(s) {
+    if (arguments.length < 1) throw new TypeError("btoa(str): the string to encode is missing");
+    if (typeof s === "function" || (s !== null && typeof s === "object"))
+        throw new TypeError("btoa expects a Latin-1 string — for Uint8Array/bytes use u8.toBase64()");
+    s = String(s);
+    var b = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c > 255)
+            throw new RangeError("btoa: character out of Latin-1 range at index " + i +
+                                 " — encode UTF-8 first: new TextEncoder().encode(s).toBase64()");
+        b[i] = c;
+    }
+    return b.toBase64();
+}
+
+function atob(s) {
+    if (arguments.length < 1) throw new TypeError("atob(str): the base64 to decode is missing");
+    var b;
+    try { b = Uint8Array.fromBase64(String(s)); }
+    catch (e) { throw new SyntaxError("atob: not valid base64 (" + e.message + ")"); }
+    var out = "";
+    for (var i = 0; i < b.length; i += 8192)
+        out += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    return out;
+}
+
+g.TextEncoder = TextEncoder;
+g.TextDecoder = TextDecoder;
+g.btoa = btoa;
+g.atob = atob;
 
 function resolve(n) {
     var parts = n.split("."), v = g;

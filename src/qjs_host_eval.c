@@ -5,6 +5,7 @@
 #endif
 #include "qjs_helpers.h"
 #include "qjs_fs.h"
+#include "qjs_bytes.h"
 #include "qjs_llm.h"
 #include "qjs_xml.h"
 #include "js_http_fetch.h"
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -626,6 +628,93 @@ static JSValue fs_read_lines(JSContext *ctx, const char *path, int fd,
     return v;
 }
 
+/* The options of a byte read: bytes:true, then offset and length (whole
+ * numbers; -1 for length when absent). 1 for a byte read, 0 for text, -1
+ * with the error thrown. */
+static int fs_opt_bytes(JSContext *ctx, JSValueConst opts, int64_t *offset, int64_t *length) {
+    static const char *const keys[2] = { "offset", "length" };
+    int64_t *dst[2] = { offset, length };
+    JSValue b = JS_GetPropertyStr(ctx, opts, "bytes");
+    int bytes = JS_IsBool(b) ? JS_VALUE_GET_BOOL(b) : -1;
+    if (JS_IsUndefined(b)) bytes = 0;
+    JS_FreeValue(ctx, b);
+    if (bytes < 0) {
+        JS_ThrowTypeError(ctx, "fs.readFile: bytes must be true or false");
+        return -1;
+    }
+    *offset = 0;
+    *length = -1;
+    for (int i = 0; i < 2; i++) {
+        JSValue v = JS_GetPropertyStr(ctx, opts, keys[i]);
+        if (JS_IsUndefined(v)) continue;
+        double d = 0;
+        int num = JS_IsNumber(v) && JS_ToFloat64(ctx, &d, v) == 0 && d == (double)(int64_t)d &&
+                  d <= 9e15;
+        JS_FreeValue(ctx, v);
+        if (!bytes) {
+            JS_ThrowTypeError(ctx, "fs.readFile: %s goes with bytes:true (a text read takes"
+                              " lines:[from, to])", keys[i]);
+            return -1;
+        }
+        if (!num || d < 0) {
+            if (num) JS_ThrowRangeError(ctx, "fs.readFile: %s must be 0 or more", keys[i]);
+            else JS_ThrowTypeError(ctx, "fs.readFile: %s must be a whole number of bytes", keys[i]);
+            return -1;
+        }
+        *dst[i] = (int64_t)d;
+    }
+    return bytes;
+}
+
+/* Node's encodings name what {bytes:true} and the Uint8Array methods do;
+ * none of them may quietly come back as UTF-8 text. 0, or -1 thrown. */
+static int fs_check_encoding(JSContext *ctx, JSValueConst v) {
+    if (JS_IsUndefined(v) || JS_IsNull(v)) return 0;
+    const char *e = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    int ok = e && (!strcasecmp(e, "utf8") || !strcasecmp(e, "utf-8"));
+    if (!ok)
+        JS_ThrowTypeError(ctx, "fs.readFile: encoding '%.40s' is not supported — text is"
+                          " UTF-8; {bytes:true} returns a Uint8Array (then .toBase64() or"
+                          " .toHex())", e ? e : "?");
+    if (e) JS_FreeCString(ctx, e);
+    return ok ? 0 : -1;
+}
+
+/* The byte read's refusal past the cap: name the slice that does fit. */
+static JSValue fs_throw_bytes_too_big(JSContext *ctx, const char *path, const struct stat *st,
+                                      size_t cap) {
+    char size[48] = "more than the cap";
+    if ((size_t)st->st_size > cap) snprintf(size, sizeof size, "%lld bytes", (long long)st->st_size);
+    return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): too large to read whole as bytes"
+        " (%s; a byte read holds at most %zu KiB with this heap) — read a slice with"
+        " {bytes:true, offset, length}", path, size, cap >> 10);
+}
+
+/* A byte read holds at most what a text read does, or, when the script
+ * names a length, up to 4 MiB or half the heap: it asked for that much. */
+static size_t fs_bytes_cap(JSContext *ctx, int64_t length) {
+    if (length < 0) return fs_read_cap(ctx);
+    QjsRuntime *q = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    size_t cap = 4u << 20;
+    if (q && q->memory_limit && q->memory_limit / 2 < cap) cap = q->memory_limit / 2;
+    return cap;
+}
+
+static JSValue fs_read_file_bytes(JSContext *ctx, JSValueConst cb, const char *path,
+                                  int64_t offset, int64_t length) {
+    struct stat st;
+    int fd = fs_open_read(path, &st);
+    if (fd < 0) return fs_return(ctx, cb, JS_NULL, fd, "fs.readFile", path, 0);
+    size_t cap = fs_bytes_cap(ctx, length);
+    JSValue v = JS_UNDEFINED;
+    int rc = qjs_read_bytes(ctx, fd, &st, offset, length, cap, &v);
+    close(fd);
+    if (rc == FS_ETOOBIG) return fs_throw_bytes_too_big(ctx, path, &st, cap);
+    if (rc == -ETIME) return qjs_throw_timeout(ctx, "fs.readFile");
+    if (rc == -ENOMEM) return JS_EXCEPTION;
+    return fs_return(ctx, cb, rc ? JS_NULL : v, rc, "fs.readFile", path, 0);
+}
+
 static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv) {
     (void)this_val;
@@ -634,19 +723,35 @@ static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
     int cb_at = argc > 1 && JS_IsFunction(ctx, argv[1]) ? 1 : 2;
     JSValueConst cb = fs_get_cb(ctx, argc, argv, cb_at);
     JSValueConst opts = cb_at == 2 && argc > 1 && JS_IsObject(argv[1]) ? argv[1] : JS_UNDEFINED;
-    int64_t from = 0, to = 0;
-    int parse = 0;
+    if (cb_at == 2 && argc > 1 && JS_IsString(argv[1]) && fs_check_encoding(ctx, argv[1]))
+        return JS_EXCEPTION;
+    int64_t from = 0, to = 0, offset = 0, length = -1;
+    int parse = 0, bytes = 0;
     if (JS_IsObject(opts)) {
         JSValue lv = JS_GetPropertyStr(ctx, opts, "lines");
         int bad = !JS_IsUndefined(lv) && fs_opt_lines(ctx, lv, &from, &to) != 0;
         JS_FreeValue(ctx, lv);
-        if (bad || (parse = opt_parse_json(ctx, opts, "fs.readFile")) < 0) return JS_EXCEPTION;
+        if (bad || (parse = opt_parse_json(ctx, opts, "fs.readFile")) < 0 ||
+            (bytes = fs_opt_bytes(ctx, opts, &offset, &length)) < 0)
+            return JS_EXCEPTION;
+        JSValue ev = JS_GetPropertyStr(ctx, opts, "encoding");
+        bad = fs_check_encoding(ctx, ev);
+        JS_FreeValue(ctx, ev);
+        if (bad) return JS_EXCEPTION;
         if (parse && from)
             return JS_ThrowTypeError(ctx, "fs.readFile: parse:'json' reads the whole file,"
                                      " so it cannot be combined with lines");
+        if (bytes && (parse || from))
+            return JS_ThrowTypeError(ctx, "fs.readFile: bytes:true returns a Uint8Array, so it"
+                                     " cannot be combined with %s", parse ? "parse" : "lines");
     }
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_ThrowTypeError(ctx, "fs.readFile: path must be a string");
+    if (bytes) {
+        JSValue ret = fs_read_file_bytes(ctx, cb, path, offset, length);
+        JS_FreeCString(ctx, path);
+        return ret;
+    }
 
     struct stat st;
     char *buf = NULL;
@@ -1101,6 +1206,7 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     JS_FreeValue(ctx, global);
     qjs_register_xml(ctx);
     qjs_register_html(ctx);
+    qjs_bytes_register(ctx);   /* behind the prelude's TextEncoder/TextDecoder */
 }
 
 /* ── In-process eval driver (qjs_eval_run) ──────────────────────────────── */

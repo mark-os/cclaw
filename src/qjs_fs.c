@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "qjs_fs.h"
+#include "qjs_bytes.h"
 #include "buf.h"
 #include "fs_ops.h"
 #include "libregexp.h"
@@ -461,46 +462,9 @@ done:
     return ret;
 }
 
-/* The bytes in an ArrayBuffer itself, or in the window a typed array or a
- * DataView has on one (its buffer, byteOffset, byteLength). 1 with *p, *n
- * set, *hold keeping the buffer alive; 0 when v is neither. The window's
- * numbers come from JS getters a script can redefine, so they are checked
- * against the real buffer, and a window outside it is -1. */
-static int fs_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n,
-                    JSValue *hold) {
-    size_t size = 0;
-    *hold = JS_UNDEFINED;
-    uint8_t *d = JS_GetArrayBuffer(ctx, &size, v);
-    if (d || !JS_HasException(ctx)) {
-        *p = d; *n = size; *hold = JS_DupValue(ctx, v);
-        return 1;
-    }
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    JSValue buf = JS_GetPropertyStr(ctx, v, "buffer");
-    d = JS_GetArrayBuffer(ctx, &size, buf);
-    if (!d && JS_HasException(ctx)) {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, buf);
-        return 0;
-    }
-    JSValue o = JS_GetPropertyStr(ctx, v, "byteOffset");
-    JSValue l = JS_GetPropertyStr(ctx, v, "byteLength");
-    int64_t off = -1, len = -1;
-    if (JS_ToInt64(ctx, &off, o) != 0 || JS_ToInt64(ctx, &len, l) != 0)
-        JS_FreeValue(ctx, JS_GetException(ctx));
-    JS_FreeValue(ctx, o);
-    JS_FreeValue(ctx, l);
-    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > size) {
-        JS_FreeValue(ctx, buf);
-        return -1;
-    }
-    *p = d ? d + off : d; *n = (size_t)len; *hold = buf;
-    return 1;
-}
-
 int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path, QjsFsData *d) {
     *d = (QjsFsData){ .hold = JS_UNDEFINED };
-    int kind = JS_IsObject(v) ? fs_bytes(ctx, v, &d->p, &d->n, &d->hold) : 0;
+    int kind = qjs_get_bytes(ctx, v, &d->p, &d->n, &d->hold);
     const char *refuse = kind < 0 ? "its byteOffset/byteLength lie outside its buffer"
         : kind == 0 && JS_IsObject(v) ? "content is an object — pass a string "
               "(JSON.stringify(obj) for data) or a Uint8Array/ArrayBuffer for bytes"
@@ -511,7 +475,7 @@ int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path
         return -1;
     }
     if (kind == 0) {
-        d->str = JS_ToCStringLen(ctx, &d->n, v);
+        d->str = qjs_to_utf8(ctx, v, &d->n);
         if (!d->str) {
             if (!JS_HasException(ctx)) JS_ThrowTypeError(ctx, "%s: content must be a string", fn);
             return -1;

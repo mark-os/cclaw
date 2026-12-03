@@ -235,6 +235,34 @@ static void verb_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* A byte read takes the same path check and the same refusal of a FIFO as
+ * a text read: the file outside, directly or through a link, is never read,
+ * and a slice past the end is empty. {bytes:true} did not exist on db9e9f6. */
+static void bytes_rows(const char *row, FilesEnforcer fe) {
+    char code[1024];
+    snprintf(code, sizeof(code),
+        "function m(f){try{return String(f())}catch(e){return e.message}}"
+        "var B={bytes:true};"
+        "[m(()=>fs.readFile('fifo',B)), m(()=>fs.readFile('%s/secret.txt',B)),"
+        " m(()=>fs.readFile('out_file',{bytes:true,offset:0,length:3})),"
+        " m(()=>fs.readFile('target.txt',{bytes:true,offset:99}).length),"
+        " m(()=>fs.readFile('target.txt',B).toHex())].join('|')", outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    char want[512];
+    snprintf(want, sizeof(want), "fs.readFile('fifo'): not a regular file (a FIFO, socket or device)|"
+             "fs.readFile('%s/secret.txt'): outside what this sandbox lets you read|"
+             "fs.readFile('out_file'): outside what this sandbox lets you read|0|7a", outside);   /* js_rows wrote z */
+    int ok = r && status == 0 && strcmp(r, want) == 0;
+    if (!ok) printf("    js bytes (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -327,6 +355,7 @@ int main(void) {
     file_rows("basic", FE_CODE);
     walk_rows("basic", FE_CODE);
     verb_rows("basic", FE_CODE);
+    bytes_rows("basic", FE_CODE);
     broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=

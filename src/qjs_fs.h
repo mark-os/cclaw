@@ -10,8 +10,8 @@
 void qjs_fs_register(JSContext *ctx, JSValueConst fs);
 
 /* The data argument of fs.writeFile and fs.appendFile: the bytes of an
- * ArrayBuffer, typed array or DataView, or a string (a number or boolean)
- * as its UTF-8 text. Any other object, null and undefined are refused: they
+ * ArrayBuffer, typed array or DataView (qjs_get_bytes), or a string (a
+ * number or boolean) as its UTF-8 text, lone surrogates as U+FFFD. Any other object, null and undefined are refused: they
  * would be written as "[object Object]" or "undefined" and reported a
  * success. 0 with *d set (free with qjs_fs_data_free), or -1 with a
  * TypeError thrown naming fn and path. */

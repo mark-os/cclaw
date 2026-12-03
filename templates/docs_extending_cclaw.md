@@ -217,7 +217,12 @@ an unknown option throws an error that names the right one.
   it, and it returns how many lines `fn` saw (one pass; a loop of ranged
   reads rescans from the top each time). `fs.readFile(path, {parse:
   'json'})` returns the parsed value built from the file's bytes, at up to
-  half the heap of `JSON.parse(fs.readFile(path))`. `fs.writeFile` writes a string as
+  half the heap of `JSON.parse(fs.readFile(path))`. `fs.readFile(path,
+  {bytes: true})` returns the file as a `Uint8Array` (same cap), and
+  `{bytes: true, offset, length}` a slice of a file of any size (a `length`
+  of up to 4 MiB, or half the heap); past the end it is empty. `encoding`
+  may only be `'utf8'`: for base64 or hex read the bytes and call
+  `.toBase64()` or `.toHex()`. `fs.writeFile` writes a string as
   UTF-8 and an `ArrayBuffer`, typed array or `DataView` as its bytes; any
   other object is refused (`JSON.stringify` it). It writes a temporary that
   replaces the file whole, so a write that fails or is cut off leaves the old
@@ -271,6 +276,16 @@ an unknown option throws an error that names the right one.
   `images: ['photo.jpg']` attaches image files (JPEG, PNG, GIF, WebP) for the
   model to look at — this is how you see a picture you downloaded. Pick a
   model that can see with `model`.
+- Bytes and text: `new TextEncoder().encode(str)` is a string's UTF-8 as a
+  `Uint8Array` (a lone surrogate becomes U+FFFD), and `new
+  TextDecoder().decode(bytes)` the reverse — UTF-8 only, a leading BOM
+  dropped unless `{ignoreBOM: true}`, an invalid sequence as U+FFFD or, with
+  `{fatal: true}`, a throw naming its offset; no streaming. Base64 and hex are
+  the standard `Uint8Array` methods: `u8.toBase64({alphabet: 'base64url',
+  omitPadding: true})`, `Uint8Array.fromBase64(s)`, `u8.toHex()`,
+  `Uint8Array.fromHex(s)`. `btoa`/`atob` are there for Latin-1 strings
+  (`btoa(user + ':' + pass)` for Basic auth); they refuse bytes and
+  characters past U+00FF, naming the call that works. There is no `Buffer`.
 - `HTML.toMarkdown(str)` — convert an HTML page to markdown (scripts and
   styles dropped, headings, lists and links kept). The converter `web_fetch`
   uses; `web_fetch` itself is a shipped extension built on these globals

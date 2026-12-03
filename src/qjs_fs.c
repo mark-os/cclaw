@@ -3,12 +3,14 @@
 #include "buf.h"
 #include "fs_ops.h"
 #include "libregexp.h"
+#include "sandbox.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define FIND_LIMIT_DEFAULT 500
 #define FIND_LIMIT_MAX     2000
@@ -463,7 +465,137 @@ done:
     return ret;
 }
 
+/* ── fs.edit(path, oldText, newText) / fs.edit(path, [{oldText, newText}]) ─
+ * file_edit's rule through fs_edit_apply: the file is read and rewritten in
+ * C, so its body never becomes a JS value; the write replaces it whole
+ * (FsReplace). A refused edit leaves the file as it was. */
+
+static JSValue edit_refused(JSContext *ctx, const char *path, int rc, const FsEditWhy *why,
+                            size_t n) {
+    char which[48] = "";
+    if (n > 1) snprintf(which, sizeof(which), " (edit %zu)", why->index + 1);
+    switch (rc) {
+    case FS_EEMPTY:
+        return JS_ThrowTypeError(ctx, "fs.edit('%.200s'): oldText is empty%s", path, which);
+    case FS_ENOMATCH:
+        return JS_ThrowTypeError(ctx, "fs.edit('%.200s'): oldText not found%s; nothing was"
+                                 " changed", path, which);
+    case FS_EAMBIG:
+        return JS_ThrowTypeError(ctx, "fs.edit('%.200s'): oldText occurs %zu times%s — widen"
+                                 " the snippet so it occurs once; nothing was changed", path,
+                                 why->count, which);
+    case FS_EOVERLAP:
+        return JS_ThrowTypeError(ctx, "fs.edit('%.200s'): edits %zu and %zu change the same"
+                                 " text — make them one edit; nothing was changed", path,
+                                 why->index + 1, why->other + 1);
+    }
+    return JS_ThrowOutOfMemory(ctx);
+}
+
+/* edits[i] from the arguments: (old, new) or an array of {oldText,
+ * newText}. Strings are kept in str[] (2 per edit) for the caller to free.
+ * The count, or -1 with a TypeError thrown. */
+static int edit_args(JSContext *ctx, int argc, JSValueConst *argv, FsEdit *edits,
+                     const char **str) {
+    const char *usage = "fs.edit(path, oldText, newText) or fs.edit(path, [{oldText, newText}, ...])";
+    JSValue pair[2 * FS_EDIT_MAX_EDITS];
+    int64_t n = 1;
+    int list = argc > 1 && JS_IsArray(ctx, argv[1]) > 0;
+    int one = !list && argc > 1 && JS_IsObject(argv[1]);   /* a single {oldText, newText} */
+    if (list || one) {
+        JSValue l = one ? JS_NewInt32(ctx, 1) : JS_GetPropertyStr(ctx, argv[1], "length");
+        if (JS_ToInt64(ctx, &n, l) != 0) n = -1;
+        JS_FreeValue(ctx, l);
+        if (n < 1 || n > FS_EDIT_MAX_EDITS) {
+            if (!JS_HasException(ctx))
+                JS_ThrowTypeError(ctx, "fs.edit: %s — from 1 to %d edits at a time",
+                                  n < 1 ? "no edits" : "too many edits", FS_EDIT_MAX_EDITS);
+            return -1;
+        }
+        for (int64_t i = 0; i < n; i++) {
+            JSValue e = one ? JS_DupValue(ctx, argv[1]) : JS_GetPropertyUint32(ctx, argv[1], (uint32_t)i);
+            pair[2 * i] = JS_IsObject(e) ? JS_GetPropertyStr(ctx, e, "oldText") : JS_UNDEFINED;
+            pair[2 * i + 1] = JS_IsObject(e) ? JS_GetPropertyStr(ctx, e, "newText") : JS_UNDEFINED;
+            JS_FreeValue(ctx, e);
+        }
+    } else {
+        pair[0] = argc > 1 ? JS_DupValue(ctx, argv[1]) : JS_UNDEFINED;
+        pair[1] = argc > 2 ? JS_DupValue(ctx, argv[2]) : JS_UNDEFINED;
+    }
+    int bad = -1;
+    for (int64_t i = 0; i < 2 * n; i++) {
+        size_t len = 0;
+        str[i] = bad < 0 && JS_IsString(pair[i]) ? JS_ToCStringLen(ctx, &len, pair[i]) : NULL;
+        if (!str[i] && bad < 0) bad = (int)(i / 2);
+        if (i % 2 == 0) { edits[i / 2].old_text = str[i]; edits[i / 2].old_len = len; }
+        else            { edits[i / 2].new_text = str[i]; edits[i / 2].new_len = len; }
+        JS_FreeValue(ctx, pair[i]);
+    }
+    if (bad < 0) return (int)n;
+    if (!JS_HasException(ctx)) {
+        if (list || one)
+            JS_ThrowTypeError(ctx, "fs.edit: edit %d is not {oldText, newText} with both strings"
+                              " — %s", bad + 1, usage);
+        else
+            JS_ThrowTypeError(ctx, "fs.edit: oldText and newText must be strings — %s", usage);
+    }
+    for (int64_t i = 0; i < 2 * n; i++) JS_FreeCString(ctx, str[i]);
+    return -1;
+}
+
+static JSValue js_fs_edit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    JSValueConst none;
+    if (arg_opts(ctx, argc, argv, 3, "fs.edit", "{edits, bytes}", &none)) return JS_EXCEPTION;
+    if (argc < 1 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(ctx, "fs.edit: the path is a string");
+    FsEdit edits[FS_EDIT_MAX_EDITS];
+    const char *str[2 * FS_EDIT_MAX_EDITS] = { 0 };
+    int n = edit_args(ctx, argc, argv, edits, str);
+    if (n < 0) return JS_EXCEPTION;
+    const char *path = JS_ToCString(ctx, argv[0]);
+    JSValue ret = JS_EXCEPTION;
+    char *orig = NULL, *out = NULL;
+    size_t olen = 0, outlen = 0;
+    struct stat st;
+    int fd = !path ? -ENOMEM : sandbox_path_check(path, 1) != 0 ? FS_EDENIED
+           : fs_open_read(path, &st);
+    int rc = fd < 0 ? fd : fs_read_all(fd, FS_EDIT_MAX_FILE, &orig, &olen);
+    if (fd >= 0) close(fd);
+    FsEditWhy why;
+    if (!path) {
+        ret = JS_EXCEPTION;
+    } else if (rc == FS_ETOOBIG) {
+        ret = JS_ThrowRangeError(ctx, "fs.edit('%.200s'): over the %d MiB an edit reads"
+                                 " — write the new content with fs.writeFile", path,
+                                 FS_EDIT_MAX_FILE >> 20);
+    } else if (rc) {
+        ret = JS_ThrowTypeError(ctx, "fs.edit('%.200s'): %s", path, fs_strerror(rc, fd == FS_EDENIED));
+    } else if ((rc = fs_edit_apply(orig, olen, edits, (size_t)n, &out, &outlen, &why)) != 0) {
+        ret = edit_refused(ctx, path, rc, &why, (size_t)n);
+    } else {
+        int touched = 0;
+        rc = fs_write_file(path, out, outlen, &touched);
+        if (rc && touched)
+            ret = JS_ThrowTypeError(ctx, "fs.edit('%.200s'): %s while copying into it; the"
+                                    " file may be incomplete", path, fs_strerror(rc, 1));
+        else if (rc)
+            ret = JS_ThrowTypeError(ctx, "fs.edit('%.200s'): %s", path, fs_strerror(rc, 1));
+        else {
+            ret = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, ret, "edits", JS_NewInt32(ctx, n));
+            JS_SetPropertyStr(ctx, ret, "bytes", JS_NewFloat64(ctx, (double)outlen));
+        }
+    }
+    free(orig);
+    free(out);
+    JS_FreeCString(ctx, path);
+    for (int i = 0; i < 2 * n; i++) JS_FreeCString(ctx, str[i]);
+    return ret;
+}
+
 void qjs_fs_register(JSContext *ctx, JSValueConst fs) {
+    JS_SetPropertyStr(ctx, fs, "edit", JS_NewCFunction(ctx, js_fs_edit, "edit", 3));
     JS_SetPropertyStr(ctx, fs, "find", JS_NewCFunction(ctx, js_fs_find, "find", 2));
     JS_SetPropertyStr(ctx, fs, "grep", JS_NewCFunction(ctx, js_fs_grep, "grep", 3));
 }

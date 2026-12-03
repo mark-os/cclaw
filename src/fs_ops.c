@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#define _GNU_SOURCE   /* memmem */
 #include "fs_ops.h"
 #include "sandbox.h"
 #include <dirent.h>
@@ -21,6 +22,10 @@ const char *fs_strerror(int code, int write) {
     case FS_ELINK:   return "it is a symbolic link to a file that does not exist";
     case FS_ELONG:   return "a line is too long";
     case FS_EBINARY: return "a binary file (a NUL byte near the start), not text";
+    case FS_EEMPTY:  return "oldText is empty";
+    case FS_ENOMATCH: return "oldText not found";
+    case FS_EAMBIG:  return "oldText occurs more than once";
+    case FS_EOVERLAP: return "edits overlap";
     }
     return strerror(code < 0 ? -code : code);
 }
@@ -488,4 +493,66 @@ int fs_grep(FsGrep *g, const char *path) {
     g->walk.emit = grep_emit;
     g->walk.dirs = 0;
     return fs_walk(&g->walk, path);
+}
+
+/* ── Editing ──────────────────────────────────────────────────────────── */
+
+typedef struct { size_t off, idx; } EditAt;
+
+static int edit_at_cmp(const void *a, const void *b) {
+    size_t x = ((const EditAt *)a)->off, y = ((const EditAt *)b)->off;
+    return (x > y) - (x < y);
+}
+
+/* How many times ned occurs in hay, counted without overlap, and where the
+ * first one is. */
+static size_t mem_count(const char *hay, size_t hlen, const char *ned, size_t nlen,
+                        size_t *first) {
+    size_t c = 0;
+    const char *end = hay + hlen;
+    for (const char *p = hay; (p = memmem(p, (size_t)(end - p), ned, nlen)) != NULL; p += nlen)
+        if (c++ == 0) *first = (size_t)(p - hay);
+    return c;
+}
+
+int fs_edit_apply(const char *orig, size_t olen, const FsEdit *e, size_t n,
+                  char **out, size_t *outlen, FsEditWhy *why) {
+    memset(why, 0, sizeof(*why));
+    if (n > FS_EDIT_MAX_EDITS) return -E2BIG;
+    EditAt at[FS_EDIT_MAX_EDITS];
+    size_t total = olen;
+    for (size_t i = 0; i < n; i++) {
+        size_t first = 0, c;
+        why->index = i;
+        if (e[i].old_len == 0) return FS_EEMPTY;
+        if ((c = mem_count(orig, olen, e[i].old_text, e[i].old_len, &first)) == 0)
+            return FS_ENOMATCH;
+        if (c > 1) { why->count = c; return FS_EAMBIG; }
+        at[i] = (EditAt){ first, i };
+        total = total - e[i].old_len + e[i].new_len;
+    }
+    qsort(at, n, sizeof(at[0]), edit_at_cmp);
+    for (size_t k = 1; k < n; k++)
+        if (at[k].off < at[k - 1].off + e[at[k - 1].idx].old_len) {
+            why->index = at[k].idx < at[k - 1].idx ? at[k].idx : at[k - 1].idx;
+            why->other = at[k].idx < at[k - 1].idx ? at[k - 1].idx : at[k].idx;
+            return FS_EOVERLAP;
+        }
+    char *o = malloc(total + 1);
+    if (!o) return -ENOMEM;
+    size_t cur = 0, w = 0;
+    for (size_t k = 0; k < n; k++) {
+        const FsEdit *x = &e[at[k].idx];
+        memcpy(o + w, orig + cur, at[k].off - cur);
+        w += at[k].off - cur;
+        memcpy(o + w, x->new_text, x->new_len);
+        w += x->new_len;
+        cur = at[k].off + x->old_len;
+    }
+    memcpy(o + w, orig + cur, olen - cur);
+    w += olen - cur;
+    o[w] = '\0';
+    *out = o;
+    *outlen = w;
+    return 0;
 }

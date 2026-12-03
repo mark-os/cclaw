@@ -1,5 +1,6 @@
-/* fs.find and fs.grep (src/qjs_fs.c over the walks in src/fs_ops.c, which
- * file_find and file_grep share), run in-process like test_qjs_host_eval.
+/* fs.find, fs.grep and fs.edit (src/qjs_fs.c over src/fs_ops.c, which
+ * file_find, file_grep and file_edit share), run in-process like
+ * test_qjs_host_eval.
  * The refusals under the code-only files enforcer go through the real
  * child in test_fs_code. */
 #define _GNU_SOURCE
@@ -7,6 +8,7 @@
 #include "qjs_helpers.h"
 #include <assert.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 static char W[64];
 
@@ -184,6 +186,115 @@ static void test_grep_deadline(void) {
     free(r);
 }
 
+static char *slurp(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)len + 1);
+    assert(b && fread(b, 1, (size_t)len, f) == (size_t)len);
+    b[len] = '\0';
+    fclose(f);
+    *n = (size_t)len;
+    return b;
+}
+
+/* fs.edit: file_edit's rule through fs_edit_apply. Each row starts from
+ * e.txt holding "alpha\nbeta\nbeta\ngamma\n" with an old mtime; a refused
+ * edit must leave its bytes and its mtime as they were. None of it existed
+ * on e425e44. */
+static void test_edit(void) {
+    static const char *START = "alpha\nbeta\nbeta\ngamma\n";
+    static const struct { const char *code, *want, *after; int want_error; } t[] = {
+        { "JSON.stringify(fs.edit(P, 'alpha', 'ALPHA'))", "{\"edits\":1,\"bytes\":22}",
+          "ALPHA\nbeta\nbeta\ngamma\n", 0 },
+        { "fs.edit(P, [{oldText: 'alpha\\n', newText: ''}, {oldText: 'gamma', newText: 'G'}]).bytes",
+          "12", "beta\nbeta\nG\n", 0 },
+        { "fs.edit(P, {oldText: 'beta\\nbeta', newText: 'b'}).edits", "1", "alpha\nb\ngamma\n", 0 },
+        { "fs.edit(P, 'delta', 'D')", "oldText not found; nothing was changed", NULL, 1 },
+        { "fs.edit(P, 'beta', 'B')", "oldText occurs 2 times — widen the snippet", NULL, 1 },
+        { "fs.edit(P, [{oldText: 'alpha', newText: 'A'}, {oldText: 'beta', newText: 'B'}])",
+          "occurs 2 times (edit 2)", NULL, 1 },
+        { "fs.edit(P, [{oldText: 'alpha\\nbe', newText: 'A'}, {oldText: 'ha\\nbeta\\nbeta', newText: 'B'}])",
+          "edits 1 and 2 change the same text", NULL, 1 },
+        { "fs.edit(P, '', 'x')", "oldText is empty", NULL, 1 },
+        { "fs.edit(P, [{old: 'alpha', new: 'A'}])", "edit 1 is not {oldText, newText}", NULL, 1 },
+        { "fs.edit(P, 'alpha')", "oldText and newText must be strings", NULL, 1 },
+        { "fs.edit(P, [])", "no edits", NULL, 1 },
+        { "fs.edit(P, Array.from({length: 33}, function (_, i) { return {oldText: 'x' + i, newText: ''}; }))",
+          "too many edits", NULL, 1 },
+        { "fs.edit(P, 'alpha', 'A', function () {})", "takes no callback", NULL, 1 },
+        { "fs.edit(W + '/big.txt', 'q', 'r')", "over the 1 MiB an edit reads", NULL, 1 },
+        { "fs.edit(W + '/nope.txt', 'q', 'r')", "nope.txt'): No such file or directory", NULL, 1 },
+        { "fs.edit(W, 'q', 'r')", "Is a directory", NULL, 1 },
+    };
+    char p[512], big[512];
+    snprintf(p, sizeof(p), "%s/e.txt", W);
+    snprintf(big, sizeof(big), "%s/big.txt", W);
+    char *b = malloc((1u << 20) + 2);
+    memset(b, 'q', (1u << 20) + 1);
+    put("big.txt", b, (1u << 20) + 1);
+    free(b);
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        put("e.txt", START, strlen(START));
+        struct timeval old[2] = { { 1000000000, 0 }, { 1000000000, 0 } };
+        assert(utimes(p, old) == 0 && utimes(big, old) == 0);
+        char code[1024];
+        snprintf(code, sizeof(code), "var W = '%s', P = W + '/e.txt'; %s", W, t[i].code);
+        int is_error = 0;
+        char *r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+        size_t n = 0;
+        char *now = slurp(p, &n);
+        struct stat st, bs;
+        assert(stat(p, &st) == 0 && stat(big, &bs) == 0);
+        int ok = r && (t[i].want_error
+            ? is_error && strstr(r, t[i].want) && strcmp(now, START) == 0 &&
+              st.st_mtime == 1000000000 && bs.st_mtime == 1000000000 && bs.st_size == (1 << 20) + 1
+            : !is_error && strcmp(r, t[i].want) == 0 && strcmp(now, t[i].after) == 0);
+        if (!ok) fprintf(stderr, "row %zu %s:\n  got  %s\n  file %s (mtime %lld)\n", i, t[i].code,
+                         r ? r : "(null)", now, (long long)st.st_mtime);
+        assert(ok);
+        free(now);
+        free(r);
+    }
+}
+
+/* The body never becomes a JS value: under a 1 MB heap a file of 1 MiB less
+ * a little, in characters above U+00FF (one 16-bit unit each, so 1 MB as a
+ * string), is edited, where fs.readFile of it is refused for its size and a
+ * ranged read of its one line, which does make the string, runs out of
+ * memory. */
+static void test_edit_heap(void) {
+    size_t n = (1u << 20) - 64;
+    char *b = malloc(n);
+    for (size_t i = 0; i + 1 < n; i += 2) memcpy(b + i, "\xd0\xb6", 2);   /* U+0436 */
+    memcpy(b + n / 2 - (n / 2) % 2, "MARK", 4);
+    put("wide.txt", b, n);
+    free(b);
+    char code[512];
+    snprintf(code, sizeof(code), "var P = '%s/wide.txt'; var r = fs.edit(P, 'MARK', 'DONE');"
+             " var e = '', o = ''; try { fs.readFile(P) } catch (x) { e = x.message }"
+             " try { fs.readFile(P, {lines: [1, 1]}) } catch (x) { o = x.message }"
+             " r.bytes + ' ' + /too large/.test(e) + ' ' + /out of memory/.test(o)", W);
+    setenv("CCLAW_JS_HEAP_MB", "1", 1);
+    int is_error = 0;
+    char *r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+    unsetenv("CCLAW_JS_HEAP_MB");
+    char want[64];
+    snprintf(want, sizeof(want), "%zu true true", n);
+    int ok = r && !is_error && strcmp(r, want) == 0;
+    if (!ok) fprintf(stderr, "heap: %s\n", r ? r : "(null)");
+    assert(ok);
+    free(r);
+    char p[512];
+    snprintf(p, sizeof(p), "%s/wide.txt", W);
+    size_t len = 0;
+    char *now = slurp(p, &len);
+    assert(len == n && memmem(now, len, "DONE", 4) && !memmem(now, len, "MARK", 4));
+    free(now);
+}
+
 int main(void) {
     TEST_INIT();
     snprintf(W, sizeof(W), "/tmp/cclaw_qjs_fs_%d", (int)getpid());
@@ -191,6 +302,8 @@ int main(void) {
     RUN(test_find);
     RUN(test_grep);
     RUN(test_grep_deadline);
+    RUN(test_edit);
+    RUN(test_edit_heap);
     sh("rm -rf %s", W);
     return 0;
 }

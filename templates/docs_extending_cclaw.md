@@ -198,7 +198,7 @@ an unknown option throws an error that names the right one.
   JSON, throws with the URL (and the status, when it is not 2xx). It cannot
   be combined with `save_to` or `markdownify`.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` — workspace-scoped file access. `fs.readFile`
+  `fs.cwd` / `fs.eachLine` / `fs.find` / `fs.grep` / `fs.edit` — workspace-scoped file access. `fs.readFile`
   returns a whole file of up to 2 MiB (a quarter of the heap when that is
   less) and throws for a bigger one, a directory or a FIFO. A bigger file
   reads in parts: `fs.readFile(path, {lines: [from, to]})` returns those
@@ -234,6 +234,14 @@ an unknown option throws an error that names the right one.
   binary files and files over 2 MiB (named alone, they throw: `fs.eachLine`
   reads any size). A pattern that backtracks without end stops at the
   call's timeout. Neither takes a callback.
+  `fs.edit(path, oldText, newText)`, or `fs.edit(path, [{oldText, newText},
+  ...])` for several at once, changes a file without reading it into your
+  script and returns `{edits, bytes}` (the new size). As with `file_edit`,
+  each `oldText` must occur exactly once in the file as it was — when it
+  occurs more often the error says how many times, and a longer snippet
+  fixes it — edits may not overlap, at most 32 go in one call and the file
+  may be up to 1 MiB. A refused edit changes nothing, and the file is
+  replaced whole like `fs.writeFile`.
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images, extra, full}])` — a
   completion from your own model routing list, returned as a string
   (`full: true` returns `{text, model, id, status, body}`; `extra` is merged

@@ -436,9 +436,6 @@ int tool_file_find_register(ToolRegistry *reg, FileReadCtx *ctx) {
 
 /* ── file_edit (search/replace) ───────────────────────────────────────── */
 
-#define FILE_EDIT_MAX_EDITS 32
-#define FILE_EDIT_MAX_FILE (1024 * 1024)
-
 static const char *FILE_EDIT_PARAMS_JSON =
     "{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"description\":\"File to edit (relative or absolute)\"},"
@@ -448,37 +445,6 @@ static const char *FILE_EDIT_PARAMS_JSON =
     "\"newText\":{\"type\":\"string\",\"description\":\"Replacement text\"}},"
     "\"required\":[\"oldText\",\"newText\"]}}"
     "},\"required\":[\"path\",\"edits\"]}";
-
-typedef struct {
-    char *old_text; size_t old_len;
-    char *new_text; size_t new_len;
-    size_t off;
-} EditOp;
-
-static int mem_count(const char *hay, size_t hlen, const char *ned, size_t nlen) {
-    if (nlen == 0 || nlen > hlen) return 0;
-    int c = 0;
-    for (size_t i = 0; i + nlen <= hlen;) {
-        if (memcmp(hay + i, ned, nlen) == 0) { c++; i += nlen; } else i++;
-    }
-    return c;
-}
-
-static long mem_offset(const char *hay, size_t hlen, const char *ned, size_t nlen) {
-    if (nlen == 0 || nlen > hlen) return -1;
-    for (size_t i = 0; i + nlen <= hlen; i++)
-        if (memcmp(hay + i, ned, nlen) == 0) return (long)i;
-    return -1;
-}
-
-static int edit_off_cmp(const void *a, const void *b) {
-    size_t oa = ((const EditOp *)a)->off, ob = ((const EditOp *)b)->off;
-    return (oa > ob) - (oa < ob);
-}
-
-static void edits_free(EditOp *e, int n) {
-    for (int i = 0; i < n; i++) { free(e[i].old_text); free(e[i].new_text); }
-}
 
 static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_error) {
     const char *req_path = run_tool_param_str(q, "path");
@@ -491,7 +457,7 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     if (!pairs || pn < 2 || (pn % 2) != 0)
         return tool_fail(is_error, "error: missing or invalid 'edits' array");
     size_t nreq = pn / 2;
-    if (nreq > FILE_EDIT_MAX_EDITS) return tool_fail(is_error, "error: too many edits");
+    if (nreq > FS_EDIT_MAX_EDITS) return tool_fail(is_error, "error: too many edits");
 
     char fullpath[PATH_MAX * 2];
     if (req_path[0] == '/') snprintf(fullpath, sizeof(fullpath), "%s", req_path);
@@ -507,59 +473,32 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
     }
     char *orig = NULL;
     size_t olen = 0;
-    int rc = fs_read_all(fd, FILE_EDIT_MAX_FILE, &orig, &olen);
+    int rc = fs_read_all(fd, FS_EDIT_MAX_FILE, &orig, &olen);
     close(fd);
     if (rc == FS_ETOOBIG) return tool_fail(is_error, "error: file too large");
     if (rc) return tool_fail(is_error, "error: cannot read file: %s", fs_strerror(rc, 0));
 
-    EditOp ops[FILE_EDIT_MAX_EDITS];
-    int nedits = 0;
-    char *errmsg = NULL;
+    /* The wire's length-0 = NULL convention: an empty newText (pure
+     * deletion) arrives as NULL; so would an empty oldText, refused below. */
+    FsEdit edits[FS_EDIT_MAX_EDITS];
     for (size_t e = 0; e < nreq; e++) {
-        /* The wire's length-0 = NULL convention: an empty newText (pure
-         * deletion) arrives as NULL. oldText must be non-empty anyway. */
         const char *op = pairs[e * 2] ? pairs[e * 2] : "";
         const char *np = pairs[e * 2 + 1] ? pairs[e * 2 + 1] : "";
-
-        EditOp *o = &ops[nedits];
-        o->old_text = strdup(op); o->new_text = strdup(np);
-        if (!o->old_text || !o->new_text) { free(o->old_text); free(o->new_text); errmsg = "error: OOM"; break; }
-        o->old_len = strlen(o->old_text);
-        o->new_len = strlen(o->new_text);
-
-        if (o->old_len == 0) { free(o->old_text); free(o->new_text); errmsg = "error: oldText is empty"; break; }
-        int matches = mem_count(orig, olen, o->old_text, o->old_len);
-        if (matches == 0) { free(o->old_text); free(o->new_text); errmsg = "error: oldText not found"; break; }
-        if (matches > 1) { free(o->old_text); free(o->new_text); errmsg = "error: oldText not unique (matches multiple times)"; break; }
-        o->off = (size_t)mem_offset(orig, olen, o->old_text, o->old_len);
-        nedits++;
+        edits[e] = (FsEdit){ op, strlen(op), np, strlen(np) };
     }
-    if (errmsg) { edits_free(ops, nedits); free(orig); return tool_fail(is_error, "%s", errmsg); }
-
-    qsort(ops, (size_t)nedits, sizeof(EditOp), edit_off_cmp);
-    for (int i = 1; i < nedits; i++) {
-        if (ops[i].off < ops[i - 1].off + ops[i - 1].old_len) {
-            edits_free(ops, nedits); free(orig);
-            return tool_fail(is_error, "error: overlapping edits");
-        }
-    }
-
-    size_t new_total = olen;
-    for (int i = 0; i < nedits; i++) new_total = new_total - ops[i].old_len + ops[i].new_len;
-    char *out = malloc(new_total + 1);
-    if (!out) { edits_free(ops, nedits); free(orig); return tool_fail(is_error, "error: OOM"); }
-    size_t cursor = 0, w = 0;
-    for (int i = 0; i < nedits; i++) {
-        size_t chunk = ops[i].off - cursor;
-        memcpy(out + w, orig + cursor, chunk); w += chunk;
-        memcpy(out + w, ops[i].new_text, ops[i].new_len); w += ops[i].new_len;
-        cursor = ops[i].off + ops[i].old_len;
-    }
-    memcpy(out + w, orig + cursor, olen - cursor); w += olen - cursor;
-    out[w] = '\0';
-
-    edits_free(ops, nedits);
+    char *out = NULL;
+    size_t w = 0;
+    FsEditWhy why;
+    rc = fs_edit_apply(orig, olen, edits, nreq, &out, &w, &why);
     free(orig);
+    if (rc) {
+        const char *msg = rc == FS_EEMPTY ? "error: oldText is empty"
+                        : rc == FS_ENOMATCH ? "error: oldText not found"
+                        : rc == FS_EAMBIG ? "error: oldText not unique (matches multiple times)"
+                        : rc == FS_EOVERLAP ? "error: overlapping edits"
+                        : "error: OOM";
+        return tool_fail(is_error, "%s", msg);
+    }
 
     char *fail = replace_whole(ctx, fullpath, out, w, 0, is_error);
     free(out);
@@ -567,7 +506,7 @@ static char *file_edit_run(const RunToolParsed *q, FileReadCtx *ctx, int *is_err
 
     char *res = malloc(48);
     if (!res) return strdup("ok");
-    snprintf(res, 48, "applied %d edit%s", nedits, nedits == 1 ? "" : "s");
+    snprintf(res, 48, "applied %zu edit%s", nreq, nreq == 1 ? "" : "s");
     return res;
 }
 

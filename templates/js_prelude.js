@@ -72,6 +72,10 @@ var API_SPEC = {
                    fixed: "literal", regex: "the pattern itself (a string or a RegExp)" },
         doc: "Lines matching a JS regex (a string or a RegExp; literal:true matches the string as it is) in one file, or in every file under a directory (default '.'; paths relative to it). line counts from 1; text is the line without its newline, cut to 512 bytes around the match (marked …), invalid UTF-8 as U+FFFD. Skips binary files and files over 2 MiB; glob and maxDepth as for fs.find; limit default 200, max 1000, and truncated is true when matches were left out. A pattern that backtracks without end stops at the call's timeout."
     },
+    "fs.edit": {
+        sig: "fs.edit(path, oldText, newText) or fs.edit(path, [{oldText, newText}, ...]) -> {edits, bytes}",
+        doc: "Replace text in a file without reading it into the script: each oldText must occur exactly once in the file as it was (widen the snippet when it occurs more often), edits may not overlap, at most 32 of them, files up to 1 MiB. bytes is the new size. A refused edit changes nothing; the file is replaced whole, so a failed write leaves the old one. No callback."
+    },
     "fs.readdir": {
         sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],
         doc: "The directory's entries, without . and .."

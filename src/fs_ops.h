@@ -30,6 +30,10 @@
 #define FS_ELINK   (-0x10003)  /* a symlink to a file that does not exist */
 #define FS_ELONG   (-0x10004)  /* a line longer than the reader's max */
 #define FS_EBINARY (-0x10005)  /* a NUL in the first 512 bytes: not text */
+#define FS_EEMPTY  (-0x10006)  /* an edit's oldText is empty */
+#define FS_ENOMATCH (-0x10007) /* an edit's oldText is not in the file */
+#define FS_EAMBIG  (-0x10008)  /* an edit's oldText occurs more than once */
+#define FS_EOVERLAP (-0x10009) /* two edits change the same bytes */
 
 /* What a code means, for a message; `write` picks the refusal's wording. */
 const char *fs_strerror(int code, int write);
@@ -190,5 +194,29 @@ struct FsGrep {
 };
 
 int fs_grep(FsGrep *g, const char *path);
+
+/* ── Editing: file_edit and fs.edit ────────────────────────────────────── */
+
+#define FS_EDIT_MAX_FILE  (1024 * 1024)
+#define FS_EDIT_MAX_EDITS 32
+
+typedef struct {
+    const char *old_text; size_t old_len;
+    const char *new_text; size_t new_len;
+} FsEdit;
+
+/* Which edit a refusal is about: index into the caller's edits; for
+ * FS_EAMBIG count is how many times its oldText occurs, for FS_EOVERLAP
+ * other is the edit it overlaps. */
+typedef struct { size_t index, other, count; } FsEditWhy;
+
+/* Apply the edits to orig, each matched against the original: every oldText
+ * must occur exactly once (FS_EEMPTY, FS_ENOMATCH, FS_EAMBIG, checked edit by
+ * edit) and no two may overlap (FS_EOVERLAP). 0 with *out (malloc'd,
+ * NUL-terminated) and *outlen, or a negative code (also -E2BIG for more than
+ * FS_EDIT_MAX_EDITS, -ENOMEM) with *why set. Reading and writing the file is
+ * the caller's: fs_open_read, fs_read_all under FS_EDIT_MAX_FILE, FsReplace. */
+int fs_edit_apply(const char *orig, size_t olen, const FsEdit *edits, size_t n,
+                  char **out, size_t *outlen, FsEditWhy *why);
 
 #endif

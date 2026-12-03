@@ -85,6 +85,8 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "{entries:[{path,type,size,mtime}], truncated}, "
                           "fs.grep(/regex/ or string, path, {glob, ignoreCase, literal, limit}) "
                           "returns {matches:[{path,line,text}], truncated}, "
+                          "fs.edit(path, oldText, newText) (or [{oldText,newText},...]) "
+                          "replaces text that occurs exactly once and returns {edits, bytes}, "
                           "fs.writeFile(path, data) writes a string, or the bytes of a "
                           "Uint8Array/ArrayBuffer, and returns bytes written, "
                           "fs.readdir(path) returns [{name,type},...], "

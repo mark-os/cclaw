@@ -388,6 +388,73 @@ static void test_stop_is_prompt(void) {
     }
 }
 
+/* An upstream that answers after a silence, then stays silent with the
+ * connection open — a slow server, then a peer that never closes. */
+static void *slow_upstream(void *arg) {
+    int lfd = *(int *)arg;
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int c = accept(lfd, NULL, NULL);
+    if (c < 0) return NULL;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char b[64];
+    if (read(c, b, sizeof(b)) > 0) {
+        nanosleep(&(struct timespec){ .tv_sec = 1, .tv_nsec = 500 * 1000 * 1000 }, NULL);
+        write(c, "PONG\n", 5);
+    }
+    while (read(c, b, sizeof(b)) > 0) {}   /* until the relay lets go */
+    close(c);
+    return NULL;
+}
+
+/* The relay has no idle limit of its own — a fixed 30 s one cut any server
+ * slower than that to its first byte, whatever timeout the call had (reproduced
+ * by hand: EOF at 30 s for a 31 s silence). The call bounds it instead, which
+ * holds only if proxy_stop ends a relay both ends are still holding open: on
+ * the old code the stop below waited for a side to close (here the mock's own
+ * 5 s read timeout; 30 s in the field) and failed the 1 s bound. */
+static void test_relay_silence_bounded_by_call(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 4) == 0);
+    socklen_t al = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &al) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, slow_upstream, &lfd);
+
+    char *hosts[] = {"127.0.0.1"};
+    ProxyContext ctx;
+    assert(proxy_start(&ctx, tmpdir, hosts, 1) == 0);
+    int fd = uds_connect(proxy_sock_path(&ctx));
+    assert(fd >= 0);
+    char req[64], resp[64];
+    int rn = snprintf(req, sizeof(req), "127.0.0.1:%d\n", ntohs(sa.sin_port));
+    assert(write(fd, req, (size_t)rn) == rn);
+    assert(read_line(fd, resp, sizeof(resp)) > 0 && strncmp(resp, "OK", 2) == 0);
+
+    /* The answer after the silence comes through. */
+    assert(write(fd, "PING\n", 5) == 5);
+    assert(read_line(fd, resp, sizeof(resp)) > 0 && strcmp(resp, "PONG\n") == 0);
+
+    /* Both ends now silent and open: the call ending must end the relay. */
+    double t0 = mono_ms();
+    proxy_stop(&ctx);
+    double dt = mono_ms() - t0;
+    if (dt >= 1000.0) {
+        printf("  FAIL: proxy_stop with a live relay took %.0f ms\n", dt);
+        exit(1);
+    }
+    char b[8];
+    assert(read(fd, b, sizeof(b)) == 0);   /* the child sees the tunnel close */
+    close(fd);
+    pthread_join(th, NULL);
+    close(lfd);
+}
+
 int main(void) {
     TEST_INIT();
     alarm(10);
@@ -404,6 +471,7 @@ int main(void) {
     RUN(test_connect_bad_preamble);
     RUN(test_relay_cap);
     RUN(test_pending_cap);
+    RUN(test_relay_silence_bounded_by_call);
 
     cleanup_tmpdir();
     return 0;

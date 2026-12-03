@@ -295,23 +295,36 @@ static void relay_release(ProxyContext *ctx) {
     pthread_mutex_unlock(&ctx->mu);
 }
 
-/* Relay data bidirectionally between two fds until one closes.
+/* Relay data bidirectionally between two fds until one closes, or until
+ * proxy_stop closes the stop pipe (stop_fd).
+ *
+ * No idle limit of its own: a server may be silent for as long as the tool
+ * call lets it (a slow first byte, a long poll, a background job's quiet
+ * stretch), and a fixed one cut every such connection at that mark whatever
+ * timeout the call was given. The call is the bound — the broker drains the
+ * child to its deadline, then proxy_stop wakes every relay through stop_fd —
+ * so a remote that vanished without a FIN pins one relay slot until the call
+ * ends, no longer.
+ *
  * net_shim.c's splice_both() is a near-identical loop — deliberately NOT
  * shared. net_shim is a separate translation unit specifically so it links
  * no policy/resolver/secret/DB symbols (see its file header); merging this
  * into a shared helper module risks that isolation growing over time. Leave
  * the duplication. */
-static void relay(int fd1, int fd2) {
-    struct pollfd fds[2];
+static void relay(int fd1, int fd2, int stop_fd) {
+    struct pollfd fds[3];
     fds[0].fd = fd1;
     fds[0].events = POLLIN;
     fds[1].fd = fd2;
     fds[1].events = POLLIN;
+    fds[2].fd = stop_fd;
+    fds[2].events = POLLIN;
 
     char buf[RELAY_BUF_SIZE];
     while (1) {
-        int ret = poll(fds, 2, 30000);
-        if (ret <= 0) break;
+        int ret = poll(fds, 3, -1);
+        if (ret < 0 && errno == EINTR) continue;
+        if (ret <= 0 || fds[2].revents) break;
 
         for (int i = 0; i < 2; i++) {
             if (fds[i].revents & (POLLIN | POLLHUP)) {
@@ -616,7 +629,7 @@ static void handle_client(ProxyContext *ctx, int client_fd) {
         return;
     }
 
-    relay(client_fd, remote_fd);
+    relay(client_fd, remote_fd, ctx->stop_pipe[0]);
     close(remote_fd);
     close(client_fd);
     relay_release(ctx);
@@ -707,6 +720,7 @@ int proxy_bind(ProxyContext *ctx, const char *dir,
                char **deny_rules, size_t deny_count) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->listen_fd = -1;
+    ctx->stop_pipe[0] = ctx->stop_pipe[1] = -1;
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_cond_init(&ctx->conn_cond, NULL);
     ctx->hosts = hosts;          /* borrowed — must outlive the proxy */
@@ -808,6 +822,9 @@ fail:
  * and in the broker after forking the sandbox. Returns 0 on success. */
 int proxy_serve(ProxyContext *ctx) {
     if (ctx->listen_fd < 0) return -1;
+    /* Made here, after the broker's fork, so the sandbox child never holds
+     * the write end: closing it is what wakes the relays (proxy_stop). */
+    if (pipe2(ctx->stop_pipe, O_CLOEXEC) != 0) return -1;
     ctx->running = 1;
     if (thread_spawn(&ctx->thread, 0, proxy_loop, ctx) != 0) {
         ctx->running = 0;
@@ -829,11 +846,24 @@ void proxy_stop(ProxyContext *ctx) {
         pthread_join(ctx->thread, NULL);
         ctx->thread_started = 0;
     }
+    /* No new conn_threads now. End the live relays — they have no idle
+     * limit, so a connection the child left open (a stray grandchild, a
+     * remote gone without a FIN) would otherwise hold this wait for good.
+     * Closing the write end is sticky: a relay not yet in poll() sees it on
+     * arrival. */
+    if (ctx->stop_pipe[1] >= 0) {
+        close(ctx->stop_pipe[1]);
+        ctx->stop_pipe[1] = -1;
+    }
     /* Wait for all in-flight conn_threads to finish */
     pthread_mutex_lock(&ctx->mu);
     while (ctx->conn_active > 0)
         pthread_cond_wait(&ctx->conn_cond, &ctx->mu);
     pthread_mutex_unlock(&ctx->mu);
+    if (ctx->stop_pipe[0] >= 0) {
+        close(ctx->stop_pipe[0]);
+        ctx->stop_pipe[0] = -1;
+    }
     if (ctx->listen_fd >= 0) {
         close(ctx->listen_fd);
         ctx->listen_fd = -1;

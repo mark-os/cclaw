@@ -170,6 +170,12 @@ Proxy → Client: "OK\n"                   (connection established)
 [bidirectional byte relay after OK]
 ```
 
+The relay has no idle limit of its own: a connection may be silent for as
+long as the tool call runs (a slow first byte, a long poll, a quiet
+background job). The call is the bound — when it ends, `proxy_stop()` closes
+every relay still open, so a server that vanished without closing holds one
+relay slot until then and no longer.
+
 That preamble is the whole protocol. The decision behind it is
 `proxy_decide()` (`src/proxy.c`): allowlist, then for a hostname one
 resolution and the SSRF filter, and the proxy dials the address it kept. A

@@ -41,6 +41,8 @@ typedef struct {
     int running;            /* set to 0 to stop */
     pthread_t thread;       /* accept-loop thread (valid if thread_started) */
     int thread_started;
+    int stop_pipe[2];       /* proxy_stop closes [1] to end the relays, which
+                               poll [0]; -1 until proxy_serve */
     int relay_count;            /* live relays (guarded by mu) */
     pthread_mutex_t mu;         /* guards the counters and lists below */
     int conn_active;            /* in-flight conn_threads (guarded by mu) */

@@ -35,7 +35,22 @@ typedef struct {
     size_t saved_bytes;
     int truncated;    /* 1 = the body was cut at JS_HTTP_BODY_MAX */
     char content_type[128];   /* Content-Type header value, "" if absent */
+    char *headers;    /* the final response's header lines (heap), or NULL */
+    size_t headers_len;
 } JsHttpResult;
+
+/* The most header bytes a result keeps: past it, whole lines are dropped. */
+#define JS_HTTP_HEADERS_MAX (16u * 1024)
+
+/* The next header in a block of header lines as kept in JsHttpResult (the
+ * server's bytes: untrusted). Lines end at "\n" (a "\r" before it is
+ * dropped). A line that is not "name: value" with name an RFC 9110 token
+ * that fits in ncap-1 bytes is skipped, and so is an obsolete folded
+ * continuation line (one starting with a space or tab). 1 with name
+ * lower-cased and NUL-terminated and [*val, *val + *vlen) the value without
+ * the white space around it; 0 when no header is left. *p advances. */
+int js_http_header_next(const char **p, const char *end, char *name, size_t ncap,
+                        const char **val, size_t *vlen);
 
 /* Execute an HTTP fetch. Egress is enforced per-hop by the broker proxy
  * (HTTP_PROXY → net_shim → decide(), or proxy_unix), NOT a pre-flight

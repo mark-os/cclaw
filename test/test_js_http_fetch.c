@@ -408,6 +408,88 @@ static void test_parse_json(void) {
     mock_server_stop();
 }
 
+/* Header lines are the server's bytes. Each row is a block as http_do keeps
+ * it and the headers js_http_header_next takes out of it, as "name=value;".
+ * Malformed lines are skipped, never misread: no colon, an empty or
+ * non-token name (a space before the colon, a NUL, a control byte), a name
+ * too long for the buffer, a folded continuation line; bare "\n" and a
+ * missing last newline still end a line. */
+static void test_header_parse(void) {
+    static const struct { const char *in; size_t len; const char *want; } t[] = {
+        { "Content-Type: text/html\r\nX-A:  1 \r\n", 0, "content-type=text/html;x-a=1;" },
+        { "ETag: \"abc\"\nLAST: x", 0, "etag=\"abc\";last=x;" },
+        { "Empty:\r\nX: \t\r\n", 0, "empty=;x=;" },
+        { "no colon here\r\nOK: 1\r\n", 0, "ok=1;" },
+        { ": novalue\r\nBad Name: 2\r\nBad\x01: 3\r\nOK: 4\r\n", 0, "ok=4;" },
+        { " folded: 5\r\n\tcont\r\nA: b: c\r\n", 0, "a=b: c;" },
+        { "N\0ul: 6\r\nZ: 7\r\n", 14, "z=7;" },
+        { "V: has\0nul\r\n", 12, "v=has\\0nul;" },
+        { "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA: long\r\nB: 8\r\n", 0, "b=8;" },
+        { "\r\n\r\n\n", 0, "" },
+        { "", 0, "" },
+        { "C:\r", 0, "c=;" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        const char *p = t[i].in, *end = p + (t[i].len ? t[i].len : strlen(p));
+        char name[64], got[256] = "";
+        const char *v;
+        size_t vl;
+        while (js_http_header_next(&p, end, name, sizeof(name), &v, &vl)) {
+            size_t o = strlen(got);
+            snprintf(got + o, sizeof(got) - o, "%s=", name);
+            for (size_t k = 0; k < vl; k++) {
+                o = strlen(got);
+                snprintf(got + o, sizeof(got) - o, v[k] ? "%c" : "\\0", v[k]);
+            }
+            o = strlen(got);
+            snprintf(got + o, sizeof(got) - o, ";");
+        }
+        if (strcmp(got, t[i].want)) printf("    row %zu: got [%s] want [%s]\n", i, got, t[i].want);
+        assert(strcmp(got, t[i].want) == 0);
+    }
+}
+
+/* http_request's headers: the final response's only (a redirect hop's are
+ * dropped), names lower-cased, a repeated header comma-joined. None of it
+ * existed on the commit before. */
+static void test_response_headers(void) {
+    int port = mock_server_start();
+    assert(port > 0);
+    const char *hop[] = { "Location: /v1/chat/completions", "X-Hop: 1", NULL };
+    const char *fin[] = { "X-Dup: a", "x-dup: b", "X-Mixed-Case: Yes", NULL };
+    mock_server_enqueue_with_headers(302, "", hop);
+    mock_server_enqueue_with_headers(200, "ok", fin);
+    char code[512];
+    snprintf(code, sizeof(code), "var h = http_request('http://127.0.0.1:%d/v1/chat/completions').headers;"
+             " [h['x-dup'], h['x-mixed-case'], 'x-hop' in h, 'location' in h,"
+             " typeof h['content-length']].join('|')", port);
+    int is_error = 0;
+    char *r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+    int ok = r && !is_error && strcmp(r, "a, b|Yes|false|false|string") == 0 &&
+             mock_server_request_count() == 2;   /* the redirect was followed */
+    if (!ok) printf("    headers: %s\n", r ? r : "(null)");
+    assert(ok);
+    free(r);
+    /* 40 headers of 1000 bytes: no more than the 16 KiB cap is kept */
+    static char big[40][1024];
+    const char *many[41];
+    for (int i = 0; i < 40; i++) {
+        snprintf(big[i], sizeof(big[i]), "X-Big-%02d: %0990d", i, 0);
+        many[i] = big[i];
+    }
+    many[40] = NULL;
+    mock_server_enqueue_with_headers(200, "ok", many);
+    snprintf(code, sizeof(code), "var h = http_request('http://127.0.0.1:%d/v1/chat/completions').headers;"
+             " var n = Object.keys(h).filter(function (k) { return /^x-big/.test(k); }).length;"
+             " (n > 5 && n < 17) + ' ' + h['x-big-00'].length", port);
+    r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+    ok = r && !is_error && strcmp(r, "true 990") == 0;
+    if (!ok) printf("    headers cap: %s\n", r ? r : "(null)");
+    assert(ok);
+    free(r);
+    mock_server_stop();
+}
+
 int main(void) {
     TEST_INIT();
     printf("test_js_http_fetch:\n");
@@ -415,5 +497,7 @@ int main(void) {
     RUN(test_method_body);
     RUN(test_binary_download);
     RUN(test_parse_json);
+    RUN(test_header_parse);
+    RUN(test_response_headers);
     return 0;
 }

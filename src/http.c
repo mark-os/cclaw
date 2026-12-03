@@ -76,10 +76,27 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     return b->oom ? 0 : bytes;
 }
 
+typedef struct {
+    HttpResponse *resp;
+    size_t keep;          /* opts->keep_headers */
+} HeaderCtx;
+
+/* The final response's header lines, for a caller that asked: a status line
+ * starts a response over (curl reports every hop's headers), and a line
+ * that would pass the cap is dropped whole. */
+static void keep_header(HeaderCtx *h, const char *buf, size_t bytes) {
+    Buf *b = &h->resp->headers;
+    if (bytes >= 5 && memcmp(buf, "HTTP/", 5) == 0) { b->len = 0; return; }
+    if (bytes <= 2 && (buf[0] == '\r' || buf[0] == '\n')) return;   /* the blank end */
+    if (b->len + bytes <= h->keep) buf_append(b, buf, bytes);
+}
+
 /* capture Retry-After and Content-Type headers */
 static size_t header_cb(char *buf, size_t size, size_t nmemb, void *userdata) {
     size_t bytes = size * nmemb;
-    HttpResponse *resp = userdata;
+    HeaderCtx *hc = userdata;
+    HttpResponse *resp = hc->resp;
+    if (hc->keep && bytes) keep_header(hc, buf, bytes);
 
     /* Case-insensitive header matching */
     if (bytes > 12) {
@@ -304,7 +321,8 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
 
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, resp);
+    HeaderCtx hctx = { resp, opts->keep_headers };
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
 
     /* Wire-level debug: headers, TLS info, timing — gated on TRACE so it costs
      * nothing at lower levels. Skips DATA_IN/DATA_OUT (body) to avoid logging
@@ -382,4 +400,5 @@ void http_response_free(HttpResponse *resp) {
     free(resp->data);
     resp->data = NULL;
     resp->len = 0;
+    buf_free(&resp->headers);
 }

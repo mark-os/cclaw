@@ -169,8 +169,11 @@ them all, and `help('fs.readFile')` gives one call's options; a wrong name or
 an unknown option throws an error that names the right one.
 
 - `http_request(url[, {method, body, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes, parse}])` —
-  synchronous HTTP, returns `{status, content_type, body}` (and
-  `truncated: true` when the body passed 2 MB and was cut); on transport
+  synchronous HTTP, returns `{status, content_type, headers, body}` (and
+  `truncated: true` when the body passed 2 MB and was cut). `headers` is the
+  final response's, after any redirect: names lower-cased
+  (`r.headers['retry-after']`), a repeated header's values joined with
+  `', '`, up to 16 KiB of them. On transport
   failure it returns `{status: -1, body: "", error}` instead of throwing
   (`body` is always a string) — when your host grants do not cover the URL,
   `error` names the grant to request and `denied` is `true`. A request `body`
@@ -310,6 +313,9 @@ an unknown option throws an error that names the right one.
   The tree costs roughly **3× the document**, so the 8MB default heap
   (`js_heap_mb`) takes documents up to ~3MB; nesting is capped at 128 levels.
   Past that, fetch a narrower feed — the OOM message quotes the live limit.
+- `sleep(ms)` — wait that many milliseconds (between polls, after a 429).
+  It throws at once, without waiting, when `ms` is more than the time left
+  before the call's timeout.
 - `getConfig(key)` — this extension's own `config[]` value (registry key
   `<name>.<key>`), string or `null`, read-only. The twin of `channel.getConfig`
   on the channel surface. Values are resolved before the sandbox is entered;

@@ -5,6 +5,7 @@
  * requests. Owns the HttpResponse buffer and the response-size cap.
  */
 
+#include "buf.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,11 @@ typedef struct {
     double ttfb;            /* CURLINFO_STARTTRANSFER_TIME — first byte received */
     double tls_time;        /* CURLINFO_APPCONNECT_TIME — TLS handshake */
     int conn_reused;        /* 1 if CURLINFO_NUM_CONNECTS == 0 */
+    /* With opts->keep_headers: the header lines of the final response as
+     * they came ("Name: value\r\n" each, status line left out), restarted at
+     * every status line (a redirect hop, a 100 Continue, a proxy's CONNECT
+     * answer), whole lines only up to keep_headers bytes. */
+    Buf headers;
 } HttpResponse;
 
 /* Streaming upload read callback */
@@ -51,6 +57,9 @@ typedef struct {
      * and this process resolves no name and opens no inet socket of its own.
      * What enforces network levels in cclaw's own code (NE_CODE). */
     const char *proxy_unix;
+    /* 0, or keep the final response's header lines in resp->headers, at
+     * most this many bytes of them. */
+    size_t keep_headers;
 } HttpRequestOpts;
 
 /* General-purpose HTTP request. Returns HTTP status, -1 on curl error, -2 on timeout. */

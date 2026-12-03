@@ -482,6 +482,34 @@ static void test_heap_hint(void) {
     unsetenv("CCLAW_JS_HEAP_MB");
 }
 
+/* sleep(ms) waits, and refuses at once — without sleeping into the kill —
+ * a wait longer than the time left before the call's deadline. sleep did
+ * not exist on a692df7. */
+static void test_sleep(void) {
+    static const struct { const char *code, *want; int timeout, err; int64_t min_ms, max_ms; } t[] = {
+        { "sleep(120); 'done'", "done", 10, 0, 115, 2000 },
+        { "sleep(0); 'zero'", "zero", 10, 0, 0, 1000 },
+        { "sleep(5000)", "ms are left before this call's timeout", 2, 1, 0, 500 },
+        { "try { sleep(5000) } catch (e) { e instanceof RangeError }", "true", 2, 0, 0, 500 },
+        { "sleep('1')", "ms is a number of milliseconds", 10, 1, 0, 500 },
+        { "sleep(-1)", "ms is a number of milliseconds", 10, 1, 0, 500 },
+        { "sleep(NaN)", "ms is a number of milliseconds", 10, 1, 0, 500 },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        int is_error = 0;
+        int64_t t0 = qjs_now_ms();
+        char *r = qjs_eval_run(t[i].code, NULL, NULL, NULL, t[i].timeout, &is_error);
+        int64_t took = qjs_now_ms() - t0;
+        int ok = r && (t[i].err ? is_error && strstr(r, t[i].want)
+                                : !is_error && !strcmp(r, t[i].want)) &&
+                 took >= t[i].min_ms && took < t[i].max_ms;
+        if (!ok) fprintf(stderr, "row %zu %s (%lld ms): %s\n", i, t[i].code, (long long)took,
+                         r ? r : "(null)");
+        assert(ok);
+        free(r);
+    }
+}
+
 int main(void) {
     TEST_INIT();
     setup();
@@ -495,6 +523,7 @@ int main(void) {
     RUN(test_console_capture);
     RUN(test_prelude_traps);
     RUN(test_api_spec_matches_bindings);
+    RUN(test_sleep);
     RUN(test_heap_hint);
     cleanup();
     return 0;

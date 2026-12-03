@@ -18,12 +18,12 @@ var __console_buf = [];
 
 var API_SPEC = {
     http_request: {
-        sig: "http_request(url, opts?) -> {status, content_type, body, truncated?, error?, denied?}; with save_to {status, path, bytes}; with parse:'json' body is the parsed value",
+        sig: "http_request(url, opts?) -> {status, content_type, headers, body, truncated?, error?, denied?}; with save_to {status, path, bytes}; with parse:'json' body is the parsed value",
         opts: ["method", "headers", "body", "timeout", "markdownify", "save_to", "max_bytes", "parse"],
         aliases: { data: "body", json: "body: JSON.stringify(obj) to send, parse:'json' to read", form: "body (a string)",
                    timeout_ms: "timeout (seconds)", params: "a query string in the url",
                    query: "a query string in the url", responseType: "save_to:'file' for binary" },
-        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). A transport failure returns status -1 and error instead of throwing. parse:'json' parses the body from its bytes, at about half the heap of JSON.parse(r.body): null when empty, and a cut or invalid body throws."
+        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). headers is the final response's (after redirects): names lower-cased, a repeated header's values joined with ', ', up to 16 KiB of them. A transport failure returns status -1 and error instead of throwing. parse:'json' parses the body from its bytes, at about half the heap of JSON.parse(r.body): null when empty, and a cut or invalid body throws."
     },
     LLM: {
         sig: "LLM(prompt | {messages:[{role, content}]}, opts?) -> string; with full:true {text, model, id, status, body}",
@@ -32,6 +32,10 @@ var API_SPEC = {
                    systemPrompt: "system", max_output_tokens: "max_tokens", image: "images",
                    tools: "extra: {tools: [...]}", timeout_ms: "timeout (seconds)" },
         doc: "One completion on your own routed models. model substring-matches a route; purpose 'utility' uses the cheaper list; images are file paths; extra merges into the provider request; timeout is seconds (default 120, max 600). Throws when every candidate fails."
+    },
+    sleep: {
+        sig: "sleep(ms)",
+        doc: "Wait ms milliseconds (between polls of an API, after a 429). It throws at once, without waiting, when ms is more than the time left before the call's timeout."
     },
     getConfig: {
         sig: "getConfig(key) -> value | null",
@@ -137,8 +141,8 @@ var MISSING = {
     require: "there are no modules; fs, http_request, LLM, XML and HTML are already globals",
     fetch: "use http_request(url, {method, headers, body}): it is synchronous and returns {status, body}",
     Buffer: "fs.writeFile takes a Uint8Array for bytes, and http_request(url, {save_to:'file'}) downloads binary",
-    setTimeout: "there is no event loop: code runs top to bottom, and http_request and LLM block until done",
-    setInterval: "there is no event loop: code runs top to bottom, and http_request and LLM block until done",
+    setTimeout: "there is no event loop: code runs top to bottom, and http_request and LLM block until done; sleep(ms) waits",
+    setInterval: "there is no event loop: code runs top to bottom; loop with sleep(ms) between rounds",
     "process.env": "a setting is getConfig(key), and a secret is {{SECRET:NAME}} inside a string",
     "process.cwd": "use fs.cwd()",
     "process.argv": "a file run with filename gets its arguments as args",

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ── Fetch-boundary {{SECRET:name}} resolution ─────────────────── */
@@ -168,6 +169,37 @@ static void js_secret_binding_check(const char *url, const unsigned char *used,
 
 static JSValue parse_json_bytes(JSContext *ctx, const char *buf, size_t len, const char *who);
 static int opt_parse_json(JSContext *ctx, JSValueConst opts, const char *who);
+
+/* The final response's headers as {name: value}: names lower-cased, a
+ * repeated header's values joined with ", ". Defined as own properties, so
+ * a header named __proto__ is a header and not the object's prototype. */
+static JSValue http_headers_object(JSContext *ctx, const char *raw, size_t len) {
+    JSValue o = JS_NewObject(ctx);
+    if (JS_IsException(o) || !raw) return o;
+    const char *p = raw, *end = raw + len, *v;
+    char name[256];
+    size_t vl;
+    while (js_http_header_next(&p, end, name, sizeof(name), &v, &vl)) {
+        JSValue old = JS_GetPropertyStr(ctx, o, name), val;
+        if (JS_IsString(old)) {
+            size_t ol = 0;
+            const char *os = JS_ToCStringLen(ctx, &ol, old);
+            Buf b = {0};
+            if (os) buf_append(&b, os, ol);
+            buf_append(&b, ", ", 2);
+            buf_append(&b, v, vl);
+            if (os) JS_FreeCString(ctx, os);
+            val = b.oom ? JS_ThrowOutOfMemory(ctx) : JS_NewStringLen(ctx, b.data, b.len);
+            buf_free(&b);
+        } else {
+            val = JS_NewStringLen(ctx, v, vl);
+        }
+        JS_FreeValue(ctx, old);
+        if (JS_IsException(val)) { JS_FreeValue(ctx, o); return val; }
+        JS_DefinePropertyValueStr(ctx, o, name, val, JS_PROP_C_W_E);
+    }
+    return o;
+}
 
 static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv) {
@@ -321,6 +353,7 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
     JSValue result = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, result, "status", JS_NewInt32(ctx, r.status));
     JS_SetPropertyStr(ctx, result, "content_type", JS_NewString(ctx, r.content_type));
+    JS_SetPropertyStr(ctx, result, "headers", http_headers_object(ctx, r.headers, r.headers_len));
     if (r.truncated) JS_SetPropertyStr(ctx, result, "truncated", JS_TRUE);
 
     if (r.status < 0) {
@@ -873,6 +906,30 @@ static JSValue js_fs_cwd(JSContext *ctx, JSValueConst this_val,
     return JS_NewString(ctx, buf);
 }
 
+/* ── sleep(ms) ─────────────────────────────────────────────────────
+ * Blocks the script, as everything here does. A wait that would pass the
+ * call's deadline is refused before it starts: sleeping into the kill would
+ * lose what the script has done, and the error says what is left. */
+static JSValue js_sleep(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    double ms = -1;
+    if (argc < 1 || !JS_IsNumber(argv[0]) || JS_ToFloat64(ctx, &ms, argv[0]) != 0 ||
+        !(ms >= 0) || ms > 9e15)
+        return JS_ThrowTypeError(ctx, "sleep(ms): ms is a number of milliseconds, 0 or more");
+    QjsRuntime *q = JS_GetRuntimeOpaque(JS_GetRuntime(ctx));
+    if (q && q->deadline_ms != QJS_NO_DEADLINE) {
+        int64_t left = q->deadline_ms - qjs_now_ms();
+        if (ms > (double)left)
+            return JS_ThrowRangeError(ctx, "sleep(%.0f): only %lld ms are left before this"
+                                      " call's timeout — sleep less, or pass js_eval a longer"
+                                      " timeout", ms, (long long)(left < 0 ? 0 : left));
+    }
+    int64_t w = (int64_t)ms;
+    struct timespec ts = { (time_t)(w / 1000), (long)(w % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    return JS_UNDEFINED;
+}
+
 /* ── Rendering a value for the reader (result and console.log) ─── */
 
 /* What the model reads for a value: a string as it is, an object or array
@@ -1005,6 +1062,8 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     JS_SetPropertyStr(ctx, global, "getConfig",
         JS_NewCFunctionData(ctx, js_tool_get_config, 1, 0, 1, &cfg));
     JS_FreeValue(ctx, cfg);   /* JS_NewCFunctionData dups its data */
+
+    JS_SetPropertyStr(ctx, global, "sleep", JS_NewCFunction(ctx, js_sleep, "sleep", 1));
 
     /* http_request */
     JS_SetPropertyStr(ctx, global, "http_request",

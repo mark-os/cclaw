@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "js_http_fetch.h"
+#include "buf.h"
 #include "fs_ops.h"
 #include "http.h"
 #include "host_match.h"
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +82,7 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
         .user_agent = "cclaw/1.0",
         .sink = sink,
         .proxy_unix = proxy_unix,
+        .keep_headers = JS_HTTP_HEADERS_MAX,
     };
 
     HttpResponse resp = {0};
@@ -128,6 +131,8 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
     r.body_len = resp.len;
     r.truncated = resp.truncated;
     memcpy(r.content_type, resp.content_type, sizeof(r.content_type));
+    r.headers_len = resp.headers.len;
+    r.headers = buf_take(&resp.headers);
     /* Transfer ownership — don't free resp.data */
     return r;
 }
@@ -135,8 +140,38 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
 void js_http_result_free(JsHttpResult *r) {
     free(r->body);
     free(r->error);
+    free(r->headers);
     r->body = NULL;
     r->error = NULL;
+    r->headers = NULL;
+}
+
+static int is_tchar(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           (c && strchr("!#$%&'*+-.^_`|~", c));
+}
+
+int js_http_header_next(const char **p, const char *end, char *name, size_t ncap,
+                        const char **val, size_t *vlen) {
+    while (*p < end) {
+        const char *s = *p, *nl = memchr(s, '\n', (size_t)(end - s));
+        const char *e = nl ? nl : end;
+        *p = nl ? nl + 1 : end;
+        if (e > s && e[-1] == '\r') e--;
+        const char *c = s;
+        while (c < e && is_tchar((unsigned char)*c)) c++;
+        size_t n = (size_t)(c - s);
+        if (n == 0 || c == e || *c != ':' || n >= ncap) continue;
+        for (size_t i = 0; i < n; i++) name[i] = (char)tolower((unsigned char)s[i]);
+        name[n] = '\0';
+        const char *v = c + 1;
+        while (v < e && (*v == ' ' || *v == '\t')) v++;
+        while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
+        *val = v;
+        *vlen = (size_t)(e - v);
+        return 1;
+    }
+    return 0;
 }
 
 int js_http_url_host(const char *url, char *out, size_t cap) {

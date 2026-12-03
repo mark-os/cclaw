@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -928,6 +929,12 @@ int run_tool_main(void) {
         for (int fd = 4; fd < (int)maxfd; fd++)
             close(fd);
     }
+
+    /* No core file, soft or hard, for this child or anything it runs: it
+     * holds interpolated secrets, and a core_pattern that writes a plain
+     * file would leave its memory in the working directory. */
+    struct rlimit no_core = { 0, 0 };
+    setrlimit(RLIMIT_CORE, &no_core);
 
     /* Syslog for this process family (proxy denials, sandbox failures) —
      * after the blanket close (openlog opens a socket fd). The parent passes

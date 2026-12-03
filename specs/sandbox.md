@@ -148,8 +148,9 @@ away (`0x1c` is a host with Landlock and seccomp and no user namespaces,
 
 ## Under every plan
 
-Empty-env exec, fd hygiene, `PR_SET_PDEATHSIG`, the row's rlimits when
-non-zero, and `HOME`/`PATH`/`TMPDIR`:
+Empty-env exec, fd hygiene, `PR_SET_PDEATHSIG`, `RLIMIT_CORE` 0 (soft and
+hard: the child holds interpolated secrets, and a crash must not write them
+to a core file), the row's rlimits when non-zero, and `HOME`/`PATH`/`TMPDIR`:
 
 - **`HOME`** is the agent workspace under any files enforcer: rw, persistent,
   the one directory the agent owns, so `pip install --user`, `cargo install`

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "test_run_tool_shell.h"
@@ -227,6 +228,30 @@ static void test_sigkill_attribution(void) {
     free(res);
 }
 
+/* A child that crashes leaves no core file: it holds interpolated secrets.
+ * The test raises its own core limit first, which the child inherited on
+ * 421b415 (the shell printed it back). */
+static void test_no_core_file(void) {
+    struct rlimit saved, want;
+    assert(getrlimit(RLIMIT_CORE, &saved) == 0);
+    want = saved;
+    want.rlim_cur = saved.rlim_max == RLIM_INFINITY || saved.rlim_max > (1 << 20) ? (1 << 20) : saved.rlim_max;
+    if (want.rlim_cur == 0) {
+        printf("    SKIP: the hard core limit here is 0, so no row can tell\n");
+        return;
+    }
+    assert(setrlimit(RLIMIT_CORE, &want) == 0);
+    ShellToolReq r = SHELL_REQ_DEFAULTS;
+    r.command = "echo soft=$(ulimit -c) hard=$(ulimit -H -c)";
+    r.workspace = WS;
+    r.plan = TEST_PLAN_NONE;
+    char *res = run_tool_shell(&r);
+    assert(setrlimit(RLIMIT_CORE, &saved) == 0);
+    if (!res || !strstr(res, "soft=0 hard=0")) printf("    core: %s\n", res ? res : "(null)");
+    assert(res && strstr(res, "soft=0 hard=0"));
+    free(res);
+}
+
 /* A clean exit gets no attribution line — the note must not become noise. */
 static void test_no_attribution_on_clean_exit(void) {
     ShellToolReq r = SHELL_REQ_DEFAULTS;
@@ -257,6 +282,7 @@ int main(void) {
     RUN(test_js_deadline_before_kill);
     RUN(test_sigkill_attribution);
     RUN(test_no_attribution_on_clean_exit);
+    RUN(test_no_core_file);
 
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", WS);

@@ -19,7 +19,7 @@ static const char *JSEVAL_PARAMS_JSON =
     "{\"type\":\"object\",\"properties\":{"
     "\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute (inline)\"},"
     "\"filename\":{\"type\":\"string\",\"description\":\"Workspace-relative .qjs file to execute\"},"
-    "\"args\":{\"type\":\"object\",\"description\":\"Arguments object passed to file (only with filename)\"},"
+    "\"args\":{\"type\":\"object\",\"description\":\"Object bound as `args` in the file (only with filename)\"},"
     "\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (default 120, max 600)\"},"
     "\"save_secret\":{\"type\":\"string\",\"description\":\"Capture a credential from this eval's result: NAME (^[A-Z][A-Z0-9_]*$) stores it encrypted and masks it to {{SECRET:NAME}} — the raw value never enters context\"},"
     "\"save_secret_path\":{\"type\":\"string\",\"description\":\"With save_secret: JSON path (e.g. $.token) selecting the credential in a JSON result; omit to capture the whole trimmed result\"}"
@@ -91,9 +91,9 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "several times its source, so JSON.parse tops out near ~1MB of text "
                           "and XML.parse near ~3MB; past that, fetch less or extract fields. "
                           "Only allow-listed hosts work. "
-                          "Returns the last expression value (objects and arrays as JSON), "
-                          "after anything printed. "
-                          "When using 'filename', must be a .qjs file.",
+                          "Inline code returns its last expression; a .qjs file run with "
+                          "filename is a function body (args in scope) and must `return`. "
+                          "Objects and arrays come back as JSON, after anything printed.",
                           JSEVAL_PARAMS_JSON, tool_js_eval_handler, ctx);
     if (rc == 0)  /* sandboxed broker; qjs runs in-process, egress via proxy */
         tools_set_recipe(reg, "js_eval",
@@ -111,8 +111,8 @@ typedef struct {
 
 /* An extension tool runs its handler file in the same forked, sandboxed child
  * as js_eval: build {"filename": <path>, "args": <call args>} and reuse the
- * file-eval path. The handler file evaluates with `args` in scope; its last
- * expression (or printed output) is the result. */
+ * file-eval path. The handler file is a function body with `args` in scope;
+ * what it returns (or printed output) is the result. */
 /* Identity marker for extension tools (never executed — see above). */
 static char *js_defined_tool_handler(const char *arguments, void *user_data, int *is_error) {
     return tool_sandboxed_stub(arguments, user_data, is_error);

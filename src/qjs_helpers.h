@@ -72,10 +72,11 @@ void qjs_host_set_egress(char **rules, size_t count, int net_enforcer,
 /* In-process JS evaluator (EXEC_JS run_fn + unit-test entry). Runs the eval
  * profile with host functions in THIS process — the caller is responsible for
  * any sandbox/namespace setup beforehand (the broker child does it; unit tests
- * run uncontained in-process). Exactly one of `code` / `filename` is used; with
- * `filename`, `args_json` (may be NULL) is bound as `args`. `config_json` (may
+ * run uncontained in-process). Exactly one of `code` / `filename` is used:
+ * code is a script whose last expression is the result; a file is a function
+ * body with `args_json` bound as `args` (`{}` when NULL), and returns it. `config_json` (may
  * be NULL) backs getConfig(). Returns a malloc'd result string (never NULL):
- * the last expression value, console output, or an "error: ..." message.
+ * the result, console output, or an "error: ..." message.
  * Egress (http_request) is via HTTP_PROXY, not a pre-flight. */
 /* *is_error (may be NULL) carries the explicit outcome: a JS exception, a
  * bad request, or a runtime failure sets it — the "error:" wording in the

@@ -768,13 +768,17 @@ static const char *QJS_EVAL_PRELUDE =
     "var module = {};\n"
     "Object.defineProperty(module, 'exports', {\n"
     "  get: function() { throw new TypeError('module.exports not available.'); },\n"
-    "  set: function() { throw new TypeError('module.exports not available. Return your value as the last expression.'); }\n"
+    "  set: function() { throw new TypeError('module.exports not available. Return your value: the last expression of inline code, or `return` in a file.'); }\n"
     "});\n";
 
 /* The engine is modern QuickJS; the surviving gaps are environmental —
  * no module loader, no event loop, no top-level await in global eval. */
-static const char *qjs_syntax_hint(const char *code) {
+static const char *qjs_syntax_hint(const char *msg, const char *code) {
     if (!code) return "";
+    /* Only inline code can say this: a file is always a function body. */
+    if (strstr(msg, "return not in a function"))
+        return " — hint: inline code is a script and its last expression is the result;"
+               " drop the `return` (a .qjs file run with filename is a function body)";
     if (strstr(code, "require(") || strstr(code, "import "))
         return " — hint: no modules; 'fs' and 'http_request' are globals (e.g. fs.readdir('.'))";
     if (strstr(code, "await "))
@@ -866,7 +870,7 @@ static char *qjs_exception_report(JSContext *ctx, const char *name, const char *
              " the source (JSON ~10x, XML ~3x), so fetch less or extract"
              " fields instead of parsing the whole document", heap_mb);
     const char *hint = !msg ? ""
-                     : strstr(msg, "SyntaxError") ? qjs_syntax_hint(src)
+                     : strstr(msg, "SyntaxError") ? qjs_syntax_hint(msg, src)
                      : strstr(msg, "out of memory") ? oom_hint
                      : "";
     Buf b = {0};
@@ -980,14 +984,14 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         size_t rd = fread(fbuf, 1, (size_t)sz, f);
         fclose(f);
         fbuf[rd] = '\0';
-        if (args_json && args_json[0]) {
-            /* The newline before the tail ends a trailing // comment. */
-            if (asprintf(&eval_code, QJS_WRAP_HEAD "%s\n})(%s)", fbuf, args_json) < 0) {
-                free(fbuf); JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
-                return tool_fail_js(is_error, "error: out of memory");
-            }
-        } else {
-            eval_code = fbuf;
+        /* A file is always a function body with `args` in scope — the tool
+         * handler contract — so one file runs the same from js_eval, a cron
+         * fire, a hook or a promoted tool. The newline before the tail ends a
+         * trailing // comment. */
+        if (asprintf(&eval_code, QJS_WRAP_HEAD "%s\n})(%s)", fbuf,
+                     args_json && args_json[0] ? args_json : "{}") < 0) {
+            free(fbuf); JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
+            return tool_fail_js(is_error, "error: out of memory");
         }
     }
 
@@ -999,14 +1003,19 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     int result_is_undefined = 0;
     if (JS_IsException(val)) {
         result = qjs_exception_report(ctx, eval_name, fbuf ? fbuf : eval_code,
-                                      fbuf && eval_code != fbuf,
+                                      fbuf != NULL,
                                       fbuf ? filename : NULL, heap_mb);
         *is_error = 1;
         if (!result) result = strdup("error: exception (no message)");
     } else if (JS_IsUndefined(val)) {
         JS_FreeValue(ctx, val);
         result_is_undefined = 1;
-        result = strdup("undefined");
+        /* A file written as a plain script ends in a bare expression, which a
+         * function body discards. Say so; "undefined" still leads, so a file
+         * that meant to return nothing reads the same as before. */
+        result = strdup(fbuf ? "undefined (the file returned nothing: a file runs as"
+                               " a function body, so `return` its result)"
+                             : "undefined");
     } else if (JS_IsNull(val)) {
         JS_FreeValue(ctx, val);
         result = strdup("null");
@@ -1050,7 +1059,7 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         JS_FreeValue(ctx, buf_val);
     }
 
-    if (eval_code != code && eval_code != fbuf) free(eval_code);
+    if (eval_code != code) free(eval_code);
     free(fbuf);
     JS_FreeContext(ctx);
     qjs_runtime_destroy(qrt);

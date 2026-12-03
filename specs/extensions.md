@@ -307,7 +307,8 @@ its result (a bare trailing expression evaluates to `undefined`). The returned
 value is the tool result (a string as it is, an object or array as compact
 JSON); if it returns `undefined`/nothing, buffered
 `console.log` output is used instead. This is the same execution model as the
-`js_eval` tool in file mode, so there is one JS contract, not two.
+`js_eval` tool in file mode (with or without `args`; `args` is `{}` when none
+were passed), cron scripts and hooks, so there is one JS contract, not two.
 
 Because handlers fork+exec, **a handler cannot capture closures or share an
 in-process client** — every input is static data and every run is isolated. This is

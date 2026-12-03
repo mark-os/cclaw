@@ -154,7 +154,9 @@ Tool handlers are modern (ES2023-class) QuickJS scripts run in a sandboxed
 engine. The handler file is evaluated as a **function body** with the call's
 parsed arguments in scope as `args` — roughly `(function(args){ <file> })(args)`
 — so `return` your result from the top level (a bare trailing expression
-evaluates to `undefined`). A string is the result as it is; an object or array
+evaluates to `undefined`). Every `.qjs` file runs this way — a tool handler,
+a hook, a cron script, and `js_eval` with `filename` (`args` is `{}` when none
+were passed) — so a file you try with `js_eval` is promoted unchanged. A string is the result as it is; an object or array
 arrives as compact JSON. An uncaught error comes back with the file's line
 and column, that source line, and the calling lines if it was thrown inside a
 function. If nothing is returned, buffered `console.log`

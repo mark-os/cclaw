@@ -75,6 +75,43 @@ static void test_error_location(void) {
     unlink("/tmp/test_tool_js_err.qjs");
 }
 
+/* A file is always a function body, args or not: in the field, js_eval
+ * budget_state.qjs with no args failed "return not in a function" while the
+ * same file ran with args. Inline code stays a script. */
+static void test_file_body(void) {
+    static const char *F = "/tmp/test_tool_js_body.qjs";
+    static const struct { const char *body, *args, *want; int prefix; } cases[] = {
+        { "return 7",                  NULL,          "7", 0 },
+        { "return 7",                  "{\"a\":1}",   "7", 0 },
+        { "return typeof args",        NULL,          "object", 0 },
+        { "return args.a",             "{\"a\":\"x\"}", "x", 0 },
+        { "var x = 1;\nx",             NULL,          "undefined (", 1 },  /* hint */
+        { "console.log('p')",          NULL,          "p", 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        FILE *f = fopen(F, "w");
+        assert(f);
+        fputs(cases[i].body, f);
+        fclose(f);
+        char args[256];
+        if (cases[i].args)
+            snprintf(args, sizeof(args), "{\"filename\":\"%s\",\"args\":%s}", F, cases[i].args);
+        else
+            snprintf(args, sizeof(args), "{\"filename\":\"%s\"}", F);
+        char *r = test_js_eval_run_json(args);
+        const char *w = cases[i].want;
+        int ok = r && (cases[i].prefix ? strncmp(r, w, strlen(w)) == 0 : strcmp(r, w) == 0);
+        if (!ok) printf("    row %zu got: %s\n", i, r ? r : "NULL");
+        assert(ok);
+        free(r);
+    }
+    unlink(F);
+    /* Inline code with a top-level return is pointed at the difference. */
+    char *r = test_js_eval_run_json("{\"code\":\"return 5\"}");
+    assert(r && strncmp(r, "error:", 6) == 0 && strstr(r, "hint"));
+    free(r);
+}
+
 /* js_eval must dispatch to the sandboxed js child, never run in the parent. */
 static void test_register(void) {
     ToolRegistry reg;
@@ -102,6 +139,7 @@ int main(void) {
     printf("test_tool_js:\n");
     RUN(test_eval_cases);
     RUN(test_error_location);
+    RUN(test_file_body);
     RUN(test_http_request_error_returns_object);
     RUN(test_register);
     return 0;

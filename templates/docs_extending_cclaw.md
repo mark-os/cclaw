@@ -300,6 +300,20 @@ an unknown option throws an error that names the right one.
   (`btoa(user + ':' + pass)` for Basic auth); they refuse bytes and
   characters past U+00FF, naming the call that works. There is no `Buffer`
   and no `FormData` (`form` and `file` on `http_request` are that).
+- `crypto` — hashing and signing, synchronous: `crypto.hash(alg, data,
+  enc)` with `alg` `'sha256'`, `'blake2b'` or `'blake2b-256'` over a string
+  (its UTF-8) or bytes; `crypto.hashFile(alg, path, enc)` the same for a file
+  of any size, streamed from disk (an upload's `x-amz-content-sha256`);
+  `crypto.hmac('sha256', key, data, enc)`; `enc` is `'hex'` (the default),
+  `'base64'`, `'base64url'` (unpadded, for JWT) or `'bytes'` for a
+  `Uint8Array` you can chain into the next HMAC (an AWS SigV4 signing key).
+  `crypto.timingSafeEqual(a, b)` compares signatures in constant time;
+  `crypto.randomBytes(n)` (up to 65536), `crypto.getRandomValues(typedArray)`
+  and `crypto.randomUUID()` draw from the system's CSPRNG. There is no SHA-1
+  or MD5, no `createHash` and no `crypto.subtle`. `crypto` never resolves a
+  `{{SECRET:NAME}}`: a placeholder is hashed as its text. To sign with a
+  secret, pass the placeholder in the call's `args` (or `code`), where it is
+  filled in before the script runs.
 - `HTML.toMarkdown(str)` — convert an HTML page to markdown (scripts and
   styles dropped, headings, lists and links kept). The converter `web_fetch`
   uses; `web_fetch` itself is a shipped extension built on these globals

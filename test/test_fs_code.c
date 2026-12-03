@@ -289,6 +289,33 @@ static void upload_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* crypto.hashFile reads through the same path check: the file outside,
+ * named or through a link, is never hashed; a FIFO is refused without
+ * blocking. hashFile did not exist on 199f9bc. */
+static void hash_rows(const char *row, FilesEnforcer fe) {
+    char code[1024];
+    snprintf(code, sizeof(code),
+        "function m(f){try{return String(f())}catch(e){return e.message}}"
+        "[m(()=>crypto.hashFile('sha256','%s/secret.txt')), m(()=>crypto.hashFile('sha256','out_file')),"
+        " m(()=>crypto.hashFile('sha256','fifo')), m(()=>crypto.hashFile('sha256','target.txt'))].join('|')",
+        outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    char want[640];
+    snprintf(want, sizeof(want), "crypto.hashFile('%s/secret.txt'): outside what this sandbox lets you"
+             " read|crypto.hashFile('out_file'): outside what this sandbox lets you read|"
+             "crypto.hashFile('fifo'): not a regular file (a FIFO, socket or device)|"
+             "594e519ae499312b29433b7dd8a97ff068defcba9755b6d5d00e84c524d67b06", outside);   /* "z" */
+    int ok = r && status == 0 && strcmp(r, want) == 0;
+    if (!ok) printf("    js hashFile (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -383,6 +410,7 @@ int main(void) {
     verb_rows("basic", FE_CODE);
     bytes_rows("basic", FE_CODE);
     upload_rows("basic", FE_CODE);
+    hash_rows("basic", FE_CODE);
     broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=

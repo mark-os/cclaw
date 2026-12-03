@@ -7,6 +7,7 @@
 #include "qjs_fs.h"
 #include "qjs_http.h"
 #include "qjs_bytes.h"
+#include "qjs_crypto.h"
 #include "qjs_llm.h"
 #include "qjs_xml.h"
 #include "fs_ops.h"
@@ -232,8 +233,9 @@ static JSValue fs_throw_bytes_too_big(JSContext *ctx, const char *path, const st
     if ((size_t)st->st_size > cap) snprintf(size, sizeof size, "%lld bytes", (long long)st->st_size);
     return JS_ThrowRangeError(ctx, "fs.readFile('%.200s'): too large to read whole as bytes"
         " (%s; a byte read holds at most %zu KiB with this heap) — read a slice with"
-        " {bytes:true, offset, length}, or send it as it is with http_request(url,"
-        " {body_file: path})", path, size, cap >> 10);
+        " {bytes:true, offset, length}; crypto.hashFile(alg, path) hashes it and"
+        " http_request(url, {body_file: path}) sends it without reading it in", path, size,
+        cap >> 10);
 }
 
 /* A byte read holds at most what a text read does, or, when the script
@@ -751,6 +753,7 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     qjs_register_xml(ctx);
     qjs_register_html(ctx);
     qjs_bytes_register(ctx);   /* behind the prelude's TextEncoder/TextDecoder */
+    qjs_crypto_register(ctx);  /* crypto: src/qjs_crypto.c */
 }
 
 /* ── In-process eval driver (qjs_eval_run) ──────────────────────────────── */

@@ -151,6 +151,34 @@ var API_SPEC = {
         sig: "Uint8Array.fromHex(str) -> Uint8Array; u8.toHex() -> string",
         doc: "Hex both ways, on bytes (standard JavaScript; toHex is lower case)."
     },
+    "crypto.hash": {
+        sig: "crypto.hash(alg, data, enc?) -> string | Uint8Array",
+        doc: "Digest of a string (its UTF-8) or bytes. alg: 'sha256', 'blake2b' (64 bytes) or 'blake2b-256'. enc: 'hex' (default), 'base64', 'base64url' (no padding) or 'bytes' for a Uint8Array. No SHA-1 or MD5."
+    },
+    "crypto.hashFile": {
+        sig: "crypto.hashFile(alg, path, enc?) -> string | Uint8Array",
+        doc: "crypto.hash of a file of any size, streamed from disk (none of it on the heap): an upload's x-amz-content-sha256, a download's checksum."
+    },
+    "crypto.hmac": {
+        sig: "crypto.hmac('sha256', key, data, enc?) -> string | Uint8Array",
+        doc: "HMAC-SHA256 (RFC 2104); key and data are strings or bytes, enc as for crypto.hash. Chain it with enc 'bytes' for an AWS SigV4 signing key; verify a webhook signature with crypto.timingSafeEqual. A {{SECRET:NAME}} is not resolved here: pass the key in the call's args."
+    },
+    "crypto.randomBytes": {
+        sig: "crypto.randomBytes(n) -> Uint8Array",
+        doc: "n random bytes from the system's CSPRNG (0 to 65536)."
+    },
+    "crypto.getRandomValues": {
+        sig: "crypto.getRandomValues(typedArray) -> typedArray",
+        doc: "Fills an integer typed array (at most 65536 bytes) with random values and returns it."
+    },
+    "crypto.randomUUID": {
+        sig: "crypto.randomUUID() -> string",
+        doc: "A random (version 4) UUID."
+    },
+    "crypto.timingSafeEqual": {
+        sig: "crypto.timingSafeEqual(a, b) -> true | false",
+        doc: "Compares two strings or byte arrays in time that does not depend on where they differ (for signatures); false when the lengths differ."
+    },
     "XML.parse": {
         sig: "XML.parse(str) -> object", also: ["xml.parse"],
         doc: "XML/RSS/Atom to a plain object: elements as keys, attributes as '@_name', repeated siblings as arrays (a single one is not), values always strings."
@@ -185,6 +213,10 @@ var MISSING = {
     "fs.rm": "fs.unlink(path) for a file, fs.rmdir(path) for an empty directory; there is no recursive delete",
     "fs.rmSync": "fs.unlink(path) for a file, fs.rmdir(path) for an empty directory; there is no recursive delete",
     "fs.promises": "fs calls are synchronous: fs.readFile(path) returns the text",
+    "crypto.createHash": "Node's streaming API is not here — crypto.hash('sha256', data), or crypto.hashFile('sha256', path) for a file",
+    "crypto.createHmac": "Node's streaming API is not here — crypto.hmac('sha256', key, data)",
+    "crypto.subtle": "the async Web Crypto API is not here — crypto.hash, crypto.hmac and crypto.timingSafeEqual are synchronous",
+    "crypto.randomInt": "crypto.getRandomValues(new Uint32Array(1))[0] % n (or crypto.randomBytes(n))",
     "console.info": "use console.log",
     "console.debug": "use console.log",
     "console.dir": "use console.log"
@@ -324,7 +356,16 @@ g.fs.eachLine = checked("fs.eachLine", 2, g.fs.eachLine);
 g.fs.find = checked("fs.find", 1, g.fs.find);
 g.fs.grep = checked("fs.grep", 2, g.fs.grep);
 g.fs.mkdir = g.fs.mkdirSync = checked("fs.mkdir", 1, g.fs.mkdir);
+g.crypto.getRandomValues = function getRandomValues(ta) {
+    if (!ArrayBuffer.isView(ta) || ta instanceof DataView || /Float/.test(Object.prototype.toString.call(ta)))
+        throw new TypeError("crypto.getRandomValues(typedArray): an integer typed array, e.g. new Uint8Array(16)");
+    if (ta.byteLength > 65536)
+        throw new RangeError("crypto.getRandomValues: at most 65536 bytes at a time");
+    new Uint8Array(ta.buffer, ta.byteOffset, ta.byteLength).set(g.crypto.randomBytes(ta.byteLength));
+    return ta;
+};
 g.fs = guard("fs");
+g.crypto = guard("crypto");
 g.console = guard("console");
 g.HTML = guard("HTML");
 g.XML = g.xml = guard("XML");

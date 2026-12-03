@@ -24,6 +24,86 @@ static void test_invalid_scheme(void) {
     js_http_result_free(&r);
 }
 
+/* ── Methods and bodies: a loopback server that answers "METHOD|CL|body" ── */
+
+static int echo_conns;
+
+static void *echo_server(void *arg) {
+    int lfd = *(int *)arg;
+    for (int i = 0; i < echo_conns; i++) {
+        int c = accept(lfd, NULL, NULL);
+        if (c < 0) break;              /* SO_RCVTIMEO: the client never came */
+        struct timeval tv = { .tv_sec = 5 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char req[2048], out[512];
+        size_t len = 0;
+        char *end = NULL;
+        long cl = -1;
+        for (;;) {                     /* headers, then Content-Length bytes */
+            ssize_t n = read(c, req + len, sizeof(req) - 1 - len);
+            if (n <= 0) break;
+            len += (size_t)n;
+            req[len] = '\0';
+            if (!end && (end = strstr(req, "\r\n\r\n"))) {
+                char *h = strcasestr(req, "\r\nContent-Length:");
+                if (h && h < end) cl = atol(h + 17);
+            }
+            if (end && (size_t)(end + 4 - req) + (size_t)(cl > 0 ? cl : 0) <= len) break;
+        }
+        char cls[24] = "-";
+        if (cl >= 0) snprintf(cls, sizeof(cls), "%ld", cl);
+        int bn = snprintf(out, sizeof(out), "%.*s|%s|%s", (int)strcspn(req, " "), req,
+                          cls, end ? end + 4 : "");
+        char hdr[128];
+        int hn = snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                          "Connection: close\r\n\r\n", bn);
+        if (write(c, hdr, (size_t)hn) < 0 || write(c, out, (size_t)bn) < 0) { /* gone */ }
+        close(c);
+    }
+    return NULL;
+}
+
+/* A body goes out with any method that takes one: PATCH and DELETE dropped
+ * it silently before. POST/PUT with none still send Content-Length: 0; a
+ * GET or HEAD with one is refused before anything is sent. */
+static void test_method_body(void) {
+    static const struct { const char *method, *body, *want; } t[] = {
+        { "PATCH",  "p=1", "PATCH|3|p=1" },
+        { "DELETE", "d=1", "DELETE|3|d=1" },
+        { "DELETE", NULL,  "DELETE|-|" },
+        { "POST",   NULL,  "POST|0|" },
+        { "PUT",    "",    "PUT|0|" },
+        { "GET",    NULL,  "GET|-|" },
+        { "GET",    "",    "GET|-|" },
+        { "GET",    "x",   NULL },
+        { "head",   "x",   NULL },
+    };
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof(a);
+    struct timeval tv = { .tv_sec = 5 };
+    assert(lfd >= 0 && bind(lfd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+           listen(lfd, 4) == 0 && getsockname(lfd, (struct sockaddr *)&a, &al) == 0);
+    setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    echo_conns = 7;
+    pthread_t th;
+    pthread_create(&th, NULL, echo_server, &lfd);
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/x", ntohs(a.sin_port));
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        JsHttpResult r = js_http_fetch_exec(url, t[i].method, t[i].body, NULL, 5, NULL, 0, NULL);
+        int ok = t[i].want ? r.status == 200 && r.body && strcmp(r.body, t[i].want) == 0
+                           : r.status == -1 && r.error && strstr(r.error, "no body");
+        if (!ok) printf("    row %zu (%s): status=%d body=%s error=%s\n", i, t[i].method,
+                        r.status, r.body ? r.body : "-", r.error ? r.error : "-");
+        assert(ok);
+        js_http_result_free(&r);
+    }
+    pthread_join(th, NULL);
+    close(lfd);
+}
+
 /* ── Binary bodies: a loopback server with one binary and one 404 path ── */
 
 /* JPEG-shaped: magic, NULs, and bytes that are not valid UTF-8. */
@@ -258,6 +338,7 @@ int main(void) {
     TEST_INIT();
     printf("test_js_http_fetch:\n");
     RUN(test_invalid_scheme);
+    RUN(test_method_body);
     RUN(test_binary_download);
     return 0;
 }

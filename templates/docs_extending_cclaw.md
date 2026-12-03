@@ -171,8 +171,9 @@ no `Atomics`; use the provided host bridges:
   `truncated: true` when the body passed 2 MB and was cut); on transport
   failure it returns `{status: -1, body: "", error}` instead of throwing
   (`body` is always a string) — when your host grants do not cover the URL,
-  `error` names the grant to request and `denied` is `true`. A `User-Agent`
-  header replaces the default `cclaw/1.0`. `markdownify: true` converts an HTML
+  `error` names the grant to request and `denied` is `true`. A request `body`
+  goes out with any method but GET and HEAD, which return an `error` instead
+  of sending one. A `User-Agent` header replaces the default `cclaw/1.0`. `markdownify: true` converts an HTML
   body to markdown for readability — it is a rendering aid, not a security
   boundary (network results are wrapped as untrusted content when sent to the
   model regardless).

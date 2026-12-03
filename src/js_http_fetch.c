@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -127,6 +128,14 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
     }
 
     if (!method) method = "GET";
+    /* curl would turn a GET with a body into a POST; a HEAD waits for a
+     * response body that never comes. Say so rather than drop the body. */
+    int no_body = strcasecmp(method, "GET") == 0 || strcasecmp(method, "HEAD") == 0;
+    if (no_body && req_body && req_body[0]) {
+        r.error = strdup("a GET or HEAD request carries no body: use POST, PUT,"
+                         " PATCH or DELETE to send one");
+        return r;
+    }
 
     /* The body goes to a temporary and replaces the file only when complete,
      * so a failed refresh leaves the old copy as it was. */
@@ -150,7 +159,10 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
     HttpRequestOpts opts = {
         .url = url,
         .method = method,
-        .body = (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) ? (req_body ? req_body : "") : NULL,
+        /* POST and PUT always send one (Content-Length: 0 when empty) */
+        .body = no_body ? NULL
+              : (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0)
+              ? (req_body ? req_body : "") : req_body,
         .headers = headers,
         .timeout = (timeout_secs > 0 && timeout_secs <= JS_HTTP_TIMEOUT_MAX)
                    ? timeout_secs : JS_HTTP_TIMEOUT_DEFAULT,

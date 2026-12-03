@@ -30,6 +30,9 @@ LLM(prompt, {
 })
 ```
 
+Any other key in `opts` throws a `TypeError` naming the accepted ones (the
+prelude checks it against `API_SPEC`, `templates/js_prelude.js`).
+
 ### Purpose
 
 An agent has one routing list per purpose ([providers.md](providers.md)).

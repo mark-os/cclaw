@@ -164,7 +164,9 @@ arrives as compact JSON. An uncaught error comes back with the file's line
 and column, that source line, and the calling lines if it was thrown inside a
 function. If nothing is returned, buffered `console.log`
 output becomes the result. No Node APIs, no `require`/`import`, no event loop,
-no `Atomics`; use the provided host bridges:
+no `Atomics`; use the provided host bridges. `help()` inside a script lists
+them all, and `help('fs.readFile')` gives one call's options; a wrong name or
+an unknown option throws an error that names the right one.
 
 - `http_request(url[, {method, body, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes}])` —
   synchronous HTTP, returns `{status, content_type, body}` (and
@@ -196,8 +198,10 @@ no `Atomics`; use the provided host bridges:
   the callback) naming the call, the path and why — e.g.
   `fs.readFile('x.json'): No such file or directory`, or "outside what this
   sandbox lets you read".
-- `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images}])` — a
-  completion from your own model routing list, returned as a string. Only
+- `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images, extra, full}])` — a
+  completion from your own model routing list, returned as a string
+  (`full: true` returns `{text, model, id, status, body}`; `extra` is merged
+  into the provider request body, e.g. `{tools: [{google_search: {}}]}`). Only
   what your handler returns enters your context, so you can map it over data
   or chain calls without spending context on the intermediate results.
   `purpose: 'utility'` uses your utility list — the cheaper models your

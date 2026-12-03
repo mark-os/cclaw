@@ -1,11 +1,12 @@
 /* Coverage for the qjs_host_eval.c natives that reach the JS engine via
  * js_eval: fs.readFile/writeFile/readdir/stat/lstat/cwd, console.log
- * capture, and the prelude traps (require/process/module) that turn missing
- * Node globals into helpful TypeErrors instead of silent
- * undefined-is-not-a-function failures. Runs the js leaf in-process (host
+ * capture, and templates/js_prelude.js: its teaching errors (missing Node
+ * globals, namespace members, unknown options) and its API_SPEC checked
+ * against the real bindings. Runs the js leaf in-process (host
  * mode, no fork), the same entry point test_tool_js.c uses. */
 #define _GNU_SOURCE
 #include "test_util.h"
+#include "qjs_helpers.h"
 #include <assert.h>
 
 static const char *WORK_DIR = "/tmp/test_qjs_host_eval_work";
@@ -145,22 +146,99 @@ static void test_console_capture(void) {
         expect(cases[i].code, cases[i].want, 0);
 }
 
-/* Missing Node globals fail loud, naming what is missing. */
+/* A wrong guess fails loud at the caller's line, naming the right call:
+ * missing Node/browser globals, a member a namespace lacks, an option a call
+ * does not take. Before templates/js_prelude.js, fs.exists failed as "not a
+ * function" and an unknown option ({data:...}, {maxTokens:...}) was silently
+ * ignored. want == NULL rows are correct calls that must not be refused: an
+ * option C reads that the table forgot would break working scripts. Port 1
+ * refuses at once and LLM has no bridge here, so these fail later, in C. */
 static void test_prelude_traps(void) {
     static const struct { const char *code, *want; } cases[] = {
-        { "\"require()\"", "require()" },
-        { "\"process.env\"", "process.env" },
-        { "\"process.cwd\"", "process.cwd" },
-        { "\"process.argv\"", "process.argv" },
-        { "\"process.exit\"", "process.exit" },
-        { "\"process.platform\"", "process.platform" },
-        { "\"module.exports\"", "module.exports" },
-        { "\"module.exports = 1\"", "module.exports" },
+        { "require('fs')", "require" },
+        { "process.env.X", "process.env" },
+        { "process.cwd", "fs.cwd" },
+        { "process.argv", "process.argv" },
+        { "process.exit", "process.exit" },
+        { "process.platform", "process.platform" },
+        { "module.exports", "module.exports" },
+        { "module.exports = 1", "module.exports" },
+        { "fetch('http://x/')", "http_request" },
+        { "Buffer.from('x')", "Buffer" },
+        { "setTimeout(function(){}, 1)", "event loop" },
+        { "fs.exists('x')", "fs.stat" },
+        { "fs.readfile('x')", "fs.readFile" },
+        { "XML.stringify({})", "parse" },
+        { "http_request('http://127.0.0.1:1/', {data: 'x'})", "body" },
+        { "http_request('http://127.0.0.1:1/', {nonsense: 1})", "nonsense" },
+        { "LLM('p', {maxTokens: 1})", "max_tokens" },
+        { "http_request('http://127.0.0.1:1/', {method: 'POST', headers: {a: 'b'},"
+          " body: 'x', timeout: 1, markdownify: true, save_to: 'f', max_bytes: 9}).status",
+          NULL },
+        { "try { LLM('p', {system: 's', model: 'm', purpose: 'chat', max_tokens: 1,"
+          " temperature: 0, timeout: 1, images: [], extra: {}, full: true}) }"
+          " catch (e) { /not available/.test(e.message) ? 'refused in C' : e.message }",
+          NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        expect(cases[i].code, cases[i].want, 1);
-        expect(cases[i].code, "not available", 1);
+        int is_error = 0;
+        char *r = qjs_eval_run(cases[i].code, NULL, NULL, NULL, 10, &is_error);
+        int ok = r && (cases[i].want
+            ? is_error && strstr(r, cases[i].want) && strstr(r, "line 1 col") &&
+              (strstr(r, "not available") || strstr(r, "unknown option"))
+            : !is_error && (!strcmp(r, "-1") || !strcmp(r, "refused in C")));
+        if (!ok) fprintf(stderr, "row %zu %s: got %s\n", i, cases[i].code, r ? r : "(null)");
+        assert(ok);
+        free(r);
     }
+}
+
+/* help() is generated from API_SPEC, so the table is checked against the
+ * bindings through it: every name help() lists (and each one's "also bound
+ * as") is a bound function, and every global or namespace member the host
+ * adds over a bare QuickJS context is something help() knows — a row, or a
+ * "not available" pointer. Internal "__" names are exempt. An unlisted
+ * binding, or a row for something no longer bound, fails here: drift between
+ * help and reality is the bug the table exists to prevent. */
+static void test_api_spec_matches_bindings(void) {
+    QjsRuntime *q = qjs_runtime_create(8u << 20);
+    JSContext *bare = qjs_context_create(q);
+    char *base = qjs_eval_to_string(bare,
+        "JSON.stringify(Object.getOwnPropertyNames(globalThis))", "<bare>");
+    assert(base);
+    JS_FreeContext(bare);
+    qjs_runtime_destroy(q);
+
+    static const char *WALK =
+        "(function (bare) { var bad = [];\n"
+        "function known(n) { return !/^help: no /.test(help(n)); }\n"
+        "function at(n) { return n.split('.').reduce(function (o, k) {\n"
+        "  return o != null && k in Object(o) ? o[k] : undefined; }, globalThis); }\n"
+        "var listed = help().split('\\n').filter(function (l) { return l.slice(0, 2) === '  '; })\n"
+        "  .map(function (l) { return l.match(/^  ([\\w$.]+)/)[1]; });\n"
+        "if (listed.length < 10) bad.push('help() lists only ' + listed.length);\n"
+        "listed.forEach(function (n) {\n"
+        "  var also = (help(n).match(/^also bound as: (.*)$/m) || [0, ''])[1];\n"
+        "  [n].concat(also ? also.split(', ') : []).forEach(function (m) {\n"
+        "    if (typeof at(m) !== 'function') bad.push('listed, not bound: ' + m); }); });\n"
+        "Object.getOwnPropertyNames(globalThis).forEach(function (g) {\n"
+        "  if (bare.indexOf(g) >= 0 || g.slice(0, 2) === '__') return;\n"
+        "  if (!known(g)) return bad.push('bound, not listed: ' + g);\n"
+        "  var v = globalThis[g];\n"
+        "  if (v && typeof v === 'object' && !/not available/.test(help(g)))\n"
+        "    Object.keys(v).forEach(function (k) {\n"
+        "      if (!known(g + '.' + k)) bad.push('bound, not listed: ' + g + '.' + k); });\n"
+        "});\n"
+        "return bad.length ? bad.join('; ') : 'ok'; })(%s)";
+    char *code = NULL;
+    assert(asprintf(&code, WALK, base) > 0);
+    int is_error = 0;
+    char *r = qjs_eval_run(code, NULL, NULL, NULL, 10, &is_error);
+    if (!r || strcmp(r, "ok")) fprintf(stderr, "drift: %s\n", r ? r : "(null)");
+    assert(r && !strcmp(r, "ok") && !is_error);
+    free(r);
+    free(code);
+    free(base);
 }
 
 /* Heap cap: env → the limit the eval actually gets. Overflow the heap by a
@@ -201,6 +279,7 @@ int main(void) {
     RUN(test_large_json_parse);
     RUN(test_console_capture);
     RUN(test_prelude_traps);
+    RUN(test_api_spec_matches_bindings);
     RUN(test_heap_hint);
     cleanup();
     return 0;

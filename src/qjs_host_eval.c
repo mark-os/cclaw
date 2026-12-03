@@ -12,6 +12,7 @@
 #include "tool_js.h"
 #include "sandbox.h"
 #include "buf.h"
+#include "templates.h"
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -817,23 +818,6 @@ static int qjs_eval_heap_mb(void) {
     return mb;
 }
 
-static const char *QJS_EVAL_PRELUDE =
-    "var __console_buf = [];\n"
-    "var require = function() {\n"
-    "  throw new TypeError('require() not available — there are no modules. Use globals: fs.readdir(path), fs.readFile(path), fs.writeFile(path, data), fs.stat(path), fs.cwd(), http_request(url), XML.parse(str), HTML.toMarkdown(str).');\n"
-    "};\n"
-    "var process = {};\n"
-    "Object.defineProperty(process, 'env', {get: function() { throw new TypeError('process.env not available.'); }});\n"
-    "Object.defineProperty(process, 'cwd', {get: function() { throw new TypeError('process.cwd not available. Use fs.cwd().'); }});\n"
-    "Object.defineProperty(process, 'argv', {get: function() { throw new TypeError('process.argv not available.'); }});\n"
-    "Object.defineProperty(process, 'exit', {get: function() { throw new TypeError('process.exit not available.'); }});\n"
-    "Object.defineProperty(process, 'platform', {get: function() { throw new TypeError('process.platform not available.'); }});\n"
-    "var module = {};\n"
-    "Object.defineProperty(module, 'exports', {\n"
-    "  get: function() { throw new TypeError('module.exports not available.'); },\n"
-    "  set: function() { throw new TypeError('module.exports not available. Return your value: the last expression of inline code, or `return` in a file.'); }\n"
-    "});\n";
-
 /* The engine is modern QuickJS; the surviving gaps are environmental —
  * no module loader, no event loop, no top-level await in global eval. */
 static const char *qjs_syntax_hint(const char *msg, const char *code) {
@@ -843,9 +827,9 @@ static const char *qjs_syntax_hint(const char *msg, const char *code) {
         return " — hint: inline code is a script and its last expression is the result;"
                " drop the `return` (a .qjs file run with filename is a function body)";
     if (strstr(code, "require(") || strstr(code, "import "))
-        return " — hint: no modules; 'fs' and 'http_request' are globals (e.g. fs.readdir('.'))";
+        return " — hint: no modules; fs, http_request and LLM are globals (help() lists them all)";
     if (strstr(code, "await "))
-        return " — hint: no top-level await; http_request is synchronous — var r = http_request(url); then r.body / r.json()";
+        return " — hint: no top-level await; http_request is synchronous — var r = http_request(url); then JSON.parse(r.body)";
     return "";
 }
 
@@ -1011,7 +995,8 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
 
     qjs_register_eval_host_functions(ctx, config_json);
 
-    JSValue pv = JS_Eval(ctx, QJS_EVAL_PRELUDE, strlen(QJS_EVAL_PRELUDE),
+    /* templates/js_prelude.js: API_SPEC, help() and the teaching errors. */
+    JSValue pv = JS_Eval(ctx, TPL_JS_PRELUDE_JS, strlen(TPL_JS_PRELUDE_JS),
                          "<prelude>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(pv)) {
         char *msg = qjs_get_exception_string(ctx);

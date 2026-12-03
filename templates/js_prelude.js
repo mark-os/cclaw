@@ -1,0 +1,304 @@
+/* The js_eval prelude: evaluated before every js_eval call, extension tool,
+ * hook and cron script (qjs_eval_run, src/qjs_host_eval.c). The channel
+ * runner does not load it.
+ *
+ * API_SPEC is the one description of the surface: help() prints it, the
+ * namespace guards and option checks quote it, and test_qjs_host_eval fails
+ * when it and the real bindings disagree. A row is keyed by its public name:
+ * sig (call and return shape), opts (the options object's keys, checked on
+ * every call), aliases (wrong option name -> what to write), also (other
+ * bound names for the same function), doc (one sentence). Security and
+ * bounds stay in C; nothing here can widen what a script may do.
+ *
+ * It runs on every call, so loading it only defines things: help text is
+ * built when help() is called. */
+var __console_buf = [];
+(function (g) {
+"use strict";
+
+var API_SPEC = {
+    http_request: {
+        sig: "http_request(url, opts?) -> {status, content_type, body, truncated?, error?, denied?}; with save_to {status, path, bytes}",
+        opts: ["method", "headers", "body", "timeout", "markdownify", "save_to", "max_bytes"],
+        aliases: { data: "body", json: "body: JSON.stringify(obj)", form: "body (a string)",
+                   timeout_ms: "timeout (seconds)", params: "a query string in the url",
+                   query: "a query string in the url", responseType: "save_to:'file' for binary" },
+        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). A transport failure returns status -1 and error instead of throwing."
+    },
+    LLM: {
+        sig: "LLM(prompt | {messages:[{role, content}]}, opts?) -> string; with full:true {text, model, id, status, body}",
+        opts: ["system", "model", "purpose", "max_tokens", "temperature", "timeout", "images", "extra", "full"],
+        aliases: { messages: "{messages:[...]} as the first argument", system_prompt: "system",
+                   systemPrompt: "system", max_output_tokens: "max_tokens", image: "images",
+                   tools: "extra: {tools: [...]}", timeout_ms: "timeout (seconds)" },
+        doc: "One completion on your own routed models. model substring-matches a route; purpose 'utility' uses the cheaper list; images are file paths; extra merges into the provider request; timeout is seconds (default 120, max 600). Throws when every candidate fails."
+    },
+    getConfig: {
+        sig: "getConfig(key) -> value | null",
+        doc: "The running extension's setting for key; null when unset (always null in plain js_eval)."
+    },
+    help: {
+        sig: "help(name?) -> string",
+        doc: "This list; help('fs') for a namespace; help('fs.readFile') or help(fs.readFile) for one call."
+    },
+    "fs.readFile": {
+        sig: "fs.readFile(path) -> string", also: ["fs.readFileSync"],
+        doc: "The whole file as UTF-8 text. Like every fs call it throws on failure, or takes a callback(err, result) as its last argument."
+    },
+    "fs.writeFile": {
+        sig: "fs.writeFile(path, data) -> bytes written", also: ["fs.writeFileSync"],
+        doc: "Replace the file with a string (as UTF-8) or the bytes of a Uint8Array, ArrayBuffer or DataView; any other object is refused."
+    },
+    "fs.readdir": {
+        sig: "fs.readdir(path) -> [{name, type: 'file'|'dir'|'link'}]", also: ["fs.readdirSync"],
+        doc: "The directory's entries, without . and .."
+    },
+    "fs.stat": {
+        sig: "fs.stat(path) -> {size, mode, mtime, isDir, isLink}", also: ["fs.statSync"],
+        doc: "Follows symlinks; mtime is in seconds; throws when the path does not exist."
+    },
+    "fs.lstat": {
+        sig: "fs.lstat(path) -> {size, mode, mtime, isDir, isLink}", also: ["fs.lstatSync"],
+        doc: "fs.stat for the link itself rather than what it points at."
+    },
+    "fs.cwd": {
+        sig: "fs.cwd() -> string",
+        doc: "The working directory that relative paths resolve against."
+    },
+    "XML.parse": {
+        sig: "XML.parse(str) -> object", also: ["xml.parse"],
+        doc: "XML/RSS/Atom to a plain object: elements as keys, attributes as '@_name', repeated siblings as arrays (a single one is not), values always strings."
+    },
+    "HTML.toMarkdown": {
+        sig: "HTML.toMarkdown(html) -> string",
+        doc: "An HTML page as markdown (scripts and styles dropped; headings, lists and links kept)."
+    },
+    "console.log": {
+        sig: "console.log(...values)", also: ["console.warn", "console.error", "print"],
+        doc: "Print a line, objects as JSON. Printed lines come before the result, or are the result when the script returns nothing."
+    }
+};
+
+/* Names models reach for that do not exist here, and what to use instead. */
+var MISSING = {
+    require: "there are no modules; fs, http_request, LLM, XML and HTML are already globals",
+    fetch: "use http_request(url, {method, headers, body}): it is synchronous and returns {status, body}",
+    Buffer: "fs.writeFile takes a Uint8Array for bytes, and http_request(url, {save_to:'file'}) downloads binary",
+    setTimeout: "there is no event loop: code runs top to bottom, and http_request and LLM block until done",
+    setInterval: "there is no event loop: code runs top to bottom, and http_request and LLM block until done",
+    "process.env": "a setting is getConfig(key), and a secret is {{SECRET:NAME}} inside a string",
+    "process.cwd": "use fs.cwd()",
+    "process.argv": "a file run with filename gets its arguments as args",
+    "process.exit": "return a value, or throw, to end the script",
+    "process.platform": "",
+    "module.exports": "return your value: the last expression of inline code, or return in a file",
+    "fs.existsSync": "call fs.stat(path) in try/catch: it throws when the path does not exist",
+    "fs.exists": "call fs.stat(path) in try/catch: it throws when the path does not exist",
+    "fs.promises": "fs calls are synchronous: fs.readFile(path) returns the text",
+    "fs.appendFile": "fs.writeFile(path, fs.readFile(path) + text)",
+    "fs.appendFileSync": "fs.writeFile(path, fs.readFile(path) + text)",
+    "console.info": "use console.log",
+    "console.debug": "use console.log",
+    "console.dir": "use console.log"
+};
+
+/* Property names the engine and generic code probe for; a guard answers
+ * them with undefined rather than an error, so returning, printing or
+ * awaiting a namespace still works. */
+var PROBES = { then: 1, toJSON: 1 };
+
+var rget = Reflect.get, rapply = Reflect.apply, keys = Object.keys, own = Object.prototype.hasOwnProperty;
+
+function names() {
+    var out = keys(API_SPEC);
+    keys(API_SPEC).forEach(function (k) { (API_SPEC[k].also || []).forEach(function (a) { out.push(a); }); });
+    return out;
+}
+
+/* The row a public name (or one of its also names) belongs to. */
+function rowName(n) {
+    if (own.call(API_SPEC, n)) return n;
+    var ks = keys(API_SPEC);
+    for (var i = 0; i < ks.length; i++)
+        if ((API_SPEC[ks[i]].also || []).indexOf(n) >= 0) return ks[i];
+    return null;
+}
+
+function members(ns) {
+    var p = ns + ".", out = [];
+    names().forEach(function (n) {
+        if (n.lastIndexOf(p, 0) === 0 && rowName(n) === n) out.push(n.slice(p.length));
+    });
+    return out;
+}
+
+function dist(a, b) {
+    var d = [], i, j;
+    for (j = 0; j <= b.length; j++) d[j] = j;
+    for (i = 1; i <= a.length; i++) {
+        var prev = d[0];
+        d[0] = i;
+        for (j = 1; j <= b.length; j++) {
+            var t = d[j];
+            d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+            prev = t;
+        }
+    }
+    return d[b.length];
+}
+
+/* The listed names closest to n, best first. */
+function nearest(n, among, max) {
+    var q = n.toLowerCase(), qs = q.slice(q.lastIndexOf(".") + 1);
+    return among.map(function (c) {
+        var l = c.toLowerCase(), s = l.slice(l.lastIndexOf(".") + 1);
+        var score = Math.min(dist(q, l), dist(qs, s) + (l === s ? 0 : 1));
+        if (s.indexOf(qs) >= 0 || qs.indexOf(s) >= 0) score = Math.min(score, 1);
+        return { c: c, score: score };
+    }).sort(function (x, y) { return x.score - y.score; }).slice(0, max);
+}
+
+function notAvailable(name) {
+    var m = MISSING[name];
+    return name + " is not available" + (m ? " — " + m : "");
+}
+
+function memberError(ns, k) {
+    var name = ns + "." + k, has = members(ns);
+    var msg = notAvailable(name);
+    if (!own.call(MISSING, name)) {
+        var near = nearest(k, has, 1)[0];
+        if (near && near.score <= 2) msg += " — did you mean " + ns + "." + near.c + "?";
+    }
+    return new TypeError(msg + (/\?$/.test(msg) ? " " : "; ") + ns + " has " +
+                         has.join(", ") + " (help('" + ns + "'))");
+}
+
+/* A namespace whose missing members throw a TypeError that names the right
+ * call, instead of reading as undefined and failing later as "not a
+ * function". Symbols, inherited members and PROBES pass through. */
+function guard(ns) {
+    return new Proxy(g[ns], {
+        get: function (t, k, r) {
+            if (typeof k !== "string" || k in t || own.call(PROBES, k)) return rget(t, k, r);
+            throw memberError(ns, k);
+        }
+    });
+}
+
+/* A global that does not exist: calling it, or reading any member of it
+ * (Buffer.from), throws the pointer to what does. */
+function stub(name) {
+    var fail = function () { throw new TypeError(notAvailable(name)); };
+    return new Proxy(fail, {
+        apply: fail, construct: fail,
+        get: function (t, k, r) {
+            if (typeof k !== "string" || k in t || own.call(PROBES, k)) return rget(t, k, r);
+            throw new TypeError(notAvailable(name));
+        }
+    });
+}
+
+function checkOpts(name, o) {
+    var row = API_SPEC[name], ks = keys(o);
+    for (var i = 0; i < ks.length; i++) {
+        var k = ks[i];
+        if (row.opts.indexOf(k) >= 0) continue;
+        var hint = row.aliases && own.call(row.aliases, k) ? row.aliases[k] : null;
+        if (!hint) {
+            var flat = k.toLowerCase().replace(/_/g, "");
+            row.opts.forEach(function (x) { if (x.replace(/_/g, "") === flat) hint = x; });
+        }
+        throw new TypeError(name + ": unknown option '" + k + "'" + (hint ? " — use " + hint : "") +
+                            "; options are " + row.opts.join(", "));
+    }
+}
+
+/* The native behind name, with its options object (argument `at`) checked
+ * against the row first. Same name and length; the native still does all
+ * of the work, and a thrown error still points at the caller's line. */
+function checked(name, at) {
+    var fn = g[name];
+    var w = ({ [name]() {
+        var o = arguments[at];
+        if (o !== null && typeof o === "object") checkOpts(name, o);
+        return rapply(fn, this, arguments);
+    } })[name];
+    Object.defineProperty(w, "length", { value: fn.length });
+    return w;
+}
+
+g.http_request = checked("http_request", 1);
+g.LLM = checked("LLM", 1);
+g.fs = guard("fs");
+g.console = guard("console");
+g.HTML = guard("HTML");
+g.XML = g.xml = guard("XML");
+
+["require", "fetch", "Buffer", "setTimeout", "setInterval"].forEach(function (n) { g[n] = stub(n); });
+/* process and module keep reading as objects (process.versions is still
+ * undefined for code that sniffs for Node); only the named members throw. */
+g.process = {};
+g.module = {};
+keys(MISSING).forEach(function (n) {
+    var dot = n.indexOf("."), root = n.slice(0, dot);
+    if (root !== "process" && root !== "module") return;
+    var fail = function () { throw new TypeError(notAvailable(n)); };
+    Object.defineProperty(g[root], n.slice(dot + 1), { get: fail, set: fail });
+});
+
+function resolve(n) {
+    var parts = n.split("."), v = g;
+    for (var i = 0; i < parts.length; i++) {
+        if (v === null || v === undefined || !(parts[i] in Object(v))) return undefined;
+        v = v[parts[i]];
+    }
+    return v;
+}
+
+function detail(n) {
+    var r = API_SPEC[n], out = [r.sig];
+    if (r.opts) out.push("options: " + r.opts.join(", "));
+    out.push(r.doc);
+    if (r.also) out.push("also bound as: " + r.also.join(", "));
+    return out.join("\n");
+}
+
+function listing(rows) {
+    return rows.map(function (n) { return "  " + API_SPEC[n].sig; }).join("\n");
+}
+
+function help(what) {
+    var all = names();
+    if (what === undefined)
+        return "js_eval globals (help('name') for options and detail):\n" + listing(keys(API_SPEC));
+    if (typeof what !== "string") {
+        for (var i = 0; i < all.length; i++)
+            if (resolve(all[i]) === what) return detail(rowName(all[i]));
+        var spaces = all.filter(function (n) { return n.indexOf(".") > 0; })
+                        .map(function (n) { return n.slice(0, n.indexOf(".")); });
+        for (i = 0; i < spaces.length; i++)
+            if (resolve(spaces[i]) === what) return help(spaces[i]);
+        return "help: that value is not part of the js_eval API — help() lists what is";
+    }
+    var row = rowName(what);
+    if (row) return detail(row);
+    var ms = members(what);
+    if (!ms.length) {   /* a namespace known only by an also name (xml) */
+        var via = all.filter(function (n) { return n.lastIndexOf(what + ".", 0) === 0; })
+                     .map(rowName);
+        if (via.length) return listing(via);
+    }
+    if (ms.length) return what + ": " + ms.join(", ") + "\n" +
+        listing(ms.map(function (m) { return what + "." + m; }));
+    var root = what.split(".")[0];
+    if (own.call(MISSING, what) || own.call(MISSING, root) ||
+        keys(MISSING).some(function (n) { return n.lastIndexOf(what + ".", 0) === 0; }))
+        return notAvailable(own.call(MISSING, what) ? what : root);
+    var seen = {}, near = nearest(what, all, 6).map(function (x) { return rowName(x.c); })
+        .filter(function (n) { return seen[n] ? false : (seen[n] = 1); }).slice(0, 3);
+    return "help: no '" + what + "' in the js_eval API. Nearest:\n" + listing(near);
+}
+
+g.help = help;
+})(globalThis);

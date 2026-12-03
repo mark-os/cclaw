@@ -113,7 +113,9 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "http_request parses up to twice as much, and big files read in parts. "
                           "Only allow-listed hosts work. "
                           "Inline code returns its last expression; a .qjs file run with "
-                          "filename is a function body (args in scope) and must `return`. "
+                          "filename is a function body (args in scope) and must `return`; "
+                          "load(path, args) runs another .qjs file that way and returns "
+                          "what it returns. "
                           "Objects and arrays come back as JSON, after anything printed; "
                           "a result over 64KB or 2000 lines keeps its start and end and "
                           "names the call that reads the rest.",

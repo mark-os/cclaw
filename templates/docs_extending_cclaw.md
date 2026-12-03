@@ -166,7 +166,22 @@ function. If nothing is returned, buffered `console.log`
 output becomes the result. A result over 64 KiB or 2000 lines comes back as
 its start and its end, with a line between them naming the file in
 `.tool_results/` that holds all of it, and last the
-`fs.readFile(path, {lines: [a, b]})` call that reads the part left out. No Node APIs, no `require`/`import`, no event loop,
+`fs.readFile(path, {lines: [a, b]})` call that reads the part left out.
+
+A handler can be split into files: `load(path[, args])` runs another `.qjs`
+file the same way — a function body with `args` in scope, your own value
+rather than a copy, `{}` when absent — and returns what it returns
+(`undefined` if nothing). A path starting `./` or `../` is relative to the
+directory of the file that calls `load()` — so `load('./util.qjs')` in a
+handler finds the file beside it in the bundle — and any other path is
+relative to the workspace, as `fs` paths are; it reads only what
+`fs.readFile` may. Each call runs the file again (no cache): load a shared
+helper once and pass it on in `args`. One run loads at most 32 different
+files, nested at most 8 deep, 1 MiB each; a file that loads itself, directly
+or through others, throws. An error thrown inside a loaded file names that
+file, its line and the source line.
+
+No Node APIs, no `require`/`import` (`load()` is the way to use another file), no event loop,
 no `Atomics`; use the provided host bridges. `help()` inside a script lists
 them all, and `help('fs.readFile')` gives one call's options; a wrong name or
 an unknown option throws an error that names the right one.

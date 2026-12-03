@@ -69,6 +69,11 @@ static void setup(void) {
     snprintf(p, sizeof(p), "%s/in_dir", ws);       assert(mkdir(p, 0755) == 0);
     snprintf(p, sizeof(p), "%s/in_dir/inner.txt", ws); put(p, "SECRET? no: inside\n");
     snprintf(p, sizeof(p), "%s/in_link", ws);      assert(symlink("in_dir", p) == 0);
+    /* for load(): a script outside, linked from the workspace, and one inside */
+    snprintf(p, sizeof(p), "%s/secret.qjs", outside); put(p, "return 'SECRET';");
+    snprintf(cmd, sizeof(cmd), "%s/secret.qjs", outside);
+    snprintf(p, sizeof(p), "%s/out_load.qjs", ws);  assert(symlink(cmd, p) == 0);
+    snprintf(p, sizeof(p), "%s/ok.qjs", ws);        put(p, "return 'ok';");
     /* for the write verbs: a link to a file outside that does not exist */
     snprintf(cmd, sizeof(cmd), "%s/new.txt", outside);
     snprintf(p, sizeof(p), "%s/dangle", ws);       assert(symlink(cmd, p) == 0);
@@ -316,6 +321,30 @@ static void hash_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* load() reads what fs.readFile may and nothing more: a script outside the
+ * roots, named or through a link in the workspace, is refused and never
+ * runs; one inside runs. load() did not exist on d6669c4. */
+static void load_rows(const char *row, FilesEnforcer fe) {
+    char code[1024];
+    snprintf(code, sizeof(code),
+        "function m(f){try{return String(f())}catch(e){return e.message}}"
+        "[m(()=>load('%s/secret.qjs')), m(()=>load('out_load.qjs')), m(()=>load('./ok.qjs'))].join('|')",
+        outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    char want[512];
+    snprintf(want, sizeof(want), "load('%s/secret.qjs'): outside what this sandbox lets you read|"
+             "load('out_load.qjs'): outside what this sandbox lets you read|ok", outside);
+    int ok = r && status == 0 && strcmp(r, want) == 0;
+    if (!ok) printf("    js load (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -411,6 +440,7 @@ int main(void) {
     bytes_rows("basic", FE_CODE);
     upload_rows("basic", FE_CODE);
     hash_rows("basic", FE_CODE);
+    load_rows("basic", FE_CODE);
     broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=

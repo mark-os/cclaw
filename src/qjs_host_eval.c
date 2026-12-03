@@ -12,6 +12,7 @@
 #include "qjs_xml.h"
 #include "fs_ops.h"
 #include "qjs_html.h"
+#include "qjs_load.h"
 #include "tool_js.h"
 #include "sandbox.h"
 #include "buf.h"
@@ -754,12 +755,12 @@ void qjs_register_eval_host_functions(JSContext *ctx, const char *config_json) {
     qjs_register_html(ctx);
     qjs_bytes_register(ctx);   /* behind the prelude's TextEncoder/TextDecoder */
     qjs_crypto_register(ctx);  /* crypto: src/qjs_crypto.c */
+    qjs_load_register(ctx);    /* load: src/qjs_load.c */
 }
 
 /* ── In-process eval driver (qjs_eval_run) ──────────────────────────────── */
 
 #define QJS_EVAL_HEAP_MB_DEFAULT 8
-#define QJS_EVAL_MAX_FILE        (1024 * 1024)
 
 /* Heap cap for one eval, in MB. The broker child has no DB, so the parent
  * resolves config `js_heap_mb` and hands it over in the env (proc.c). Bounds
@@ -772,46 +773,78 @@ static int qjs_eval_heap_mb(void) {
     return mb;
 }
 
+/* A line of src whose first word is `word`, as an import or export
+ * statement starts. */
+static int qjs_has_statement(const char *src, const char *word) {
+    size_t n = strlen(word);
+    for (const char *p = src; p && *p; ) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, word, n) && (p[n] == ' ' || p[n] == '{' || p[n] == '*')) return 1;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+
 /* The engine is modern QuickJS; the surviving gaps are environmental —
- * no module loader, no event loop, no top-level await in global eval. */
+ * no module loader, no event loop, no top-level await in global eval.
+ * `code` is the source the error was located in. */
 static const char *qjs_syntax_hint(const char *msg, const char *code) {
     if (!code) return "";
     /* Only inline code can say this: a file is always a function body. */
     if (strstr(msg, "return not in a function"))
         return " — hint: inline code is a script and its last expression is the result;"
                " drop the `return` (a .qjs file run with filename is a function body)";
-    if (strstr(code, "require(") || strstr(code, "import "))
-        return " — hint: no modules; fs, http_request and LLM are globals (help() lists them all)";
+    if (strstr(code, "require(") || qjs_has_statement(code, "import") ||
+        qjs_has_statement(code, "export"))
+        return " — hint: no modules (import, export, require); load('file.qjs', args) runs"
+               " another .qjs file and returns what it returns, and fs, http_request and"
+               " LLM are globals (help() lists them all)";
     if (strstr(code, "await "))
         return " — hint: no top-level await; http_request is synchronous — var r = http_request(url); then JSON.parse(r.body)";
     return "";
 }
 
-/* A file run is the file's text inside this head, with no newline after
- * it, so the file's line N is the eval's line N; only line 1's columns move. */
-#define QJS_WRAP_HEAD "(function(args){"
+/* One frame of the script's own code, parsed out of an Error's stack:
+ * which source (an index into the eval's registry), where, in what. */
+typedef struct { char fn[48]; int line, col; size_t src; } QjsFrame;
 
-/* One frame of the script's own code, parsed out of an Error's stack. */
-typedef struct { char fn[48]; int line, col; } QjsFrame;
+/* Where in this stack line a registered source's name stands as a frame's
+ * location ("(name:" or "at name:"), with its line and column. The
+ * earliest such name wins, so lib/a.qjs is not read as a.qjs. */
+static const char *qjs_frame_at(const char *p, const char *eol, const QjsEvalState *st,
+                                size_t *src, int *line, int *col) {
+    const char *best = NULL;
+    for (size_t k = 0; k < st->nsrc; k++) {
+        const char *name = st->src[k].name;
+        size_t nl = strlen(name);
+        for (const char *q = p + 1; q + nl < eol; q++) {
+            if (best && q >= best) break;
+            int l, c;
+            if ((q[-1] == '(' || q[-1] == ' ') && memcmp(q, name, nl) == 0 &&
+                sscanf(q + nl, ":%d:%d", &l, &c) == 2 && l >= 1 && l <= st->src[k].nlines) {
+                best = q, *src = k, *line = l, *col = c;
+                break;
+            }
+        }
+    }
+    return best;
+}
 
 /* QuickJS writes a frame as "    at fn (name:line:col)", or for a
- * SyntaxError "    at name:line:col". Keep the frames in the script itself,
- * innermost first; native and prelude frames name no `name`, and a line past
- * the script's last is the file wrapper's own call. */
-static size_t qjs_script_frames(const char *stack, const char *name, int nlines,
+ * SyntaxError "    at name:line:col". Keep the frames in any source the
+ * eval ran — the root and every loaded file — innermost first; native and
+ * prelude frames name none, and a line past a source's last is its file
+ * wrapper's own. */
+static size_t qjs_script_frames(const char *stack, const QjsEvalState *st,
                                 QjsFrame *out, size_t max) {
-    size_t nl = strlen(name), n = 0;
+    size_t n = 0;
     for (const char *p = stack; *p && n < max; ) {
         const char *eol = p + strcspn(p, "\n");
-        const char *hit = NULL;
-        for (const char *q = p; q + nl < eol && !hit; q++)
-            if (memcmp(q, name, nl) == 0 && q[nl] == ':') hit = q;
-        int line, col;
-        if (hit && sscanf(hit + nl, ":%d:%d", &line, &col) == 2 &&
-            line >= 1 && line <= nlines) {
-            QjsFrame *f = &out[n++];
-            f->line = line;
-            f->col = col;
+        QjsFrame *f = &out[n];
+        const char *hit = qjs_frame_at(p, eol, st, &f->src, &f->line, &f->col);
+        if (hit) {
+            n++;
             f->fn[0] = '\0';
             const char *a = strstr(p, "at ");
             if (a && a + 3 < hit - 2 && hit[-1] == '(' && hit[-2] == ' ') {
@@ -821,6 +854,10 @@ static size_t qjs_script_frames(const char *stack, const char *name, int nlines,
             }
             if (!strcmp(f->fn, "<eval>") || !strcmp(f->fn, "<anonymous>"))
                 f->fn[0] = '\0';
+            if (f->line == 1 && st->src[f->src].wrapped) {
+                f->col -= (int)strlen(QJS_WRAP_HEAD);
+                if (f->col < 1) f->col = 1;
+            }
         }
         p = *eol ? eol + 1 : eol;
     }
@@ -853,16 +890,46 @@ static void qjs_append_source_line(Buf *b, const char *src, int line, int col) {
                 s + from, to < len ? "…" : "");
 }
 
+/* Where the exception was thrown and the calling lines, after the message.
+ * A frame in a file names the file; the root's inline code goes unnamed
+ * unless a frame from a file came before it. */
+static void qjs_append_frames(Buf *b, const QjsEvalState *st, const QjsFrame *fr, size_t n) {
+    if (n == 0) return;
+    const QjsSource *s0 = &st->src[fr[0].src];
+    buf_appendf(b, "\n  at %s%sline %d col %d", s0->wrapped ? s0->name : "",
+                s0->wrapped ? " " : "", fr[0].line, fr[0].col);
+    if (fr[0].fn[0]) buf_appendf(b, ", in %s", fr[0].fn);
+    qjs_append_source_line(b, s0->src, fr[0].line, fr[0].col);
+    for (size_t i = 1; i < n && i < 5; i++) {
+        buf_append_str(b, i == 1 ? "\n  called from " : ", ");
+        if (fr[i].src != fr[i - 1].src) buf_appendf(b, "%s ", st->src[fr[i].src].name);
+        buf_appendf(b, "line %d", fr[i].line);
+        if (fr[i].fn[0]) buf_appendf(b, " in %s", fr[i].fn);
+    }
+    if (n > 5) buf_append_str(b, ", …");
+}
+
 /* The pending exception as the agent should read it: the message (and
- * hint), then where it was thrown — line, column and that source line — and
- * the calling lines when it was thrown inside nested functions. `src` is
- * the script as the agent wrote it; `wrapped` says a file head precedes it. */
-static char *qjs_exception_report(JSContext *ctx, const char *name, const char *src,
-                                  int wrapped, const char *file, int heap_mb,
+ * hint), then where it was thrown — file, line, column and that source
+ * line — and the calling lines when it was thrown inside nested functions
+ * or loaded files. st holds every source the eval ran. */
+static char *qjs_exception_report(JSContext *ctx, const QjsEvalState *st, int heap_mb,
                                   const char *as_msg) {
     JSValue exc = JS_GetException(ctx);
     const char *msg = as_msg ? NULL : JS_ToCString(ctx, exc);
     if (!msg && !as_msg) JS_FreeValue(ctx, JS_GetException(ctx));
+
+    const char *stack = NULL;
+    if (JS_IsObject(exc)) {
+        JSValue sv = JS_GetPropertyStr(ctx, exc, "stack");
+        if (JS_IsString(sv)) stack = JS_ToCString(ctx, sv);
+        if (JS_IsException(sv)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, sv);
+    }
+    QjsFrame fr[6];
+    size_t n = stack ? qjs_script_frames(stack, st, fr, 6) : 0;
+    if (stack) JS_FreeCString(ctx, stack);
+
     /* The OOM hint quotes the live cap — a hardcoded number goes stale the
      * moment js_heap_mb is retuned, and "heap limit is 4MB" on an 8MB heap
      * sends the agent chasing the wrong fix. */
@@ -879,44 +946,17 @@ static char *qjs_exception_report(JSContext *ctx, const char *name, const char *
     char null_hint[512];
     snprintf(null_hint, sizeof null_hint, " — QuickJS throws null when the heap is too"
              " full to build an error, so this is most likely out of memory%s", oom_hint);
+    const char *where = st->src[n ? fr[0].src : 0].src;
     const char *hint = !msg ? ""
                      : JS_IsNull(exc) ? null_hint
-                     : strstr(msg, "SyntaxError") ? qjs_syntax_hint(msg, src)
+                     : strstr(msg, "SyntaxError") ? qjs_syntax_hint(msg, where)
                      : strstr(msg, "out of memory") ? oom_hint
                      : "";
     Buf b = {0};
     if (as_msg) buf_append_str(&b, as_msg);
     else buf_appendf(&b, "error: %s%s", msg ? msg : "exception (no message)", hint);
     if (msg) JS_FreeCString(ctx, msg);
-
-    const char *stack = NULL;
-    if (JS_IsObject(exc)) {
-        JSValue sv = JS_GetPropertyStr(ctx, exc, "stack");
-        if (JS_IsString(sv)) stack = JS_ToCString(ctx, sv);
-        if (JS_IsException(sv)) JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, sv);
-    }
-    int nlines = 1;
-    for (const char *p = src; *p; p++) nlines += *p == '\n';
-    QjsFrame fr[6];
-    size_t n = stack ? qjs_script_frames(stack, name, nlines, fr, 6) : 0;
-    if (stack) JS_FreeCString(ctx, stack);
-    for (size_t i = 0; i < n && wrapped; i++)
-        if (fr[i].line == 1) {
-            fr[i].col -= (int)strlen(QJS_WRAP_HEAD);
-            if (fr[i].col < 1) fr[i].col = 1;
-        }
-    if (n > 0) {
-        buf_appendf(&b, "\n  at %s%sline %d col %d", file ? file : "", file ? " " : "",
-                    fr[0].line, fr[0].col);
-        if (fr[0].fn[0]) buf_appendf(&b, ", in %s", fr[0].fn);
-        qjs_append_source_line(&b, src, fr[0].line, fr[0].col);
-    }
-    for (size_t i = 1; i < n && i < 5; i++) {
-        buf_appendf(&b, "%sline %d", i == 1 ? "\n  called from " : ", ", fr[i].line);
-        if (fr[i].fn[0]) buf_appendf(&b, " in %s", fr[i].fn);
-    }
-    if (n > 5) buf_append_str(&b, ", …");
+    qjs_append_frames(&b, st, fr, n);
     JS_FreeValue(ctx, exc);
     return buf_take(&b);
 }
@@ -972,14 +1012,17 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     }
     JS_FreeValue(ctx, pv);
 
-    /* Build code to eval */
-    char *eval_code = NULL;
+    /* The root source: inline code is a script whose last expression is the
+     * result; a file is always a function body with `args` in scope — the
+     * tool handler contract — so one file runs the same from js_eval, a cron
+     * fire, a hook or a promoted tool, and as load() runs it. */
     char *fbuf = NULL;          /* the file as written, for error reports */
-    const char *eval_name = "<qjs_eval>";
+    QjsEvalState est;
+    JSValue val;
     if (code && code[0]) {
-        eval_code = (char *)code;  /* borrowed */
+        qjs_eval_state_init(ctx, &est, "<qjs_eval>", code, 0, 0, 0);
+        val = JS_Eval(ctx, code, strlen(code), "<qjs_eval>", JS_EVAL_TYPE_GLOBAL);
     } else {
-        eval_name = filename;
         struct stat st;
         size_t flen = 0;
         int fd = fs_open_read(filename, &st);
@@ -995,18 +1038,12 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
             JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
             return tool_fail_js2(is_error, r, "error: cannot open file");
         }
-        /* A file is always a function body with `args` in scope — the tool
-         * handler contract — so one file runs the same from js_eval, a cron
-         * fire, a hook or a promoted tool. The newline before the tail ends a
-         * trailing // comment. */
-        if (asprintf(&eval_code, QJS_WRAP_HEAD "%s\n})(%s)", fbuf,
-                     args_json && args_json[0] ? args_json : "{}") < 0) {
-            free(fbuf); JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
-            return tool_fail_js(is_error, "error: out of memory");
-        }
+        qjs_eval_state_init(ctx, &est, filename, fbuf, 1, st.st_dev, st.st_ino);
+        JSValue arg = args_json && args_json[0]
+            ? JS_ParseJSON(ctx, args_json, strlen(args_json), "<args>") : JS_NewObject(ctx);
+        val = JS_IsException(arg) ? arg : qjs_call_file(ctx, filename, fbuf, arg);
+        JS_FreeValue(ctx, arg);
     }
-
-    JSValue val = JS_Eval(ctx, eval_code, strlen(eval_code), eval_name, JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(val))
         val = qjs_resolve(ctx, val);
     /* The script is over: what follows (the report, the console buffer)
@@ -1028,10 +1065,7 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
     char *result = NULL;
     int result_is_undefined = 0;
     if (JS_IsException(val)) {
-        result = qjs_exception_report(ctx, eval_name, fbuf ? fbuf : eval_code,
-                                      fbuf != NULL,
-                                      fbuf ? filename : NULL, heap_mb,
-                                      tmsg[0] ? tmsg : NULL);
+        result = qjs_exception_report(ctx, &est, heap_mb, tmsg[0] ? tmsg : NULL);
         *is_error = 1;
         if (!result) result = strdup("error: exception (no message)");
     } else if (JS_IsUndefined(val)) {
@@ -1086,7 +1120,7 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         JS_FreeValue(ctx, buf_val);
     }
 
-    if (eval_code != code) free(eval_code);
+    qjs_eval_state_free(ctx, &est);
     free(fbuf);
     JS_FreeContext(ctx);
     qjs_runtime_destroy(qrt);

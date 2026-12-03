@@ -39,6 +39,10 @@ var API_SPEC = {
         sig: "sleep(ms)",
         doc: "Wait ms milliseconds (between polls of an API, after a 429). It throws at once, without waiting, when ms is more than the time left before the call's timeout."
     },
+    load: {
+        sig: "load(path, args?) -> what the file returns",
+        doc: "Run another .qjs file as a function body with args in scope and return what it returns (undefined when it returns nothing). args is your own value, not a copy, so a function or bytes pass too; {} when absent. A path starting ./ or ../ is relative to the directory of the file calling load(); any other is relative to the workspace, as fs paths are; it reads only what fs.readFile may. No cache: each call runs the file again, so load a shared helper once and pass it on in args. At most 32 different files in one run, nested 8 deep, 1 MiB each; a file that loads itself, directly or through others, throws. An error inside names the loaded file and its line."
+    },
     getConfig: {
         sig: "getConfig(key) -> value | null",
         doc: "The running extension's setting for key; null when unset (always null in plain js_eval)."
@@ -195,7 +199,7 @@ var API_SPEC = {
 
 /* Names models reach for that do not exist here, and what to use instead. */
 var MISSING = {
-    require: "there are no modules; fs, http_request, LLM, XML and HTML are already globals",
+    require: "load('file.qjs', args) runs a .qjs file and returns what it returns (there are no modules); fs, http_request, LLM, XML and HTML are already globals",
     fetch: "http_request(url, {method, headers, body|body_file|form|file}) is synchronous and returns {status, headers, body}",
     FormData: "pass {form: {k: v}, file: {path, field?, name?, mime?}} to http_request(url, opts)",
     Buffer: "use new TextEncoder().encode(str), Uint8Array.fromBase64(s), Uint8Array.fromHex(s), or fs.readFile(path, {bytes:true}); fs.writeFile takes a Uint8Array",
@@ -206,7 +210,7 @@ var MISSING = {
     "process.argv": "a file run with filename gets its arguments as args",
     "process.exit": "return a value, or throw, to end the script",
     "process.platform": "",
-    "module.exports": "return your value: the last expression of inline code, or return in a file",
+    "module.exports": "return your value: the last expression of inline code, or return in a file; load('file.qjs') hands the caller what the file returns",
     "fs.edit": "fs.readFile, then s.replace(old, () => text), then fs.writeFile — or the file_edit tool",
     "fs.glob": "use fs.find(dir, {glob: '*.js'})",
     "fs.globSync": "use fs.find(dir, {glob: '*.js'})",

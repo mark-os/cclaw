@@ -107,7 +107,9 @@ int tool_js_eval_register(ToolRegistry *reg, JsEvalCtx *ctx) {
                           "Only allow-listed hosts work. "
                           "Inline code returns its last expression; a .qjs file run with "
                           "filename is a function body (args in scope) and must `return`. "
-                          "Objects and arrays come back as JSON, after anything printed.",
+                          "Objects and arrays come back as JSON, after anything printed; "
+                          "a result over 64KB or 2000 lines keeps its start and end and "
+                          "names the call that reads the rest.",
                           JSEVAL_PARAMS_JSON, tool_js_eval_handler, ctx);
     if (rc == 0)  /* sandboxed broker; qjs runs in-process, egress via proxy */
         tools_set_recipe(reg, "js_eval",

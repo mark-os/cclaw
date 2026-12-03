@@ -114,6 +114,21 @@ final text entering its parent, a job's log tail — pass
 `tool_result_scrub` (secret_store.c) and the same truncate/spill policy, so
 there is no second, weaker writer of results.
 
+A result over 64 KiB or 2000 lines is spilled whole to
+`<workspace>/.tool_results/<session>/<call_id>.out` — by the sandboxed child
+that holds it (`spill_large_result`, run_tool.c), or here for a tool that
+never forks (`truncate_and_spill`, context.c) — and what enters the session
+is `result_cut` (result_cut.c): about three quarters of the room for the
+head and one quarter for the tail, each cut on a line boundary (on a UTF-8
+boundary inside one long line), the tail read from the end of the spill file
+by `pread`, and between them
+`[... omitted X lines (Y KB) — full output: .tool_results/<session>/<call>.out (T lines, S KB) ...]`.
+The path is workspace-relative (absolute when the call ran in the CLI's
+directory). A js result ends with the call that reads the omitted lines
+back, `fs.readFile('<path>', {lines: [a, b]})` or `fs.grep(pattern,
+'<path>')`. The child's cut stays under both limits, notes included, so the
+parent never spills a second time over the full file.
+
 ## Introspection and control
 
 - `check_session {session_id}` — child state; final text once idle

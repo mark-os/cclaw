@@ -48,34 +48,38 @@ static void test_session_tmp_dir_agent(void) {
 
 /* A byte-budget cut that lands inside a multi-byte character must back up to
  * the character's first byte: half a character is invalid UTF-8, and the
- * provider rejects the whole request body that carries it. */
+ * provider rejects the whole request body that carries it. One long line of
+ * two-byte characters, over the cap: the head and the tail are both cut
+ * inside it, and both cuts must land between characters. */
+static int utf8_valid(const unsigned char *s) {
+    while (*s) {
+        int k = *s < 0x80 ? 0 : (*s & 0xE0) == 0xC0 ? 1 : (*s & 0xF0) == 0xE0 ? 2
+              : (*s & 0xF8) == 0xF0 ? 3 : -1;
+        if (k < 0) return 0;
+        for (int j = 1; j <= k; j++)
+            if ((s[j] & 0xC0) != 0x80) return 0;
+        s += k + 1;
+    }
+    return 1;
+}
+
 static void test_spill_cut_keeps_utf8_whole(void) {
     sqlite3 *db = test_db_open(":memory:");
-    size_t n = RUNTOOL_RESULT_MAX + 64;
-    char *src = malloc(n + 1);
-    memset(src, 'a', n);
-    src[n] = '\0';
-    /* U+00E9 (C3 A9) straddling the budget: lead byte kept, tail cut. */
-    src[RUNTOOL_RESULT_MAX - 1] = (char)0xC3;
-    src[RUNTOOL_RESULT_MAX]     = (char)0xA9;
-
-    char *out = truncate_and_spill(db, src, 7, "call_utf8");
-    char *note = out ? strstr(out, "\n[truncated") : NULL;
-    assert(note);                                   /* it did truncate */
-    assert(note > out && note[-1] == 'a');          /* no orphaned lead byte */
-    assert((size_t)(note - out) == RUNTOOL_RESULT_MAX - 1);
-
-    /* Control: a cut on a character boundary keeps the full budget. */
-    src[RUNTOOL_RESULT_MAX - 1] = 'a';
-    src[RUNTOOL_RESULT_MAX]     = 'a';
-    char *out2 = truncate_and_spill(db, src, 7, "call_utf8");
-    char *note2 = out2 ? strstr(out2, "\n[truncated") : NULL;
-    assert(note2 && (size_t)(note2 - out2) == RUNTOOL_RESULT_MAX);
-
+    for (size_t odd = 0; odd < 2; odd++) {   /* the characters at even, then odd offsets */
+        size_t n = RUNTOOL_RESULT_MAX + 4097;
+        char *src = malloc(n + 1);
+        memset(src, 'a', n);
+        for (size_t i = odd; i + 1 < n; i += 2) memcpy(src + i, "\xc3\xa9", 2);
+        src[n] = '\0';
+        char *out = truncate_and_spill(db, src, 7, "call_utf8");
+        assert(out && strstr(out, "[... omitted ") && strlen(out) < RUNTOOL_RESULT_MAX);
+        assert(utf8_valid((const unsigned char *)out));
+        free(out);
+        free(src);
+    }
     char path[512];
     assert(spill_path_build(db, 7, "call_utf8", path, sizeof(path)) == 0);
     unlink(path);
-    free(out); free(out2); free(src);
     sqlite3_close(db);
 }
 

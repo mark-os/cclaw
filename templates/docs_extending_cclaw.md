@@ -163,7 +163,10 @@ were passed) — so a file you try with `js_eval` is promoted unchanged. A strin
 arrives as compact JSON. An uncaught error comes back with the file's line
 and column, that source line, and the calling lines if it was thrown inside a
 function. If nothing is returned, buffered `console.log`
-output becomes the result. No Node APIs, no `require`/`import`, no event loop,
+output becomes the result. A result over 64 KiB or 2000 lines comes back as
+its start and its end, with a line between them naming the file in
+`.tool_results/` that holds all of it, and last the
+`fs.readFile(path, {lines: [a, b]})` call that reads the part left out. No Node APIs, no `require`/`import`, no event loop,
 no `Atomics`; use the provided host bridges. `help()` inside a script lists
 them all, and `help('fs.readFile')` gives one call's options; a wrong name or
 an unknown option throws an error that names the right one.

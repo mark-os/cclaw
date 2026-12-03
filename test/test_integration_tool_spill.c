@@ -1,8 +1,10 @@
-/* An oversized tool result: the agent gets the head and a note, and the file
- * the note names holds ALL of it.
+/* An oversized tool result: the agent gets the head, a note, and the tail,
+ * and the file the note names holds ALL of it — and is one the next js_eval
+ * can read back by the call the result ends with.
  *
  * The child that ran the tool spills the full output to a file and sends back
- * the head plus a note naming the file. Two bugs lived here with no test:
+ * its head and tail around a note naming the file. Two bugs lived here with
+ * no test:
  *  - cut at the line limit, head + note was itself over the limit, so the
  *    parent truncated a second time and wrote the head over the full output;
  *  - cut at the byte limit, the parent's own smaller cap dropped the note, so
@@ -20,9 +22,10 @@
 #define DB_PATH "/tmp/cclaw_integ_tool_spill.db"
 #define LOG1    "/tmp/cclaw_integ_tool_spill_run1.log"
 #define LOG2    "/tmp/cclaw_integ_tool_spill_run2.log"
+#define WS_DIR  "/tmp/cclaw_integ_tool_spill_ws"
 #define FAIL(m) do { fprintf(stderr, "FAIL: %s\n", m); return 1; } while (0)
 
-static IntegEnv g_env = {.db = DB_PATH};
+static IntegEnv g_env = {.db = DB_PATH, .workspace = WS_DIR};
 #define db_count(sql) integ_db_int(DB_PATH, (sql), NULL)
 #define db_exec(sql) integ_db_exec(DB_PATH, (sql))
 
@@ -42,6 +45,15 @@ static const char *RESP_CALL_BYTES =
     "\"finish_reason\":\"tool_calls\"}],"
     "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}";
 
+/* The read-back the call_L result names, made by the next js_eval. The
+ * path is relative to the workspace, the child's working directory. */
+static const char *RESP_CALL_READ_FMT =
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,"
+    "\"tool_calls\":[{\"id\":\"call_R\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"js_eval\",\"arguments\":\"{\\\"code\\\":\\\"fs.readFile('.tool_results/%lld/call_L.out', {lines:[2500,2501]})\\\"}\"}}]},"
+    "\"finish_reason\":\"tool_calls\"}],"
+    "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}";
+
 static const char *RESP_FINAL =
     "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"acknowledged\"},"
     "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}";
@@ -50,40 +62,53 @@ static const char *RESP_FINAL =
 
 /* ── assertions ──────────────────────────────────────────────────── */
 
-/* The stored result for `call_id`: ends with a note naming a file, is under
- * the wire limit, and that file is at least `min_bytes` long and — when
- * `last_line` is given — ends with it (the tail the head does not contain). */
-static int check_spilled(const char *call_id, long min_bytes, const char *last_line) {
+/* The stored result for `call_id`. */
+static int stored(const char *call_id, char *content, size_t cap) {
+    content[0] = '\0';
     sqlite3 *db = db_open(DB_PATH);
     if (!db) FAIL("db_open");
-    char content[70000] = {0};
     sqlite3_stmt *s;
     if (sqlite3_prepare_v2(db, "SELECT content FROM entries WHERE type='tool_result'"
                                " AND tool_call_id=?1", -1, &s, NULL) == SQLITE_OK) {
         sqlite3_bind_text(s, 1, call_id, -1, SQLITE_STATIC);
         if (sqlite3_step(s) == SQLITE_ROW) {
             const char *t = (const char *)sqlite3_column_text(s, 0);
-            if (t) snprintf(content, sizeof(content), "%s", t);
+            if (t) snprintf(content, cap, "%s", t);
         }
         sqlite3_finalize(s);
     }
     sqlite3_close(db);
+    return 0;
+}
+
+/* The stored result for `call_id` is under the wire limit, carries the
+ * omitted-part note naming a file relative to the workspace `ws`, and that
+ * file is at least `min_bytes` long. With `last_line`, the result itself
+ * still ends with the output's last line (before the read-back line) and
+ * names the read-back call. */
+static int check_spilled(const char *call_id, const char *ws, long min_bytes,
+                         const char *last_line) {
+    static char content[70000];
+    if (stored(call_id, content, sizeof(content))) return 1;
     size_t len = strlen(content);
     if (len == 0) { fprintf(stderr, "FAIL: no result for %s\n", call_id); return 1; }
     if (len >= 64 * 1024) { fprintf(stderr, "FAIL: %s result is %zu bytes\n", call_id, len); return 1; }
-    char *note = strstr(content, "[truncated");
-    char *path = note ? strstr(note, "Full output: ") : NULL;
+    char *note = strstr(content, "[... omitted ");
+    char *path = note ? strstr(note, "full output: ") : NULL;
     if (!path) {
         fprintf(stderr, "FAIL: %s result (%zu bytes) carries no note naming the full output\n",
                 call_id, len);
         return 1;
     }
-    path += strlen("Full output: ");
-    char *end = strrchr(path, ']');
-    if (!end) FAIL("note is not closed");
-    *end = '\0';
+    path += strlen("full output: ");
+    char *end = strstr(path, " (");
+    if (!end) FAIL("note names no size");
+    char rel[256], full[PATH_MAX];
+    snprintf(rel, sizeof(rel), "%.*s", (int)(end - path), path);
+    if (rel[0] == '/') { fprintf(stderr, "FAIL: %s names %s, not a workspace path\n", call_id, rel); return 1; }
+    snprintf(full, sizeof(full), "%s/%s", ws, rel);
     struct stat st;
-    if (stat(path, &st) != 0) { fprintf(stderr, "FAIL: %s is missing\n", path); return 1; }
+    if (stat(full, &st) != 0) { fprintf(stderr, "FAIL: %s is missing\n", full); return 1; }
     if (st.st_size < min_bytes) {
         fprintf(stderr, "FAIL: %s: the saved output is %lld bytes, expected at least %ld —"
                         " it holds the head, not the full output\n",
@@ -91,16 +116,13 @@ static int check_spilled(const char *call_id, long min_bytes, const char *last_l
         return 1;
     }
     if (last_line) {
-        char buf[64] = {0};
-        FILE *f = fopen(path, "r");
-        if (!f) FAIL("open saved output");
-        long back = (long)sizeof(buf) - 1;
-        fseek(f, st.st_size > back ? -back : -(long)st.st_size, SEEK_END);
-        size_t got = fread(buf, 1, sizeof(buf) - 1, f);
-        buf[got] = '\0';
-        fclose(f);
-        if (!strstr(buf, last_line)) {
-            fprintf(stderr, "FAIL: %s: the saved output does not end with %s\n", call_id, last_line);
+        char want[512];
+        snprintf(want, sizeof(want), "\n%s\n[read the omitted lines with fs.readFile('%s', {lines: [",
+                 last_line, rel);
+        if (!strstr(content, want)) {
+            fprintf(stderr, "FAIL: %s: the result does not keep its last line %s before the"
+                            " read-back call:\n%s\n", call_id, last_line,
+                    content + (len > 600 ? len - 600 : 0));
             return 1;
         }
     }
@@ -111,6 +133,7 @@ static void cleanup_files(void) {
     test_db_clean(DB_PATH);
     unlink(LOG1);
     unlink(LOG2);
+    if (system("rm -rf " WS_DIR) != 0) { /* nothing to remove */ }
 }
 
 int main(void) {
@@ -118,6 +141,7 @@ int main(void) {
     alarm(40);   /* below make's 45s wrapper: fail loud, not hung */
 
     cleanup_files();
+    mkdir(WS_DIR, 0700);
 
     char exe[PATH_MAX];
     if (!realpath("build/cclaw", exe)) FAIL("realpath build/cclaw (run from repo root)");
@@ -148,10 +172,13 @@ int main(void) {
         fprintf(stderr, "FAIL: could not grant js_eval\n"); goto done;
     }
 
-    /* ── run 2: both oversized calls, one per iteration ───────────── */
+    /* ── run 2: both oversized calls and the read-back, one per iteration ── */
+    char read_call[1024];
+    snprintf(read_call, sizeof(read_call), RESP_CALL_READ_FMT, (long long)sid);
     mock_server_reset();
     mock_server_enqueue(200, RESP_CALL_LINES);
     mock_server_enqueue(200, RESP_CALL_BYTES);
+    mock_server_enqueue(200, read_call);
     mock_server_enqueue(200, RESP_FINAL);
     mock_server_enqueue(200, RESP_FINAL);
     if (integ_run_cli_p(&g_env, exe, "make a lot of output", sid, LOG2, 200) < 0) {
@@ -159,8 +186,15 @@ int main(void) {
         integ_dump_log(LOG2);
         goto done;
     }
-    if (check_spilled("call_L", 20000, "5000")) { integ_dump_log(LOG2); goto done; }
-    if (check_spilled("call_B", 200000, NULL)) { integ_dump_log(LOG2); goto done; }
+    if (check_spilled("call_L", WS_DIR, 20000, "5000")) { integ_dump_log(LOG2); goto done; }
+    if (check_spilled("call_B", WS_DIR, 200000, NULL)) { integ_dump_log(LOG2); goto done; }
+    static char back[70000];
+    stored("call_R", back, sizeof(back));
+    if (strcmp(back, "2500\n2501\n") != 0) {
+        fprintf(stderr, "FAIL: the read-back the note names returned [%s]\n", back);
+        integ_dump_log(LOG2);
+        goto done;
+    }
 
     printf("All tool spill integration tests passed.\n");
     rc = 0;

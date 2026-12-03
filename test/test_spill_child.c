@@ -1,6 +1,8 @@
 /* Child-side spill: a tool whose output exceeds RUNTOOL_RESULT_MAX writes the
- * whole thing to the parent-resolved spill path and returns only the head.
- * Drives the real fork+execve --run-tool path. */
+ * whole thing to the parent-resolved spill path and returns its head and
+ * tail around a note naming the file. The output here passes the drain's
+ * own cap, so the tail can only come from the file. Drives the real
+ * fork+execve --run-tool path. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
@@ -27,7 +29,7 @@ static void test_spill(void) {
     assert(result);
     assert(strlen(result) <= RUNTOOL_RESULT_MAX + 512);
     assert(strstr(result, spill));
-    assert(strstr(result, "truncated"));
+    assert(strstr(result, "[... omitted "));
 
     /* The file holds the WHOLE output, not what the wire would allow. */
     struct stat st;
@@ -38,7 +40,8 @@ static void test_spill(void) {
     char grep[768];
     snprintf(grep, sizeof(grep), "grep -q 'line 19999' %s", spill);
     assert(system(grep) == 0);
-    assert(!strstr(result, "line 19999"));
+    assert(strstr(result, "\nline 19999 padding padding"));   /* the tail, from the file */
+    assert(strstr(result, "line 0 padding padding\n"));
     free(result);
 
     /* Without a spill path the result is still capped, just unsaved. */

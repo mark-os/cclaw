@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "run_tool.h"
+#include "result_cut.h"
+#include "fs_ops.h"
 #include "tool_file.h"
 #include "tool_shell.h"
 #include "tool_js.h"
@@ -502,40 +504,21 @@ static void sandbox_child_main(const RunnerDescriptor *desc, RunToolParsed *q,
  * The wire cap used to truncate before the parent ever saw the output, so the
  * "full output" file the parent then wrote held the truncated copy — the
  * pointer we hand the model was a pointer to the same loss. The child already
- * has the whole thing in memory, so it writes the file here and sends back
- * only the head.
- *
- * The cut mirrors context.c exactly (bytes AND lines): a result still over
- * either limit would be spilled a second time by the parent, overwriting the
- * full file with the head. Returns a malloc'd replacement, or NULL to keep the
- * caller's result as-is. */
-static char *spill_large_result(const char *spill_path, const char *result,
+ * has the whole thing in memory (or the drain streamed it to the file), so it
+ * writes the file here and sends back the head and the tail (result_cut),
+ * under BOTH of context.c's limits: a result still over either would be
+ * spilled a second time by the parent, overwriting the full file with the
+ * cut. The file is named relative to the workspace, the child's working
+ * directory, unless the call runs in the CLI's directory (files open); a js
+ * result ends with the fs call that reads the omitted lines back. Returns a
+ * malloc'd replacement, or NULL to keep the caller's result as-is. */
+static char *spill_large_result(const RunToolParsed *q, const char *result,
                                 int already_written) {
+    const char *spill_path = q->spill_path;
     if (!spill_path || !spill_path[0] || !result) return NULL;
     size_t len = strlen(result);
-
-    size_t cut = len;
-    int lines = 0, total_lines = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (result[i] == '\n') {
-            total_lines++;
-            if (cut == len) {
-                lines++;
-                if (lines >= RUNTOOL_RESULT_MAX_LINES) cut = i + 1;
-            }
-        }
-        if (i + 1 >= RUNTOOL_RESULT_MAX && cut == len) cut = RUNTOOL_RESULT_MAX;
-    }
-    if (cut >= len) return NULL;   /* fits — nothing to do */
-
-    /* It does not fit, so it is spilled — and what goes back must leave room
-     * for the note (RUNTOOL_SPILL_CUT_*). Re-cut the head to the lower marks. */
-    cut = len;
-    lines = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (result[i] == '\n' && ++lines >= RUNTOOL_SPILL_CUT_LINES) { cut = i + 1; break; }
-        if (i + 1 >= RUNTOOL_SPILL_CUT_BYTES) { cut = RUNTOOL_SPILL_CUT_BYTES; break; }
-    }
+    if (!already_written && !result_over(result, len, RUNTOOL_RESULT_MAX, RUNTOOL_RESULT_MAX_LINES))
+        return NULL;   /* fits — nothing to do */
 
     /* The drain may already have streamed the full output here, in which case
      * rewriting from `result` would replace it with the truncated copy.
@@ -545,32 +528,18 @@ static char *spill_large_result(const char *spill_path, const char *result,
     int fd = already_written ? -1
            : open(spill_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
-        size_t off = 0;
-        while (off < len) {
-            ssize_t w = write(fd, result + off, len - off);
-            if (w <= 0) break;
-            off += (size_t)w;
-        }
-        wrote = (off == len);
+        wrote = fs_write_all(fd, result, len) == 0;
         close(fd);
     }
-
-    char suffix[RUNTOOL_SPILL_NOTE_MAX];
-    if (wrote)
-        snprintf(suffix, sizeof(suffix),
-                 "\n[truncated — showing first %d lines of %d. Full output: %s]",
-                 lines > 0 ? lines : 1, total_lines > 0 ? total_lines : 1, spill_path);
-    else
-        snprintf(suffix, sizeof(suffix),
-                 "\n[truncated — showing first %d lines of %d; full output could not be saved]",
-                 lines > 0 ? lines : 1, total_lines > 0 ? total_lines : 1);
-
-    size_t slen = strlen(suffix);
-    char *out = malloc(cut + slen + 1);
-    if (!out) return NULL;
-    memcpy(out, result, cut);
-    memcpy(out + cut, suffix, slen + 1);
-    return out;
+    const char *rel = strstr(spill_path, "/.tool_results/");
+    ResultCut c = {
+        .held = result, .held_len = len, .held_all = !already_written,
+        .file = wrote ? spill_path : NULL,
+        .shown = rel && !q->cwd_path ? rel + 1 : spill_path,
+        .read_back = q->runner == EXEC_JS,
+        .max_bytes = RUNTOOL_RESULT_MAX, .max_lines = RUNTOOL_RESULT_MAX_LINES,
+    };
+    return result_cut(&c);
 }
 
 
@@ -878,7 +847,7 @@ static void serve_network_child(const RunnerDescriptor *desc, RunToolParsed *q,
     }
     free(denied);
 
-    { char *spilled = spill_large_result(q->spill_path, result, drain_spilled);
+    { char *spilled = spill_large_result(q, result, drain_spilled);
       if (spilled) { free(result); result = spilled; } }
 
     write_framed(FD_REQUEST, is_error, hosts_json, result);
@@ -1014,7 +983,7 @@ int run_tool_main(void) {
     int is_error = 0;
     char *result = desc->run_fn(&q, &is_error);
     if (!result) result = strdup("");
-    { char *spilled = spill_large_result(q.spill_path, result, 0);
+    { char *spilled = spill_large_result(&q, result, 0);
       if (spilled) { free(result); result = spilled; } }
     write_framed(FD_REQUEST, is_error, NULL, result);  /* file: zero-length meta */
     free(result);

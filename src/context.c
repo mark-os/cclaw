@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "context.h"
 #include "run_tool.h"
+#include "result_cut.h"
+#include "fs_ops.h"
 #include "config.h"
 #include "db.h"
 #include "http.h"
@@ -400,21 +402,7 @@ char *truncate_and_spill(sqlite3 *db, const char *src, int64_t session_id,
                          const char *tool_call_id) {
     if (!src) return NULL;
     size_t len = strlen(src);
-
-    /* Check if truncation needed */
-    size_t cut = len;
-    int lines = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (src[i] == '\n') {
-            lines++;
-            if (lines >= TRUNCATE_MAX_LINES) { cut = i + 1; break; }
-        }
-        if (i + 1 >= TRUNCATE_MAX_BYTES && cut == len) { cut = TRUNCATE_MAX_BYTES; break; }
-    }
-    if (cut >= len) return strdup(src);
-    /* A byte-budget cut can land inside a multi-byte character; back up to
-     * its first byte so the kept prefix stays valid UTF-8. */
-    while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) cut--;
+    if (!result_over(src, len, TRUNCATE_MAX_BYTES, TRUNCATE_MAX_LINES)) return strdup(src);
 
     char path[PATH_MAX + 64];
     if (spill_path_build(db, session_id, tool_call_id, path, sizeof(path)) != 0)
@@ -422,34 +410,21 @@ char *truncate_and_spill(sqlite3 *db, const char *src, int64_t session_id,
     /* O_NOFOLLOW: never follow a symlink planted at the spill path — a
      * pre-existing symlink makes open() fail (ELOOP) and we skip the spill. */
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    int saved = 0;
     if (fd >= 0) {
-        ssize_t off = 0;
-        while ((size_t)off < len) {
-            ssize_t w = write(fd, src + off, len - (size_t)off);
-            if (w <= 0) break;
-            off += w;
-        }
+        saved = fs_write_all(fd, src, len) == 0;
         close(fd);
     }
-
-    /* Count total lines */
-    int total_lines = 0;
-    for (size_t i = 0; i < len; i++)
-        if (src[i] == '\n') total_lines++;
-
-    /* Build suffix with file path reference (sized to hold the full path) */
-    char suffix[PATH_MAX + 256];
-    snprintf(suffix, sizeof(suffix),
-             "\n[truncated — showing first %d lines of %d. Full output: %s]",
-             lines < TRUNCATE_MAX_LINES ? lines : TRUNCATE_MAX_LINES,
-             total_lines > 0 ? total_lines : 1, path);
-
-    size_t result_len = cut + strlen(suffix);
-    char *result = malloc(result_len + 1);
-    if (!result) return strdup(src);
-    memcpy(result, src, cut);
-    memcpy(result + cut, suffix, strlen(suffix) + 1);
-    return result;
+    /* Named relative to the workspace, which the file tools and a tool
+     * child resolve relative paths against. */
+    const char *rel = strstr(path, "/.tool_results/");
+    ResultCut c = {
+        .held = src, .held_len = len, .held_all = 1,
+        .file = saved ? path : NULL, .shown = rel ? rel + 1 : path,
+        .max_bytes = TRUNCATE_MAX_BYTES, .max_lines = TRUNCATE_MAX_LINES,
+    };
+    char *out = result_cut(&c);
+    return out ? out : strdup(src);
 }
 
 /* Auto-recall — FTS5 search across sessions for relevant context. */

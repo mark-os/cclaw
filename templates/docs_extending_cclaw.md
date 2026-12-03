@@ -155,7 +155,9 @@ engine. The handler file is evaluated as a **function body** with the call's
 parsed arguments in scope as `args` — roughly `(function(args){ <file> })(args)`
 — so `return` your result from the top level (a bare trailing expression
 evaluates to `undefined`). A string is the result as it is; an object or array
-arrives as compact JSON. If nothing is returned, buffered `console.log`
+arrives as compact JSON. An uncaught error comes back with the file's line
+and column, that source line, and the calling lines if it was thrown inside a
+function. If nothing is returned, buffered `console.log`
 output becomes the result. No Node APIs, no `require`/`import`, no event loop,
 no `Atomics`; use the provided host bridges:
 
@@ -182,7 +184,10 @@ no `Atomics`; use the provided host bridges:
   the error text in `body`. A symlink is written through to the file it
   points at, as `fs.writeFile` does.
 - `fs.readFile` / `fs.writeFile` / `fs.readdir` / `fs.stat` / `fs.lstat` /
-  `fs.cwd` — workspace-scoped file access.
+  `fs.cwd` — workspace-scoped file access. A failure throws (or is passed to
+  the callback) naming the call, the path and why — e.g.
+  `fs.readFile('x.json'): No such file or directory`, or "outside what this
+  sandbox lets you read".
 - `LLM(prompt[, {system, purpose, model, max_tokens, temperature, timeout, images}])` — a
   completion from your own model routing list, returned as a string. Only
   what your handler returns enters your context, so you can map it over data

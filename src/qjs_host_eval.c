@@ -11,6 +11,7 @@
 #include "qjs_html.h"
 #include "tool_js.h"
 #include "sandbox.h"
+#include "buf.h"
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -358,13 +359,25 @@ static JSValue js_http_request(JSContext *ctx, JSValueConst this_val,
 }
 
 /* ── Dual-mode return: tuple or callback ───────────────────────── */
-/* If cb is a function, invoke cb(err, result) Node-style and return undefined.
- * Otherwise return [result, errno] tuple (Go-style). */
+/* If cb is a function, invoke cb(err, result) Node-style and return
+ * undefined; otherwise return the result, or throw. A failure names the call
+ * and the path — a script probes several paths per call — and keeps "the
+ * sandbox refused it" (FS_DENIED, from sandbox_path_check) apart from what
+ * the OS said. The refusal is decided on the path alone, so it says nothing
+ * about whether a path outside exists. */
+#define FS_DENIED (-1)
+#define FS_DENIED_READ  "outside what this sandbox lets you read"
+#define FS_DENIED_WRITE "outside what this sandbox lets you write"
 
-static JSValue fs_return(JSContext *ctx, JSValueConst cb, JSValue result, int err) {
+static JSValue fs_return(JSContext *ctx, JSValueConst cb, JSValue result, int err,
+                         const char *fn, const char *path, int write) {
+    char msg[384] = "";
+    if (err)
+        snprintf(msg, sizeof msg, "%s('%.200s'): %s", fn, path ? path : "", err != FS_DENIED
+                 ? strerror(err) : write ? FS_DENIED_WRITE : FS_DENIED_READ);
     if (JS_IsFunction(ctx, cb)) {
         JSValue args[2];
-        args[0] = err ? JS_NewString(ctx, strerror(err)) : JS_NULL;
+        args[0] = err ? JS_NewString(ctx, msg) : JS_NULL;
         args[1] = err ? JS_NULL : result;
         JSValue ret = JS_Call(ctx, cb, JS_UNDEFINED, 2, args);
         JS_FreeValue(ctx, args[0]);
@@ -379,7 +392,7 @@ static JSValue fs_return(JSContext *ctx, JSValueConst cb, JSValue result, int er
     /* Direct mode: return value on success, throw on error */
     if (err) {
         JS_FreeValue(ctx, result);
-        return JS_ThrowTypeError(ctx, "fs error: %s", strerror(err));
+        return JS_ThrowTypeError(ctx, "%s", msg);
     }
     return result;
 }
@@ -401,22 +414,29 @@ static JSValue js_fs_readFile(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readFile: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    FILE *f = sandbox_path_check(path, 0) == 0 ? fopen(path, "rb") : NULL;
-    if (!f) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
-    JS_FreeCString(ctx, path);
-
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return fs_return(ctx, cb, JS_NULL, EIO); }
-    fseek(f, 0, SEEK_SET);
-    char *buf = malloc(sz > 0 ? (size_t)sz : 1);
-    if (!buf) { fclose(f); return fs_return(ctx, cb, JS_NULL, ENOMEM); }
-    size_t nread = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-
-    JSValue content = JS_NewStringLen(ctx, buf, nread);
+    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
+    FILE *f = e ? NULL : fopen(path, "rb");
+    long sz = -1;
+    char *buf = NULL;
+    if (f && !e) {
+        fseek(f, 0, SEEK_END);
+        sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz < 0) e = EIO;
+        else if (!(buf = malloc(sz > 0 ? (size_t)sz : 1))) e = ENOMEM;
+    } else if (!e) {
+        e = errno;
+    }
+    JSValue content = JS_NULL;
+    if (!e) {
+        size_t nread = fread(buf, 1, (size_t)sz, f);
+        content = JS_NewStringLen(ctx, buf, nread);
+    }
+    if (f) fclose(f);
     free(buf);
-    return fs_return(ctx, cb, content, 0);
+    JSValue ret = fs_return(ctx, cb, content, e, "fs.readFile", path, 0);
+    JS_FreeCString(ctx, path);
+    return ret;
 }
 
 /* ── fs.writeFile(path, content[, cb]) ──────────────────────────── */
@@ -433,15 +453,21 @@ static JSValue js_fs_writeFile(JSContext *ctx, JSValueConst this_val,
     const char *content = JS_ToCStringLen(ctx, &clen, argv[1]);
     if (!content) { JS_FreeCString(ctx, path); return JS_ThrowTypeError(ctx, "fs.writeFile: content must be a string"); }
 
-    FILE *f = sandbox_path_check(path, 1) == 0 ? fopen(path, "wb") : NULL;
-    if (!f) { int e = errno; JS_FreeCString(ctx, path); JS_FreeCString(ctx, content); return fs_return(ctx, cb, JS_NULL, e); }
-    JS_FreeCString(ctx, path);
-    size_t written = fwrite(content, 1, clen, f);
-    int err = ferror(f) ? errno : 0;
-    fclose(f);
+    int err = sandbox_path_check(path, 1) != 0 ? FS_DENIED : 0;
+    FILE *f = err ? NULL : fopen(path, "wb");
+    size_t written = 0;
+    if (f) {
+        written = fwrite(content, 1, clen, f);
+        if (ferror(f)) err = errno ? errno : EIO;
+        if (fclose(f) != 0 && !err) err = errno;
+    } else if (!err) {
+        err = errno;
+    }
     JS_FreeCString(ctx, content);
-
-    return fs_return(ctx, cb, JS_NewInt32(ctx, (int32_t)written), err);
+    JSValue ret = fs_return(ctx, cb, JS_NewInt32(ctx, (int32_t)written), err,
+                            "fs.writeFile", path, 1);
+    JS_FreeCString(ctx, path);
+    return ret;
 }
 
 /* ── fs.readdir(path[, cb]) ─────────────────────────────────────── */
@@ -463,8 +489,13 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
     if (!path) return JS_ThrowTypeError(ctx, "fs.readdir: path must be a string");
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
-    DIR *d = sandbox_path_check(path, 0) == 0 ? opendir(path) : NULL;
-    if (!d) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
+    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
+    DIR *d = e ? NULL : opendir(path);
+    if (!d) {
+        JSValue ret = fs_return(ctx, cb, JS_NULL, e ? e : errno, "fs.readdir", path, 0);
+        JS_FreeCString(ctx, path);
+        return ret;
+    }
     JS_FreeCString(ctx, path);
 
     JSValue entries = JS_NewArray(ctx);
@@ -481,7 +512,7 @@ static JSValue js_fs_readDir(JSContext *ctx, JSValueConst this_val,
     }
     closedir(d);
 
-    return fs_return(ctx, cb, entries, 0);
+    return fs_return(ctx, cb, entries, 0, NULL, NULL, 0);
 }
 
 /* ── fs.stat / fs.lstat shared implementation ──────────────────── */
@@ -495,9 +526,13 @@ static JSValue js_fs_stat_impl(JSContext *ctx, int argc, JSValueConst *argv,
     JSValueConst cb = fs_get_cb(ctx, argc, argv, 1);
 
     struct stat st;
-    int rc = sandbox_path_check(path, 0) != 0 ? -1
-           : use_lstat ? lstat(path, &st) : stat(path, &st);
-    if (rc != 0) { int e = errno; JS_FreeCString(ctx, path); return fs_return(ctx, cb, JS_NULL, e); }
+    int e = sandbox_path_check(path, 0) != 0 ? FS_DENIED : 0;
+    if (!e && (use_lstat ? lstat(path, &st) : stat(path, &st)) != 0) e = errno;
+    if (e) {
+        JSValue ret = fs_return(ctx, cb, JS_NULL, e, fn, path, 0);
+        JS_FreeCString(ctx, path);
+        return ret;
+    }
     JS_FreeCString(ctx, path);
 
     JSValue obj = JS_NewObject(ctx);
@@ -507,7 +542,7 @@ static JSValue js_fs_stat_impl(JSContext *ctx, int argc, JSValueConst *argv,
     JS_SetPropertyStr(ctx, obj, "isDir", JS_NewBool(ctx, S_ISDIR(st.st_mode)));
     JS_SetPropertyStr(ctx, obj, "isLink", JS_NewBool(ctx, S_ISLNK(st.st_mode)));
 
-    return fs_return(ctx, cb, obj, 0);
+    return fs_return(ctx, cb, obj, 0, NULL, NULL, 0);
 }
 
 static JSValue js_fs_stat(JSContext *ctx, JSValueConst this_val,
@@ -528,8 +563,9 @@ static JSValue js_fs_cwd(JSContext *ctx, JSValueConst this_val,
                          int argc, JSValueConst *argv) {
     (void)this_val; (void)argc; (void)argv;
     char buf[4096];
-    if (!getcwd(buf, sizeof(buf))) return fs_return(ctx, JS_UNDEFINED, JS_NULL, errno);
-    return fs_return(ctx, JS_UNDEFINED, JS_NewString(ctx, buf), 0);
+    if (!getcwd(buf, sizeof(buf)))
+        return fs_return(ctx, JS_UNDEFINED, JS_NULL, errno, "fs.cwd", "", 0);
+    return JS_NewString(ctx, buf);
 }
 
 /* ── Rendering a value for the reader (result and console.log) ─── */
@@ -746,6 +782,129 @@ static const char *qjs_syntax_hint(const char *code) {
     return "";
 }
 
+/* A file run is the file's text inside this head, with no newline after
+ * it, so the file's line N is the eval's line N; only line 1's columns move. */
+#define QJS_WRAP_HEAD "(function(args){"
+
+/* One frame of the script's own code, parsed out of an Error's stack. */
+typedef struct { char fn[48]; int line, col; } QjsFrame;
+
+/* QuickJS writes a frame as "    at fn (name:line:col)", or for a
+ * SyntaxError "    at name:line:col". Keep the frames in the script itself,
+ * innermost first; native and prelude frames name no `name`, and a line past
+ * the script's last is the file wrapper's own call. */
+static size_t qjs_script_frames(const char *stack, const char *name, int nlines,
+                                QjsFrame *out, size_t max) {
+    size_t nl = strlen(name), n = 0;
+    for (const char *p = stack; *p && n < max; ) {
+        const char *eol = p + strcspn(p, "\n");
+        const char *hit = NULL;
+        for (const char *q = p; q + nl < eol && !hit; q++)
+            if (memcmp(q, name, nl) == 0 && q[nl] == ':') hit = q;
+        int line, col;
+        if (hit && sscanf(hit + nl, ":%d:%d", &line, &col) == 2 &&
+            line >= 1 && line <= nlines) {
+            QjsFrame *f = &out[n++];
+            f->line = line;
+            f->col = col;
+            f->fn[0] = '\0';
+            const char *a = strstr(p, "at ");
+            if (a && a + 3 < hit - 2 && hit[-1] == '(' && hit[-2] == ' ') {
+                int k = (int)(hit - 2 - (a + 3));
+                if (k > (int)sizeof(f->fn) - 1) k = (int)sizeof(f->fn) - 1;
+                snprintf(f->fn, sizeof(f->fn), "%.*s", k, a + 3);
+            }
+            if (!strcmp(f->fn, "<eval>") || !strcmp(f->fn, "<anonymous>"))
+                f->fn[0] = '\0';
+        }
+        p = *eol ? eol + 1 : eol;
+    }
+    return n;
+}
+
+/* Line `line` of src, trimmed; a long line (minified, or a one-line script)
+ * is cut to a window around `col` so the report never echoes the script. */
+static void qjs_append_source_line(Buf *b, const char *src, int line, int col) {
+    const char *s = src;
+    for (int i = 1; i < line && s; i++) {
+        s = strchr(s, '\n');
+        if (s) s++;
+    }
+    if (!s) return;
+    size_t len = strcspn(s, "\r\n");
+    size_t lead = 0;
+    while (lead < len && (s[lead] == ' ' || s[lead] == '\t')) lead++;
+    while (len > lead && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    size_t from = lead, to = len;
+    if (to - from > 120) {
+        size_t c = col > 0 ? (size_t)col - 1 : 0;
+        from = c > from + 50 ? c - 50 : from;
+        to = from + 120 < len ? from + 120 : len;
+        /* never cut a UTF-8 sequence in half */
+        while (from > lead && ((unsigned char)s[from] & 0xC0) == 0x80) from--;
+        while (to < len && ((unsigned char)s[to] & 0xC0) == 0x80) to++;
+    }
+    buf_appendf(b, ": %s%.*s%s", from > lead ? "…" : "", (int)(to - from),
+                s + from, to < len ? "…" : "");
+}
+
+/* The pending exception as the agent should read it: the message (and
+ * hint), then where it was thrown — line, column and that source line — and
+ * the calling lines when it was thrown inside nested functions. `src` is
+ * the script as the agent wrote it; `wrapped` says a file head precedes it. */
+static char *qjs_exception_report(JSContext *ctx, const char *name, const char *src,
+                                  int wrapped, const char *file, int heap_mb) {
+    JSValue exc = JS_GetException(ctx);
+    const char *msg = JS_ToCString(ctx, exc);
+    if (!msg) JS_FreeValue(ctx, JS_GetException(ctx));
+    /* The OOM hint quotes the live cap — a hardcoded number goes stale the
+     * moment js_heap_mb is retuned, and "heap limit is 4MB" on an 8MB heap
+     * sends the agent chasing the wrong fix. */
+    char oom_hint[192];
+    snprintf(oom_hint, sizeof oom_hint,
+             " — heap limit is %dMB; the parsed value costs several times"
+             " the source (JSON ~10x, XML ~3x), so fetch less or extract"
+             " fields instead of parsing the whole document", heap_mb);
+    const char *hint = !msg ? ""
+                     : strstr(msg, "SyntaxError") ? qjs_syntax_hint(src)
+                     : strstr(msg, "out of memory") ? oom_hint
+                     : "";
+    Buf b = {0};
+    buf_appendf(&b, "error: %s%s", msg ? msg : "exception (no message)", hint);
+    if (msg) JS_FreeCString(ctx, msg);
+
+    const char *stack = NULL;
+    if (JS_IsObject(exc)) {
+        JSValue sv = JS_GetPropertyStr(ctx, exc, "stack");
+        if (JS_IsString(sv)) stack = JS_ToCString(ctx, sv);
+        if (JS_IsException(sv)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, sv);
+    }
+    int nlines = 1;
+    for (const char *p = src; *p; p++) nlines += *p == '\n';
+    QjsFrame fr[6];
+    size_t n = stack ? qjs_script_frames(stack, name, nlines, fr, 6) : 0;
+    if (stack) JS_FreeCString(ctx, stack);
+    for (size_t i = 0; i < n && wrapped; i++)
+        if (fr[i].line == 1) {
+            fr[i].col -= (int)strlen(QJS_WRAP_HEAD);
+            if (fr[i].col < 1) fr[i].col = 1;
+        }
+    if (n > 0) {
+        buf_appendf(&b, "\n  at %s%sline %d col %d", file ? file : "", file ? " " : "",
+                    fr[0].line, fr[0].col);
+        if (fr[0].fn[0]) buf_appendf(&b, ", in %s", fr[0].fn);
+        qjs_append_source_line(&b, src, fr[0].line, fr[0].col);
+    }
+    for (size_t i = 1; i < n && i < 5; i++) {
+        buf_appendf(&b, "%sline %d", i == 1 ? "\n  called from " : ", ", fr[i].line);
+        if (fr[i].fn[0]) buf_appendf(&b, " in %s", fr[i].fn);
+    }
+    if (n > 5) buf_append_str(&b, ", …");
+    JS_FreeValue(ctx, exc);
+    return buf_take(&b);
+}
+
 /* Local failure returns: mark the call failed, hand back the message. The
  * two-string form prefers an already-built detailed message. */
 static char *tool_fail_js(int *is_error, const char *msg) {
@@ -793,15 +952,19 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
 
     /* Build code to eval */
     char *eval_code = NULL;
-    int free_eval = 0;
+    char *fbuf = NULL;          /* the file as written, for error reports */
+    const char *eval_name = "<qjs_eval>";
     if (code && code[0]) {
         eval_code = (char *)code;  /* borrowed */
     } else {
-        FILE *f = sandbox_path_check(filename, 0) == 0 ? fopen(filename, "r") : NULL;
+        eval_name = filename;
+        int denied = sandbox_path_check(filename, 0) != 0;
+        FILE *f = denied ? NULL : fopen(filename, "r");
         if (!f) {
-            size_t len = strlen(filename) + 32;
-            char *r = malloc(len);
-            if (r) snprintf(r, len, "error: cannot open %s", filename);
+            char *r = NULL;
+            if (asprintf(&r, "error: cannot open %s: %s", filename,
+                         denied ? FS_DENIED_READ : strerror(errno)) < 0)
+                r = NULL;
             JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
             return tool_fail_js2(is_error, r, "error: cannot open file");
         }
@@ -812,49 +975,33 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
             return tool_fail_js(is_error, "error: file too large or unreadable");
         }
         fseek(f, 0, SEEK_SET);
-        char *fbuf = malloc((size_t)sz + 1);
+        fbuf = malloc((size_t)sz + 1);
         if (!fbuf) { fclose(f); JS_FreeContext(ctx); qjs_runtime_destroy(qrt); return tool_fail_js(is_error, "error: out of memory"); }
         size_t rd = fread(fbuf, 1, (size_t)sz, f);
         fclose(f);
         fbuf[rd] = '\0';
         if (args_json && args_json[0]) {
-            size_t wlen = 20 + rd + 4 + strlen(args_json) + 2;
-            eval_code = malloc(wlen);
-            if (!eval_code) { free(fbuf); JS_FreeContext(ctx); qjs_runtime_destroy(qrt); return tool_fail_js(is_error, "error: out of memory"); }
-            snprintf(eval_code, wlen, "(function(args){\n%s\n})(%s)", fbuf, args_json);
-            free(fbuf);
+            /* The newline before the tail ends a trailing // comment. */
+            if (asprintf(&eval_code, QJS_WRAP_HEAD "%s\n})(%s)", fbuf, args_json) < 0) {
+                free(fbuf); JS_FreeContext(ctx); qjs_runtime_destroy(qrt);
+                return tool_fail_js(is_error, "error: out of memory");
+            }
         } else {
             eval_code = fbuf;
         }
-        free_eval = 1;
     }
 
-    JSValue val = JS_Eval(ctx, eval_code, strlen(eval_code), "<qjs_eval>", JS_EVAL_TYPE_GLOBAL);
+    JSValue val = JS_Eval(ctx, eval_code, strlen(eval_code), eval_name, JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(val))
         val = qjs_resolve(ctx, val);
 
     char *result = NULL;
     int result_is_undefined = 0;
     if (JS_IsException(val)) {
-        char *msg = qjs_get_exception_string(ctx);
-        if (msg) {
-            /* The OOM hint quotes the live cap — a hardcoded number goes
-             * stale the moment js_heap_mb is retuned, and "heap limit is 4MB"
-             * on an 8MB heap sends the agent chasing the wrong fix. */
-            char oom_hint[192];
-            snprintf(oom_hint, sizeof oom_hint,
-                     " — heap limit is %dMB; the parsed value costs several times"
-                     " the source (JSON ~10x, XML ~3x), so fetch less or extract"
-                     " fields instead of parsing the whole document", heap_mb);
-            const char *hint = strstr(msg, "SyntaxError") ? qjs_syntax_hint(eval_code)
-                             : strstr(msg, "out of memory") ? oom_hint
-                             : "";
-            size_t len = strlen(msg) + strlen(hint) + 16;
-            result = malloc(len);
-            if (result) snprintf(result, len, "error: %s%s", msg, hint);
-            *is_error = 1;
-            free(msg);
-        }
+        result = qjs_exception_report(ctx, eval_name, fbuf ? fbuf : eval_code,
+                                      fbuf && eval_code != fbuf,
+                                      fbuf ? filename : NULL, heap_mb);
+        *is_error = 1;
         if (!result) result = strdup("error: exception (no message)");
     } else if (JS_IsUndefined(val)) {
         JS_FreeValue(ctx, val);
@@ -903,7 +1050,8 @@ char *qjs_eval_run(const char *code, const char *filename, const char *args_json
         JS_FreeValue(ctx, buf_val);
     }
 
-    if (free_eval) free(eval_code);
+    if (eval_code != code && eval_code != fbuf) free(eval_code);
+    free(fbuf);
     JS_FreeContext(ctx);
     qjs_runtime_destroy(qrt);
     return result ? result : strdup("error: OOM");

@@ -196,6 +196,22 @@ static void test_js_fs_confined(void) {
     if (!strstr(r, want)) printf("    js fs: %s\n", r);
     assert(strstr(r, want));
     free(r);
+
+    /* The error names the call and the path, and tells a refusal from a
+     * missing file — without saying whether a refused path exists. */
+    snprintf(code, sizeof(code),
+        "function m(f){try{f();return 'ok'}catch(e){return e.message}}"
+        "[m(()=>fs.readFile('nope.txt')), m(()=>fs.readFile('%s/secret.txt')),"
+        " m(()=>fs.readFile('%s/absent.txt')), m(()=>fs.writeFile('%s/w.txt','x'))].join('|')",
+        other, other, granted);
+    r = js_call(&c, code, NULL, 0, NULL, &status);
+    int ok = strstr(r, "fs.readFile('nope.txt'): No such file") &&
+             strstr(r, "secret.txt'): outside what this sandbox lets you read|") &&
+             strstr(r, "absent.txt'): outside what this sandbox lets you read|") &&
+             strstr(r, "w.txt'): outside what this sandbox lets you write");
+    if (!ok) printf("    js fs errors: %s\n", r);
+    assert(ok);
+    free(r);
 }
 
 /* js http_request under NE_CODE goes through the proxy with no namespace: a

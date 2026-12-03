@@ -37,6 +37,44 @@ static void test_eval_cases(void) {
     }
 }
 
+/* An uncaught error says where: the script's own line (a file's, not the
+ * wrapper's — the wrapper once shifted every line by one), the source line,
+ * and the calling line when thrown inside a function. file != NULL runs the
+ * body from a .qjs file with args {}. */
+static void test_error_location(void) {
+    static const struct { const char *file, *body, *want1, *want2; } cases[] = {
+        { NULL, "var a = 1;\\nnull.x", "line 2 col", ": null.x" },
+        { NULL, "var a = 1;\\nvar b = ;", "SyntaxError", "line 2 col" },
+        { NULL, "function f(){\\n  null.x\\n}\\nf()", "line 2 col", "called from line 4" },
+        { "/tmp/test_tool_js_err.qjs", "var a = 1;\nvar b = 2;\nnull.x;\n",
+          "test_tool_js_err.qjs line 3 col", ": null.x;" },
+        { "/tmp/test_tool_js_err.qjs", "var a = 1;\nvar b = ;\n", "SyntaxError",
+          "test_tool_js_err.qjs line 2 col" },
+        { "/tmp/test_tool_js_err.qjs", "nope();", "line 1 col 1:", "nope();" },
+        { NULL, "fs.readFile('/nonexistent_test_tool_js')",
+          "fs.readFile('/nonexistent_test_tool_js'): No such file", "line 1" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[512];
+        if (cases[i].file) {
+            FILE *f = fopen(cases[i].file, "w");
+            assert(f);
+            fputs(cases[i].body, f);
+            fclose(f);
+            snprintf(args, sizeof(args), "{\"filename\":\"%s\",\"args\":{}}", cases[i].file);
+        } else {
+            snprintf(args, sizeof(args), "{\"code\":\"%s\"}", cases[i].body);
+        }
+        int is_error = 0;
+        char *r = test_run_child_status(EXEC_JS, "js_eval", args, NULL, &is_error);
+        int ok = r && is_error && strstr(r, cases[i].want1) && strstr(r, cases[i].want2);
+        if (!ok) printf("    row %zu got: %s\n", i, r ? r : "NULL");
+        assert(ok);
+        free(r);
+    }
+    unlink("/tmp/test_tool_js_err.qjs");
+}
+
 /* js_eval must dispatch to the sandboxed js child, never run in the parent. */
 static void test_register(void) {
     ToolRegistry reg;
@@ -63,6 +101,7 @@ int main(void) {
     TEST_INIT();
     printf("test_tool_js:\n");
     RUN(test_eval_cases);
+    RUN(test_error_location);
     RUN(test_http_request_error_returns_object);
     RUN(test_register);
     return 0;

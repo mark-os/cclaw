@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/socket.h>
@@ -216,6 +217,68 @@ static int proxy_unix_connected(void *clientp, curl_socket_t fd, curlsocktype pu
     return CURL_SOCKOPT_ALREADY_CONNECTED;
 }
 
+/* ── Bodies read from an open file ─────────────────────────────────── */
+
+typedef struct {
+    int fd;
+    int64_t size, pos;
+} FileSrc;
+
+static size_t file_src_read(char *dest, size_t size, size_t nmemb, void *u) {
+    FileSrc *f = u;
+    size_t want = size * nmemb;
+    if ((int64_t)want > f->size - f->pos) want = (size_t)(f->size - f->pos);
+    if (want == 0) return 0;
+    ssize_t r;
+    do r = pread(f->fd, dest, want, (off_t)f->pos); while (r < 0 && errno == EINTR);
+    /* The file shrank or failed under us: the declared length can no
+     * longer be met, so end the transfer rather than send a short body. */
+    if (r <= 0) return CURL_READFUNC_ABORT;
+    f->pos += r;
+    return (size_t)r;
+}
+
+static int file_src_seek(void *u, curl_off_t offset, int origin) {
+    FileSrc *f = u;
+    if (origin != SEEK_SET || offset < 0 || offset > f->size) return CURL_SEEKFUNC_FAIL;
+    f->pos = offset;
+    return CURL_SEEKFUNC_OK;
+}
+
+static void file_src_free(void *u) {
+    free(u);
+}
+
+curl_mime *http_build_mime(CURL *c, const HttpMimePart *parts, size_t n) {
+    curl_mime *mime = curl_mime_init(c);
+    if (!mime) return NULL;
+    int bad = 0;
+    for (size_t i = 0; i < n && !bad; i++) {
+        const HttpMimePart *p = &parts[i];
+        curl_mimepart *mp = curl_mime_addpart(mime);
+        bad = !mp || curl_mime_name(mp, p->name) != CURLE_OK;
+        if (bad) break;
+        if (p->file_path) {
+            bad = curl_mime_filedata(mp, p->file_path) != CURLE_OK;
+        } else if (p->data) {
+            bad = curl_mime_data(mp, p->data, p->data_len) != CURLE_OK;
+        } else {
+            FileSrc *f = malloc(sizeof(*f));
+            bad = !f;
+            if (f) {
+                *f = (FileSrc){ p->fd, p->file_size, 0 };
+                /* curl owns f from here: file_src_free runs with the part */
+                bad = curl_mime_data_cb(mp, (curl_off_t)p->file_size, file_src_read,
+                                        file_src_seek, file_src_free, f) != CURLE_OK;
+            }
+        }
+        bad = bad || (p->filename && curl_mime_filename(mp, p->filename) != CURLE_OK) ||
+              (p->mime_type && curl_mime_type(mp, p->mime_type) != CURLE_OK);
+    }
+    if (bad) { curl_mime_free(mime); return NULL; }
+    return mime;
+}
+
 /* General-purpose HTTP request */
 int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
     memset(resp, 0, sizeof(*resp));
@@ -243,11 +306,24 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
     if (ca) curl_easy_setopt(curl, CURLOPT_CAINFO, ca);
 
     /* Method */
-    int is_post = (opts->body || opts->read_cb);
+    int is_post = (opts->body || opts->upload || opts->mime);
     const char *method = opts->method;
     if (!method) method = is_post ? "POST" : "GET";
 
-    if (strcmp(method, "POST") == 0) {
+    FileSrc usrc = { -1, 0, 0 };
+    curl_mime *mime = NULL;
+    if (opts->upload) {
+        /* An upload with a known size sends Content-Length; any verb but
+         * PUT is set over it. */
+        usrc = (FileSrc){ opts->upload->fd, opts->upload->size, 0 };
+        curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+        curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)usrc.size);
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, file_src_read);
+        curl_easy_setopt(curl, CURLOPT_READDATA, &usrc);
+        curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, file_src_seek);
+        curl_easy_setopt(curl, CURLOPT_SEEKDATA, &usrc);
+        if (strcmp(method, "PUT") != 0) curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+    } else if (strcmp(method, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
     } else if (strcasecmp(method, "HEAD") == 0) {
         /* As a custom request curl reads the Content-Length bytes a HEAD
@@ -259,20 +335,32 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
 
     /* Body */
     if (opts->body) {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                         (curl_off_t)(opts->body_len ? opts->body_len : strlen(opts->body)));
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, opts->body);
-    } else if (opts->read_cb) {
-        curl_easy_setopt(curl, CURLOPT_READFUNCTION, opts->read_cb);
-        curl_easy_setopt(curl, CURLOPT_READDATA, opts->read_data);
+    } else if (opts->mime) {
+        mime = http_build_mime(curl, opts->mime, opts->mime_n);
+        if (!mime) {
+            snprintf(resp->err_detail, sizeof(resp->err_detail), "cannot build the multipart body");
+            if (own_curl) curl_easy_cleanup(curl);
+            return -1;
+        }
+        curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
     }
 
     /* Headers */
     struct curl_slist *hlist = NULL;
+    int expect = 0;
     if (opts->headers) {
-        for (const char **h = opts->headers; *h; h++)
+        for (const char **h = opts->headers; *h; h++) {
             hlist = curl_slist_append(hlist, *h);
+            expect |= ascii_strncasecmp(*h, "expect:", 7) == 0;
+        }
     }
-    if (opts->read_cb)
-        hlist = curl_slist_append(hlist, "Transfer-Encoding: chunked");
+    /* curl asks a server for "100 Continue" before a large body and waits
+     * up to a second for it; many never answer. */
+    if (!expect && (opts->upload || opts->mime || opts->body_len))
+        hlist = curl_slist_append(hlist, "Expect:");
 
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hlist);
 
@@ -367,6 +455,8 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
 
     curl_slist_free_all(hlist);
     if (own_curl) curl_easy_cleanup(curl);
+    else curl_easy_setopt(curl, CURLOPT_MIMEPOST, NULL);
+    curl_mime_free(mime);   /* after the handle that used it */
 
     /* Move accumulated body into resp's caller-visible fields. A transfer
      * that produced no bytes keeps data NULL (not "") so callers can fall

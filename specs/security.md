@@ -685,7 +685,7 @@ Both credential runners run via the `--run-tool` broker (re-exec'd child, namesp
 | Tool result (forked shell) | — | — | yes | yes |
 | JS eval output | — | — | yes | yes |
 | inbox message (channel inbound) | — | — | yes | yes |
-| JS http_request (url/headers/body, child-side) | yes | yes | — | — |
+| JS http_request (url/headers/string body/form strings, child-side) | yes | yes | — | — |
 
 The rule: **anything heading into entries goes through both mask passes (`tool_result_postprocess`, `src/secret_interp.c`); anything heading into a tool exec goes through inject.** Sanitize-on-write is the invariant — the LLM payload is assembled straight from `entries` with no outbound scan, so every write path into entries must either run the mask passes or be derived from content that already did (model output, sub-agent results are clean by induction). Text a hook script or `session_condense` writes into a session (summaries, notes, replaced results, rewritten messages and arguments) runs the same chain and is refused on a hit, never stored masked ([turn-edit.md](turn-edit.md#rejected-whole)).
 
@@ -752,7 +752,7 @@ User-provided credentials don't need to be listed in the system prompt — the u
 The js child has **two resolution sites**, one rule:
 
 - **Tool arguments** (a `js_eval` call's `code`/`args`, an extension tool's arguments, extension `config` values) — interpolated by the daemon parent before the child is spawned, exactly like `shell_exec`. Persisted args keep the placeholder.
-- **Everything else** — placeholders in a `.qjs` **file body** (workspace scripts, promoted extension handlers, cron scripts), or in strings the script builds at runtime — resolve in the child **at the `http_request()` boundary**: url, headers, and body are scanned just before the request is handed to curl. File bytes are never rewritten on disk, and the resolved string exists only in the C call that sends it.
+- **Everything else** — placeholders in a `.qjs` **file body** (workspace scripts, promoted extension handlers, cron scripts), or in strings the script builds at runtime — resolve in the child **at the `http_request()` boundary**: url, headers, a string body and the string values of a multipart `form` are scanned just before the request is handed to curl. A byte body (`Uint8Array`), a `body_file` and the files of a multipart upload are sent as they are and never scanned: a workspace file is not a way to inject a secret, and a binary payload must go out unchanged. File bytes are never rewritten on disk, and the resolved string exists only in the C call that sends it.
 
 Fail-loud, both sites: a placeholder naming no loaded secret is a hard error (parent gate for args; a thrown JS `TypeError` at the fetch call site for everything else) — never a literal pass-through, which is how a placeholder used to reach a remote API as the credential and misdiagnose as "invalid key" (the Aug 2026 Tiingo 403 / Alpaca 401 class).
 

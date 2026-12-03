@@ -107,7 +107,8 @@ static void test_method_body(void) {
     char url[64];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/x", ntohs(a.sin_port));
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
-        JsHttpResult r = js_http_fetch_exec(url, t[i].method, t[i].body, NULL, 5, NULL, 0, NULL);
+        JsHttpBody b = { t[i].body, t[i].body ? strlen(t[i].body) : 0, NULL, NULL, 0 };
+        JsHttpResult r = js_http_fetch_exec(url, t[i].method, &b, NULL, 5, NULL, 0, NULL);
         int ok = t[i].want ? r.status == 200 && strcmp(r.body ? r.body : "", t[i].want) == 0
                            : r.status == -1 && r.error && strstr(r.error, "no body");
         if (!ok) printf("    row %zu (%s): status=%d body=%s error=%s\n", i, t[i].method,

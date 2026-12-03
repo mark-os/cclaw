@@ -6,6 +6,7 @@
  * engine.
  */
 
+#include "http.h"
 #include <stddef.h>
 
 /* Seconds. The default suits a normal API call; the ceiling exists because a
@@ -24,6 +25,21 @@
 #define JS_HTTP_BODY_MAX         (2u * 1024 * 1024)
 #define JS_HTTP_SAVE_MAX_DEFAULT (64u * 1024 * 1024)
 #define JS_HTTP_SAVE_MAX_CEILING (1024u * 1024 * 1024)
+
+/* The most an upload sends: a body_file, or the files of a multipart body
+ * together. Streamed from disk, so it is a guard on what a call puts on the
+ * wire, not on memory. Fixed: nothing has needed more. */
+#define JS_HTTP_UPLOAD_MAX (64u * 1024 * 1024)
+
+/* What a request sends: data (data_len bytes, NULs allowed), or file, or
+ * parts (multipart/form-data), or none of them. */
+typedef struct {
+    const char *data;
+    size_t data_len;
+    const HttpUpload *file;
+    const HttpMimePart *parts;
+    size_t n_parts;
+} JsHttpBody;
 
 /* Result from js_http_fetch_exec. Caller must free body. */
 typedef struct {
@@ -64,8 +80,9 @@ int js_http_header_next(const char **p, const char *end, char *name, size_t ncap
  * over-cap body leave whatever was at save_to untouched.
  * proxy_unix: NULL, or the broker's proxy socket, which every connection
  * then goes through (NE_CODE; http.h). */
+/* body: NULL for none. */
 JsHttpResult js_http_fetch_exec(const char *url, const char *method,
-                                const char *body, const char **headers,
+                                const JsHttpBody *body, const char **headers,
                                 int timeout_secs, const char *save_to,
                                 size_t max_bytes, const char *proxy_unix);
 

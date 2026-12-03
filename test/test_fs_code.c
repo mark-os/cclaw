@@ -263,6 +263,32 @@ static void bytes_rows(const char *row, FilesEnforcer fe) {
     free(r);
 }
 
+/* A file http_request sends passes the same path check: one outside, named
+ * or through a link, is refused before any connection (the url is never
+ * dialled). body_file and file did not exist on 6322a6f. */
+static void upload_rows(const char *row, FilesEnforcer fe) {
+    char code[1024];
+    snprintf(code, sizeof(code),
+        "function m(f){try{return String(f())}catch(e){return e.message}}"
+        "var U='http://127.0.0.1:9/';"
+        "[m(()=>http_request(U,{body_file:'%s/secret.txt'})), m(()=>http_request(U,{file:{path:'out_file'}})),"
+        " m(()=>http_request(U,{file:[{path:'target.txt'},{path:'fifo'}]}))].join('|')", outside);
+    RunToolReq req = plan(EXEC_JS, "js_eval", row, fe);
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, code, NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    char *r = run_tool_req_full(&req, NULL, &status);
+    char want[512];
+    snprintf(want, sizeof(want), "http_request: body_file('%s/secret.txt'): outside what this sandbox"
+             " lets you read|http_request: file('out_file'): outside what this sandbox lets you read|"
+             "http_request: file('fifo'): not a regular file (a FIFO, socket or device)", outside);
+    int ok = r && status == 0 && strcmp(r, want) == 0;
+    if (!ok) printf("    js upload (%s): status=%d %s\n    want %s\n", row, status, r ? r : "(null)", want);
+    assert(ok);
+    free(r);
+}
+
 /* file_write and file_edit reach the file granted alone too, and file_read
  * refuses a FIFO without blocking. */
 static void file_rows(const char *row, FilesEnforcer fe) {
@@ -356,6 +382,7 @@ int main(void) {
     walk_rows("basic", FE_CODE);
     verb_rows("basic", FE_CODE);
     bytes_rows("basic", FE_CODE);
+    upload_rows("basic", FE_CODE);
     broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=

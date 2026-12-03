@@ -171,7 +171,7 @@ no `Atomics`; use the provided host bridges. `help()` inside a script lists
 them all, and `help('fs.readFile')` gives one call's options; a wrong name or
 an unknown option throws an error that names the right one.
 
-- `http_request(url[, {method, body, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes, parse}])` —
+- `http_request(url[, {method, body, body_file, form, file, headers:{Name:Value}, markdownify, timeout, save_to, max_bytes, parse}])` —
   synchronous HTTP, returns `{status, content_type, headers, body}` (and
   `truncated: true` when the body passed 2 MB and was cut). `headers` is the
   final response's, after any redirect: names lower-cased
@@ -197,6 +197,19 @@ an unknown option throws an error that names the right one.
   existing file of that name is left as it was — and a non-2xx answer returns
   the error text in `body`. A symlink is written through to the file it
   points at, as `fs.writeFile` does.
+  A request sends one of: `body` — a string, or a `Uint8Array` /
+  `ArrayBuffer` sent as its bytes (`application/octet-stream` unless you set
+  `Content-Type`); `body_file: 'path'` — the file streamed from disk with its
+  exact `Content-Length` (what S3, R2 or a REST upload wants), typed by its
+  first bytes for images and PDF, else `application/octet-stream`; or
+  `form: {field: value}` with `file: {path, field, name, mime}` (or an array
+  of them) — a `multipart/form-data` upload, where a form value is a string,
+  bytes, or `{bytes, name, mime}`, `field` defaults to `'file'` and `name` to
+  the file's own; leave `Content-Type` out (curl writes the boundary into
+  its own). Passing two of them throws. The files of one request come to at
+  most 64 MiB and never enter the script's heap. A body without a `method`
+  is a POST. `{{SECRET:NAME}}` resolves in the url, the headers, a string
+  `body` and form strings — never inside bytes or a file's contents.
   `parse: 'json'` returns `body` as the parsed value, built from the
   response's bytes: no string of the text is made, which is up to half the
   heap of `JSON.parse(r.body)`. Any status is parsed (an API's error is often
@@ -285,7 +298,8 @@ an unknown option throws an error that names the right one.
   omitPadding: true})`, `Uint8Array.fromBase64(s)`, `u8.toHex()`,
   `Uint8Array.fromHex(s)`. `btoa`/`atob` are there for Latin-1 strings
   (`btoa(user + ':' + pass)` for Basic auth); they refuse bytes and
-  characters past U+00FF, naming the call that works. There is no `Buffer`.
+  characters past U+00FF, naming the call that works. There is no `Buffer`
+  and no `FormData` (`form` and `file` on `http_request` are that).
 - `HTML.toMarkdown(str)` — convert an HTML page to markdown (scripts and
   styles dropped, headings, lists and links kept). The converter `web_fetch`
   uses; `web_fetch` itself is a shipped extension built on these globals

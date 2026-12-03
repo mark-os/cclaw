@@ -38,6 +38,7 @@
 #include "db.h"
 #include "extension_manifest.h"
 #include "host_match.h"
+#include "http.h"
 #include "log.h"
 #include "qjs_helpers.h"
 #include "secret.h"
@@ -542,21 +543,17 @@ static const char *attach_upload(CURL *c, const SendReq *r) {
         return "file is not in this channel's media spool";
     if (access(r->file_path, R_OK) != 0) return "file is gone from the media spool";
 
-    curl_mime *mime = curl_mime_init(c);
-    if (!mime) return "out of memory";
-    int bad = 0;
-    for (int i = 0; i < r->n_form; i++) {
-        curl_mimepart *p = curl_mime_addpart(mime);
-        bad |= !p || curl_mime_name(p, r->form[i * 2]) != CURLE_OK ||
-               curl_mime_data(p, r->form[i * 2 + 1], CURL_ZERO_TERMINATED) != CURLE_OK;
-    }
-    curl_mimepart *fp = curl_mime_addpart(mime);
-    bad |= !fp ||
-           curl_mime_name(fp, r->file_field ? r->file_field : "file") != CURLE_OK ||
-           curl_mime_filedata(fp, r->file_path) != CURLE_OK ||
-           (r->file_name && curl_mime_filename(fp, r->file_name) != CURLE_OK) ||
-           (r->file_mime && curl_mime_type(fp, r->file_mime) != CURLE_OK);
-    if (bad) { curl_mime_free(mime); return "cannot build the upload"; }
+    HttpMimePart *parts = calloc((size_t)r->n_form + 1, sizeof(*parts));
+    if (!parts) return "out of memory";
+    for (int i = 0; i < r->n_form; i++)
+        parts[i] = (HttpMimePart){ .name = r->form[i * 2], .data = r->form[i * 2 + 1],
+                                   .data_len = strlen(r->form[i * 2 + 1]), .fd = -1 };
+    parts[r->n_form] = (HttpMimePart){ .name = r->file_field ? r->file_field : "file",
+                                       .file_path = r->file_path, .fd = -1,
+                                       .filename = r->file_name, .mime_type = r->file_mime };
+    curl_mime *mime = http_build_mime(c, parts, (size_t)r->n_form + 1);
+    free(parts);
+    if (!mime) return "cannot build the upload";
     curl_easy_setopt(c, CURLOPT_MIMEPOST, mime);
     g_send_mime = mime;
     return NULL;

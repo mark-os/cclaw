@@ -19,11 +19,13 @@ var __console_buf = [];
 var API_SPEC = {
     http_request: {
         sig: "http_request(url, opts?) -> {status, content_type, headers, body, truncated?, error?, denied?}; with save_to {status, path, bytes}; with parse:'json' body is the parsed value",
-        opts: ["method", "headers", "body", "timeout", "markdownify", "save_to", "max_bytes", "parse"],
-        aliases: { data: "body", json: "body: JSON.stringify(obj) to send, parse:'json' to read", form: "body (a string)",
+        opts: ["method", "headers", "body", "body_file", "form", "file", "timeout", "markdownify", "save_to", "max_bytes", "parse"],
+        aliases: { data: "body", json: "body: JSON.stringify(obj) to send, parse:'json' to read",
+                   formData: "form: {field: value}, file: {path}", files: "file: {path, field?, name?, mime?} or an array of them",
+                   upload: "body_file: 'path' (or file: {path} for a form upload)", bodyFile: "body_file",
                    timeout_ms: "timeout (seconds)", params: "a query string in the url",
                    query: "a query string in the url", responseType: "save_to:'file' for binary" },
-        doc: "Synchronous HTTP. body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). headers is the final response's (after redirects): names lower-cased, a repeated header's values joined with ', ', up to 16 KiB of them. A transport failure returns status -1 and error instead of throwing. parse:'json' parses the body from its bytes, at about half the heap of JSON.parse(r.body): null when empty, and a cut or invalid body throws."
+        doc: "Synchronous HTTP. One way to send: body (a string, or a Uint8Array sent as its bytes, application/octet-stream unless you set Content-Type), body_file ('path': the file streamed with its exact Content-Length; type sniffed for images and PDF, else octet-stream), or form ({field: string | Uint8Array | {bytes, name, mime}}) with file ({path, field?, name?, mime?} or an array; field defaults to 'file', name to the file's own) as multipart/form-data — leave Content-Type out for that. Files sent come to at most 64 MiB. {{SECRET:NAME}} resolves in url, headers, a string body and form strings, never inside bytes or files. A body with no method is a POST. The response body is text (cut at 2MB with truncated:true); a binary response needs save_to:'file' (max_bytes caps it, default 64MB). timeout is seconds (default 30, max 600). headers is the final response's (after redirects): names lower-cased, a repeated header's values joined with ', ', up to 16 KiB of them. A transport failure returns status -1 and error instead of throwing. parse:'json' parses the body from its bytes, at about half the heap of JSON.parse(r.body): null when empty, and a cut or invalid body throws."
     },
     LLM: {
         sig: "LLM(prompt | {messages:[{role, content}]}, opts?) -> string; with full:true {text, model, id, status, body}",
@@ -166,7 +168,8 @@ var API_SPEC = {
 /* Names models reach for that do not exist here, and what to use instead. */
 var MISSING = {
     require: "there are no modules; fs, http_request, LLM, XML and HTML are already globals",
-    fetch: "use http_request(url, {method, headers, body}): it is synchronous and returns {status, body}",
+    fetch: "http_request(url, {method, headers, body|body_file|form|file}) is synchronous and returns {status, headers, body}",
+    FormData: "pass {form: {k: v}, file: {path, field?, name?, mime?}} to http_request(url, opts)",
     Buffer: "use new TextEncoder().encode(str), Uint8Array.fromBase64(s), Uint8Array.fromHex(s), or fs.readFile(path, {bytes:true}); fs.writeFile takes a Uint8Array",
     setTimeout: "there is no event loop: code runs top to bottom, and http_request and LLM block until done; sleep(ms) waits",
     setInterval: "there is no event loop: code runs top to bottom; loop with sleep(ms) between rounds",
@@ -326,7 +329,7 @@ g.console = guard("console");
 g.HTML = guard("HTML");
 g.XML = g.xml = guard("XML");
 
-["require", "fetch", "Buffer", "setTimeout", "setInterval"].forEach(function (n) { g[n] = stub(n); });
+["require", "fetch", "Buffer", "FormData", "setTimeout", "setInterval"].forEach(function (n) { g[n] = stub(n); });
 /* process and module keep reading as objects (process.versions is still
  * undefined for code that sniffs for Node); only the named members throw. */
 g.process = {};

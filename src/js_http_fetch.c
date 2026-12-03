@@ -16,7 +16,7 @@ int js_http_body_is_binary(const char *body, size_t len) {
 }
 
 JsHttpResult js_http_fetch_exec(const char *url, const char *method,
-                                const char *req_body, const char **headers,
+                                const JsHttpBody *body, const char **headers,
                                 int timeout_secs, const char *save_to,
                                 size_t max_bytes, const char *proxy_unix) {
     JsHttpResult r = {.status = -1, .body = NULL, .body_len = 0, .error = NULL};
@@ -28,11 +28,15 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
         return r;
     }
 
-    if (!method) method = "GET";
+    JsHttpBody none = {0};
+    if (!body) body = &none;
+    int has_body = (body->data && body->data_len) || body->file || body->n_parts;
+    /* Any body given, even an empty one, makes the default a POST. */
+    if (!method) method = body->data || body->file || body->n_parts ? "POST" : "GET";
     /* curl would turn a GET with a body into a POST; a HEAD waits for a
      * response body that never comes. Say so rather than drop the body. */
     int no_body = strcasecmp(method, "GET") == 0 || strcasecmp(method, "HEAD") == 0;
-    if (no_body && req_body && req_body[0]) {
+    if (no_body && has_body) {
         r.error = strdup("a GET or HEAD request carries no body: use POST, PUT,"
                          " PATCH or DELETE to send one");
         return r;
@@ -70,9 +74,13 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
         .url = url,
         .method = method,
         /* POST and PUT always send one (Content-Length: 0 when empty) */
-        .body = no_body ? NULL
-              : (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0)
-              ? (req_body ? req_body : "") : req_body,
+        .body = no_body || body->file || body->n_parts ? NULL
+              : body->data && body->data_len ? body->data
+              : (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) ? "" : NULL,
+        .body_len = body->data ? body->data_len : 0,   /* never 0 for bytes: "" above */
+        .upload = no_body ? NULL : body->file,
+        .mime = no_body ? NULL : body->parts,
+        .mime_n = no_body ? 0 : body->n_parts,
         .headers = headers,
         .timeout = (timeout_secs > 0 && timeout_secs <= JS_HTTP_TIMEOUT_MAX)
                    ? timeout_secs : JS_HTTP_TIMEOUT_DEFAULT,

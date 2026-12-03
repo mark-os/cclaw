@@ -6,6 +6,7 @@
  */
 
 #include "buf.h"
+#include <curl/curl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,21 +31,50 @@ typedef struct {
     Buf headers;
 } HttpResponse;
 
-/* Streaming upload read callback */
-typedef size_t (*HttpReadFn)(char *dest, size_t size, size_t nmemb, void *userdata);
+/* A request body that is an open regular file: sent with its exact size as
+ * Content-Length (never chunked), read with pread so a redirect can rewind
+ * it. The caller opened it (through the path check) and closes it. */
+typedef struct {
+    int fd;
+    int64_t size;
+} HttpUpload;
+
+/* One part of a multipart/form-data body. Its content is, by the first that
+ * is set: file_path (curl opens it: only for a path the caller has already
+ * checked and nothing else can swap, as the channel runner's own media
+ * spool), data (data_len bytes; "" for an empty part), else fd, an open
+ * regular file of file_size bytes read with pread — the open file is what is
+ * sent, so nothing can change between the path check and the read. */
+typedef struct {
+    const char *name;        /* the form field (required) */
+    const char *data;
+    size_t data_len;
+    int fd;
+    int64_t file_size;
+    const char *file_path;
+    const char *filename;    /* Content-Disposition filename, or NULL */
+    const char *mime_type;   /* the part's Content-Type, or NULL */
+} HttpMimePart;
+
+/* The parts as a curl_mime for CURLOPT_MIMEPOST on c, or NULL when one
+ * cannot be built. The caller frees it with curl_mime_free once the transfer
+ * using it is done; the fds stay the caller's. */
+curl_mime *http_build_mime(CURL *c, const HttpMimePart *parts, size_t n);
 
 /* General-purpose HTTP request options */
 typedef struct {
     const char *url;
-    const char *method;          /* GET, POST, PUT, DELETE (default: GET, or POST if body/read_cb set) */
-    const char *body;            /* Static body (mutually exclusive with read_cb) */
+    const char *method;          /* GET, POST, PUT, DELETE (default: GET, or POST with a body) */
+    const char *body;            /* Static body; one of body, upload, mime */
+    size_t body_len;             /* bytes in body (it may hold NULs); 0 = strlen */
     const char **headers;        /* NULL-terminated array, or NULL */
     long timeout;                /* Seconds, 0 = default 300 */
     int follow_redirects;        /* 1 = follow, 0 = don't */
     int max_redirects;           /* Max redirects if following (default 5) */
     size_t max_response_bytes;   /* 0 = unlimited */
-    HttpReadFn read_cb;          /* Streaming upload (chunked transfer) */
-    void *read_data;
+    const HttpUpload *upload;    /* the body is this file, streamed */
+    const HttpMimePart *mime;    /* the body is multipart/form-data of these */
+    size_t mime_n;
     const char *user_agent;      /* NULL = no User-Agent header */
     void *curl_handle;           /* If non-NULL, reuse this CURL* (caller owns lifecycle) */
     /* If non-NULL, a 2xx body streams here instead of into resp->data — it is

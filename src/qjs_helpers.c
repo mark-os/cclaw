@@ -135,3 +135,46 @@ JSValue qjs_resolve(JSContext *ctx, JSValue val) {
         return val;
     }
 }
+
+/* JSON from C bytes (NUL-terminated at len) without a JS string of the
+ * text: about half the peak heap of JSON.parse on a string, which holds the
+ * text twice over (UTF-16, then back to UTF-8) beside the tree. A syntax
+ * error names `who` (the call and its path or URL) and where the text
+ * failed; anything else (out of memory, the deadline) passes unchanged. */
+JSValue qjs_parse_json_bytes(JSContext *ctx, const char *buf, size_t len, const char *who) {
+    JSValue v = JS_ParseJSON(ctx, buf, len, "<json>");
+    if (!JS_IsException(v)) return v;
+    JSValue e = JS_GetException(ctx);
+    const char *m = JS_IsError(ctx, e) ? JS_ToCString(ctx, e) : NULL;
+    if (!m || strncmp(m, "SyntaxError: ", 13) != 0) {
+        if (m) JS_FreeCString(ctx, m);
+        return JS_Throw(ctx, e);
+    }
+    int line = 0, col = 0;
+    JSValue st = JS_GetPropertyStr(ctx, e, "stack");
+    const char *sp = JS_IsString(st) ? JS_ToCString(ctx, st) : NULL;
+    const char *at = sp ? strstr(sp, "<json>:") : NULL;
+    if (!at || sscanf(at + 7, "%d:%d", &line, &col) != 2) line = col = 0;
+    char where[48] = "";
+    if (line > 0) snprintf(where, sizeof where, " at line %d col %d", line, col);
+    JSValue ex = JS_ThrowSyntaxError(ctx, "%s: not valid JSON: %s%s", who, m + 13, where);
+    if (sp) JS_FreeCString(ctx, sp);
+    JS_FreeValue(ctx, st);
+    JS_FreeCString(ctx, m);
+    JS_FreeValue(ctx, e);
+    return ex;
+}
+
+/* opts.parse: 'json' is the only value. 1 for it, 0 when absent, -1 with a
+ * TypeError thrown. `who` names the call. */
+int qjs_opt_parse_json(JSContext *ctx, JSValueConst opts, const char *who) {
+    JSValue v = JS_GetPropertyStr(ctx, opts, "parse");
+    if (JS_IsUndefined(v)) return 0;
+    const char *s = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    int ok = s && strcmp(s, "json") == 0;
+    if (s) JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, v);
+    if (ok) return 1;
+    JS_ThrowTypeError(ctx, "%s: parse accepts only 'json'", who);
+    return -1;
+}

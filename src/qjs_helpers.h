@@ -111,6 +111,16 @@ void qjs_host_set_egress(char **rules, size_t count, int net_enforcer,
 char *qjs_eval_run(const char *code, const char *filename, const char *args_json,
                    const char *config_json, int timeout, int *is_error);
 
+/* JSON from C bytes (buf[len] must be NUL) without a JS string of the
+ * text. A syntax error names `who` (the call and its path or URL) and where
+ * the text failed; anything else (out of memory, the deadline) passes
+ * through. */
+JSValue qjs_parse_json_bytes(JSContext *ctx, const char *buf, size_t len, const char *who);
+
+/* opts.parse, whose one value is 'json': 1 for it, 0 when absent, -1 with a
+ * TypeError thrown naming `who`. */
+int qjs_opt_parse_json(JSContext *ctx, JSValueConst opts, const char *who);
+
 /* Register channel-profile host functions (cclaw.*, admin.*). */
 void qjs_register_channel_host_functions(JSContext *ctx);
 

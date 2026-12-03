@@ -8,6 +8,8 @@
  * binary: test_sandbox_code is already near make's 20 s limit. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <dirent.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -237,6 +239,53 @@ static void file_rows(const char *row, FilesEnforcer fe) {
     }
 }
 
+/* Processes still running in the workspace as their working directory: a
+ * js child the broker failed to kill would be one. */
+static int children_in_ws(void) {
+    DIR *d = opendir("/proc");
+    assert(d);
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char p[300], cwd[512];
+        snprintf(p, sizeof(p), "/proc/%s/cwd", e->d_name);
+        ssize_t k = readlink(p, cwd, sizeof(cwd) - 1);
+        if (k <= 0) continue;
+        cwd[k] = '\0';
+        n += strcmp(cwd, ws) == 0;
+    }
+    closedir(d);
+    return n;
+}
+
+/* The one way a js_eval child still outlives its in-script deadline:
+ * rendering the result runs after the deadline is disarmed (so the report
+ * and the console read cannot be cut off), and a toJSON that never returns
+ * is then stopped only by the broker's own timer. Its kill must come back
+ * as the timeout and leave no child behind. Since FIFO reads were refused
+ * (ab5452d) nothing else in the tree reaches this path. */
+static void broker_kill_row(void) {
+    RunToolReq req = plan(EXEC_JS, "js_eval", "basic", FE_CODE);
+    req.timeout = 2;   /* in-script deadline at 1 s, broker kill at 2 s */
+    ToolWireArg a = { "code", TOOL_ARG_TEXT, "({toJSON: function () { for (;;) {} }})", NULL, 0 };
+    req.params = &a;
+    req.param_count = 1;
+    int status = -1;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char *r = run_tool_req_full(&req, NULL, &status);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    int left = children_in_ws();
+    int ok = r && status == 1 && strstr(r, "tool timed out (2s") && took >= 1.9 && took < 6 &&
+             left == 0;
+    if (!ok) printf("    broker kill: status=%d took=%.1fs left=%d %s\n", status, took, left,
+                    r ? r : "(null)");
+    assert(ok);
+    free(r);
+}
+
 int main(void) {
     TEST_INIT();
     unsigned host = sandbox_caps(NULL, 0);
@@ -248,6 +297,7 @@ int main(void) {
     file_rows("basic", FE_CODE);
     walk_rows("basic", FE_CODE);
     edit_rows("basic", FE_CODE);
+    broker_kill_row();
 
     if ((host & (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) !=
         (SANDBOX_CAP_LANDLOCK | SANDBOX_CAP_SECCOMP)) {

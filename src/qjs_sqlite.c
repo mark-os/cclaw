@@ -296,6 +296,8 @@ typedef struct SqlDb {
     JSContext *ctx;        /* the eval calling it, for the deadline */
     JSRuntime *rt;
     struct SqlDb *next;    /* the open list */
+    int busy;              /* a query or exec is running: script code it
+                            * calls (a getter, a Proxy) may not use the handle */
     int timed_out;         /* the progress handler stopped a statement */
     char denied[192];      /* what the authorizer refused last */
 } SqlDb;
@@ -685,6 +687,7 @@ static JSValue js_sqlite(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     int ro = 0;
     if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
         JSValue v = JS_IsObject(argv[1]) ? JS_GetPropertyStr(ctx, argv[1], "readonly") : JS_NULL;
+        if (JS_IsException(v)) return JS_EXCEPTION;
         if (!JS_IsUndefined(v) && !JS_IsBool(v)) {
             JS_FreeValue(ctx, v);
             return JS_ThrowTypeError(ctx, "sqlite(path, {readonly}?): the options are"
@@ -747,6 +750,16 @@ static JSValue js_sqlite(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 
 /* ── Statements ────────────────────────────────────────────────────────── */
 
+/* A query or exec runs script code while it holds a statement: getters and
+ * Proxies in params and options. That code may not close the handle or run
+ * another statement on it (one in the middle of binding would run on a
+ * closed handle, and its errors would overwrite the outer call's). */
+static void throw_busy(JSContext *ctx, const char *who) {
+    JS_ThrowTypeError(ctx, "%s: called from inside another call on this database (a getter or"
+                      " Proxy in its params or options) — read the values first, then call",
+                      who);
+}
+
 static SqlDb *db_this(JSContext *ctx, JSValueConst this_val, const char *who) {
     SqlDb *d = JS_GetOpaque(this_val, g_class);
     if (!d) {
@@ -756,6 +769,10 @@ static SqlDb *db_this(JSContext *ctx, JSValueConst this_val, const char *who) {
     }
     if (!d->db) {
         JS_ThrowTypeError(ctx, "sqlite: database is closed");
+        return NULL;
+    }
+    if (d->busy) {
+        throw_busy(ctx, who);
         return NULL;
     }
     d->ctx = ctx;
@@ -881,9 +898,10 @@ static int bind_all(JSContext *ctx, sqlite3_stmt *st, JSValueConst params, const
     }
     if (JS_IsArray(ctx, params) > 0) {
         int64_t len = 0;
-        JSValue l = JS_GetPropertyStr(ctx, params, "length");
-        JS_ToInt64(ctx, &len, l);
+        JSValue l = JS_GetPropertyStr(ctx, params, "length");   /* a Proxy's may throw */
+        int bad = JS_IsException(l) || JS_ToInt64(ctx, &len, l) < 0;
         JS_FreeValue(ctx, l);
+        if (bad) return -1;
         if (len != n) {
             JS_ThrowRangeError(ctx, "%s: the SQL has %d parameter%s and %lld were passed", who, n,
                                n == 1 ? "" : "s", (long long)len);
@@ -966,6 +984,7 @@ static JSValue column(JSContext *ctx, sqlite3_stmt *st, int i, size_t *bytes) {
 static int opt_limit(JSContext *ctx, JSValueConst opts) {
     if (!JS_IsObject(opts)) return SQL_ROWS_DEFAULT;
     JSValue v = JS_GetPropertyStr(ctx, opts, "limit");
+    if (JS_IsException(v)) return -1;   /* a getter threw: its error stands */
     double d = SQL_ROWS_DEFAULT;
     int ok = JS_IsUndefined(v) ||
              (JS_IsNumber(v) && JS_ToFloat64(ctx, &d, v) == 0 && d >= 1 && d <= SQL_ROWS_MAX &&
@@ -1047,10 +1066,8 @@ static const char *sql_text(JSContext *ctx, int argc, JSValueConst *argv, const 
     return s;
 }
 
-static JSValue js_query(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+static JSValue query_run(JSContext *ctx, SqlDb *d, int argc, JSValueConst *argv) {
     const char *who = "db.query";
-    SqlDb *d = db_this(ctx, this_val, who);
-    if (!d) return JS_EXCEPTION;
     int limit = opt_limit(ctx, argc > 2 ? argv[2] : JS_UNDEFINED);
     if (limit < 0) return JS_EXCEPTION;
     size_t len = 0;
@@ -1083,10 +1100,8 @@ static JSValue int64_value(JSContext *ctx, sqlite3_int64 v) {
 /* Without params: every statement in the text, in order (one that fails
  * stops the rest; those before it stay done, as with sqlite3_exec). With
  * params: exactly one. Rows a statement returns are stepped past. */
-static JSValue js_exec(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+static JSValue exec_run(JSContext *ctx, SqlDb *d, int argc, JSValueConst *argv) {
     const char *who = "db.exec";
-    SqlDb *d = db_this(ctx, this_val, who);
-    if (!d) return JS_EXCEPTION;
     size_t len = 0;
     const char *sql = sql_text(ctx, argc, argv, "db.exec(sql, params?)", &len);
     if (!sql) return JS_EXCEPTION;
@@ -1126,10 +1141,33 @@ static JSValue js_exec(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     return r;
 }
 
+/* The handle is busy for the whole call, whichever way it returns. */
+static JSValue js_query(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    SqlDb *d = db_this(ctx, this_val, "db.query");
+    if (!d) return JS_EXCEPTION;
+    d->busy++;
+    JSValue r = query_run(ctx, d, argc, argv);
+    d->busy--;
+    return r;
+}
+
+static JSValue js_exec(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    SqlDb *d = db_this(ctx, this_val, "db.exec");
+    if (!d) return JS_EXCEPTION;
+    d->busy++;
+    JSValue r = exec_run(ctx, d, argc, argv);
+    d->busy--;
+    return r;
+}
+
 static JSValue js_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)argc; (void)argv;
     SqlDb *d = JS_GetOpaque(this_val, g_class);
     if (!d) return JS_ThrowTypeError(ctx, "db.close: call it on a database");
+    if (d->busy) {
+        throw_busy(ctx, "db.close");
+        return JS_EXCEPTION;
+    }
     db_close(d);
     return JS_UNDEFINED;
 }

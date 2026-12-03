@@ -18,6 +18,11 @@ It exists only in the eval host. The channel runner does not have it.
 | `db.transaction(fn)` | What `fn(db)` returns. It runs between `BEGIN IMMEDIATE` and `COMMIT`; if `fn` throws, it rolls back and rethrows. This is prelude JS. |
 | `db.close()` | Closes the handle; calling it again is harmless. A handle left open is closed when the call ends. |
 
+Script code that runs inside a `query` or `exec` (a getter or `Proxy` in
+`params` or the options) may not use that handle: `close`, `query` and
+`exec` on it throw a `TypeError` that says so, and an error the getter
+itself throws is the one the call throws. Another handle may be used.
+
 **Parameters.** `params` is an array for `?` placeholders or an object for
 `:name` placeholders, and the count must match exactly.
 

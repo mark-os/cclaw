@@ -124,6 +124,31 @@ static void test_statements(void) {
     rows(t, sizeof(t) / sizeof(t[0]), "statements");
 }
 
+/* Script code that runs inside a call — a getter or Proxy in params or
+ * options — may not close the handle or run a statement on it, and its own
+ * error is the one thrown. On 55c927d the exec row crashed the process
+ * (a NULL handle), the query row returned rows from the closed handle, and
+ * the Proxy's error was left pending under a successful result (F1, V2,
+ * V9). */
+static void test_reentry(void) {
+    static const Row t[] = {
+        { M "d.exec('create table t(a)'); var p = []; Object.defineProperty(p, 0, {get() { d.close(); return 1; }});"
+            "[m(() => d.exec('insert into t values (?)', p)), m(() => d.query('select a from t', [], {get limit() { d.close(); return 5; }})),"
+            " m(() => d.query('select ? a', p)), d.query('select count(*) n from t')[0].n].join('|')",
+          "TypeError: db.close: called from inside another call on this database (a getter or Proxy in its params or options) — read the values first, then call|"
+          "TypeError: db.close: called from inside another call on this database (a getter or Proxy in its params or options) — read the values first, then call|"
+          "TypeError: db.close: called from inside another call on this database (a getter or Proxy in its params or options) — read the values first, then call|0", 0, 0 },
+        { M "d.exec('create table t(a)'); var q = {get a() { d.exec('insert into t values (9)'); return 1; }};"
+            "[m(() => d.query('select :a v', q)), d.query('select count(*) n from t')[0].n].join('|')",
+          "TypeError: db.exec: called from inside another call on this database", 1, 0 },
+        { M "var p = new Proxy([], {get(t, k) { if (k === 'length') throw new Error('boom'); return t[k]; }});"
+            "[m(() => d.query('select 1 a', p)), m(() => d.query('select 1 a', [], {get limit() { throw new Error('lim'); }})),"
+            " m(() => sqlite(':memory:', {get readonly() { throw new Error('ro'); }})), d.query('select 2 b')[0].b].join('|')",
+          "Error: boom|Error: lim|Error: ro|2", 0, 0 },
+    };
+    rows(t, sizeof(t) / sizeof(t[0]), "reentry");
+}
+
 /* The caps: rows, bytes, open handles, statement length. Each names what
  * to do instead. */
 static void test_caps(void) {
@@ -379,6 +404,7 @@ int main(void) {
     setenv("TMPDIR", "/dev/null/no", 1);   /* a temp file here must not be needed */
     RUN(test_values);
     RUN(test_statements);
+    RUN(test_reentry);
     RUN(test_caps);
     RUN(test_authorizer);
     RUN(test_deadline);

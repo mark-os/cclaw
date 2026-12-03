@@ -50,6 +50,15 @@ static void *echo_server(void *arg) {
             }
             if (end && (size_t)(end + 4 - req) + (size_t)(cl > 0 ? cl : 0) <= len) break;
         }
+        if (strncasecmp(req, "HEAD ", 5) == 0) {
+            /* What a HEAD answer is: the length the body would have, and no
+             * body. The connection stays open, as keep-alive leaves it. */
+            const char *h = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n";
+            if (write(c, h, strlen(h)) < 0) { /* gone */ }
+            while (read(c, req, sizeof(req)) > 0) {}
+            close(c);
+            continue;
+        }
         char cls[24] = "-";
         if (cl >= 0) snprintf(cls, sizeof(cls), "%ld", cl);
         int bn = snprintf(out, sizeof(out), "%.*s|%s|%s", (int)strcspn(req, " "), req,
@@ -65,7 +74,9 @@ static void *echo_server(void *arg) {
 
 /* A body goes out with any method that takes one: PATCH and DELETE dropped
  * it silently before. POST/PUT with none still send Content-Length: 0; a
- * GET or HEAD with one is refused before anything is sent. */
+ * GET or HEAD with one is refused before anything is sent. A HEAD returns at
+ * its headers: sent as a custom request it waited for the Content-Length
+ * bytes a HEAD answer never carries, until the call's timeout. */
 static void test_method_body(void) {
     static const struct { const char *method, *body, *want; } t[] = {
         { "PATCH",  "p=1", "PATCH|3|p=1" },
@@ -77,6 +88,8 @@ static void test_method_body(void) {
         { "GET",    "",    "GET|-|" },
         { "GET",    "x",   NULL },
         { "head",   "x",   NULL },
+        { "HEAD",   NULL,  "" },
+        { "head",   NULL,  "" },
     };
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = { .sin_family = AF_INET,
@@ -86,20 +99,31 @@ static void test_method_body(void) {
     assert(lfd >= 0 && bind(lfd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
            listen(lfd, 4) == 0 && getsockname(lfd, (struct sockaddr *)&a, &al) == 0);
     setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    echo_conns = 7;
+    echo_conns = 9;
     pthread_t th;
     pthread_create(&th, NULL, echo_server, &lfd);
     char url[64];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/x", ntohs(a.sin_port));
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         JsHttpResult r = js_http_fetch_exec(url, t[i].method, t[i].body, NULL, 5, NULL, 0, NULL);
-        int ok = t[i].want ? r.status == 200 && r.body && strcmp(r.body, t[i].want) == 0
+        int ok = t[i].want ? r.status == 200 && strcmp(r.body ? r.body : "", t[i].want) == 0
                            : r.status == -1 && r.error && strstr(r.error, "no body");
         if (!ok) printf("    row %zu (%s): status=%d body=%s error=%s\n", i, t[i].method,
                         r.status, r.body ? r.body : "-", r.error ? r.error : "-");
         assert(ok);
         js_http_result_free(&r);
     }
+    /* Nor may a HEAD's empty 2xx replace a saved file with nothing. */
+    char keep[] = "/tmp/test_js_http_head_XXXXXX";
+    int kfd = mkstemp(keep);
+    assert(kfd >= 0 && write(kfd, "old", 3) == 3);
+    close(kfd);
+    JsHttpResult r = js_http_fetch_exec(url, "HEAD", NULL, NULL, 5, keep, 0, NULL);
+    struct stat st;
+    assert(r.status == -1 && r.error && strstr(r.error, "save_to"));
+    assert(stat(keep, &st) == 0 && st.st_size == 3);
+    js_http_result_free(&r);
+    unlink(keep);
     pthread_join(th, NULL);
     close(lfd);
 }

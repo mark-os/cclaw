@@ -136,6 +136,12 @@ JsHttpResult js_http_fetch_exec(const char *url, const char *method,
                          " PATCH or DELETE to send one");
         return r;
     }
+    /* A HEAD answer is a 2xx with no body, which would replace the file
+     * with an empty one. */
+    if (save_to && strcasecmp(method, "HEAD") == 0) {
+        r.error = strdup("save_to: a HEAD response has no body to save");
+        return r;
+    }
 
     /* The body goes to a temporary and replaces the file only when complete,
      * so a failed refresh leaves the old copy as it was. */

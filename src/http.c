@@ -6,6 +6,7 @@
 #include <curl/curl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -231,6 +232,10 @@ int http_do(const HttpRequestOpts *opts, HttpResponse *resp) {
 
     if (strcmp(method, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    } else if (strcasecmp(method, "HEAD") == 0) {
+        /* As a custom request curl reads the Content-Length bytes a HEAD
+         * answer never carries, and the call ends at its timeout. */
+        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
     } else if (strcmp(method, "GET") != 0) {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
     }

@@ -173,7 +173,7 @@ no `Atomics`; use the provided host bridges:
   (`body` is always a string) — when your host grants do not cover the URL,
   `error` names the grant to request and `denied` is `true`. A request `body`
   goes out with any method but GET and HEAD, which return an `error` instead
-  of sending one. A `User-Agent` header replaces the default `cclaw/1.0`. `markdownify: true` converts an HTML
+  of sending one (so does a HEAD with `save_to`: there is no body to save). A `User-Agent` header replaces the default `cclaw/1.0`. `markdownify: true` converts an HTML
   body to markdown for readability — it is a rendering aid, not a security
   boundary (network results are wrapped as untrusted content when sent to the
   model regardless).

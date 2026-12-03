@@ -101,7 +101,8 @@ void cclaw_sqlite3_shell_init(void) {
  * upstream shell lacks (design settled 2026-07-21, ruled 2026-08-29):
  *   - read-only by default; `--write` (ours, stripped) opts into writes.
  *   - invoked as root against another user's DB, drop to the DB owner first,
- *     so we never plant root-owned -wal/-shm that lock the daemon out. */
+ *     so we never plant root-owned -wal/-shm that lock the daemon out.
+ * It has no .load: the binary is built without extension loading (Makefile). */
 static int sqlite3_verb_main(int argc, char **argv) {
     int write_mode = 0;
     char **out = malloc((size_t)(argc + 2) * sizeof(char *));

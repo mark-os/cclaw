@@ -138,8 +138,16 @@ $(BUILDDIR)/%.o: src/%.c $(BUILDDIR)/templates.h | $(BUILDDIR)/
 
 $(BUILDDIR)/sandbox_linux.o: $(BUILDDIR)/net_shim_blob.h
 
-$(BUILDDIR)/sqlite3.o: vendor/sqlite3/sqlite3.c | $(BUILDDIR)/
-	$(CC) -std=c11 -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -c -o $@ $<
+# No extension loading anywhere in the binary: a js_eval script opens
+# databases with sqlite() (src/qjs_sqlite.c), and a library SQLite can dlopen
+# is one more way out of the sandbox to keep shut. The flag must be on both
+# objects: the shell calls sqlite3_load_extension unless it is told the
+# library has none. Cost: `cclaw sqlite3` has no .load. Both depend on the
+# Makefile, so a build/ from before a flag change is not kept.
+SQLITE_FLAGS := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_OMIT_LOAD_EXTENSION
+
+$(BUILDDIR)/sqlite3.o: vendor/sqlite3/sqlite3.c Makefile | $(BUILDDIR)/
+	$(CC) -std=c11 -O2 $(SQLITE_FLAGS) -c -o $@ $<
 
 # The upstream CLI shell, renamed so it can sit next to our own main().
 # SQLITE_OMIT_READLINE keeps it dependency-free (no libreadline/libedit on a
@@ -147,11 +155,11 @@ $(BUILDDIR)/sqlite3.o: vendor/sqlite3/sqlite3.c | $(BUILDDIR)/
 # `cclaw sqlite3` verb is for. SQLITE_SHELL_INIT_PROC is upstream's hook for
 # embedding: our init (src/main.c) registers cclaw_actor() on every connection
 # the shell opens, at the one moment that does not trip its configure checks.
-$(BUILDDIR)/sqlite3_shell.o: vendor/sqlite3/shell.c | $(BUILDDIR)/
+$(BUILDDIR)/sqlite3_shell.o: vendor/sqlite3/shell.c Makefile | $(BUILDDIR)/
 # gnu11 + _GNU_SOURCE are load-bearing, not cosmetic: under strict -std=c11 the
 # POSIX prototypes (strdup, realpath, readlink) stay hidden, so the shell's
 # calls become implicit int and silently truncate returned pointers on 64-bit.
-	$(CC) -std=gnu11 -D_GNU_SOURCE -O2 -Ivendor/sqlite3 -Dmain=sqlite3_shell_main \
+	$(CC) -std=gnu11 -D_GNU_SOURCE -O2 -Ivendor/sqlite3 -Dmain=sqlite3_shell_main -DSQLITE_OMIT_LOAD_EXTENSION \
 	      -DSQLITE_SHELL_INIT_PROC=cclaw_sqlite3_shell_init \
 	      -DSQLITE_OMIT_READLINE -DSQLITE_SHELL_IS_UTF8 \
 	      -Wno-unused-parameter -Wno-sign-compare -c -o $@ $<

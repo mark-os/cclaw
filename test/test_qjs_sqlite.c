@@ -9,6 +9,7 @@
 #include "test_util.h"
 #include "qjs_helpers.h"
 #include <assert.h>
+#include <errno.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -282,6 +283,43 @@ static void test_hostile(void) {
     rows(t, sizeof(t) / sizeof(t[0]), "hostile");
 }
 
+/* readfile(path) in SQL: the shell's semantics (a BLOB, NULL for a
+ * missing file, TOOBIG past the length limit), an error for what the read
+ * refuses (a directory, a FIFO — without blocking), and json_each over a
+ * file of more than a MiB, which is what it is for. A view in a file
+ * cannot call it. readfile() did not exist on 23a9fb1. */
+static void test_readfile(void) {
+    FILE *f = fopen("big.json", "w");
+    assert(f);
+    fputs("[", f);
+    for (int i = 0; i < 150000; i++) fprintf(f, "%s{\"n\":%d}", i ? "," : "", i);
+    fputs("]", f);
+    fclose(f);
+    put_bytes("empty.txt", "", 0);
+    f = fopen("huge.bin", "w");
+    assert(f && ftruncate(fileno(f), 3 << 20) == 0);
+    fclose(f);
+    assert(mkdir("adir", 0755) == 0 || errno == EEXIST);
+    unlink("rf.fifo");
+    assert(mkfifo("rf.fifo", 0600) == 0);
+    make_db("rfview.db", "create view v as select readfile('big.json') b;"
+                         " create table t(x); create table log(b); create trigger tr after insert on t"
+                         " begin insert into log values (readfile('big.json')); end;");
+    static const Row t[] = {
+        { M "JSON.stringify(d.query(\"select count(*) n, sum(value ->> '$.n') s, typeof(readfile('big.json')) t from json_each(readfile('big.json'))\"))",
+          "[{\"n\":150000,\"s\":11249925000,\"t\":\"blob\"}]", 0, 0 },
+        { M "var r = d.query(\"select readfile('nope.txt') a, readfile(null) b, readfile('empty.txt') c, typeof(readfile('empty.txt')) t\")[0];"
+            "[r.a, r.b, r.c instanceof Uint8Array, r.c.length, r.t].join()", ",,true,0,blob", 0, 0 },
+        { M "[\"adir\", \"rf.fifo\", \"huge.bin\"].map(p => m(() => d.query('select readfile(?) x', [p]))).join('|')",
+          "Error: db.query: readfile('adir'): Is a directory|"
+          "Error: db.query: readfile('rf.fifo'): not a regular file (a FIFO, socket or device)|"
+          "Error: db.query: string or blob too big (one value holds at most 2 MiB here)", 0, 0 },
+        { M "var x = sqlite('rfview.db'); [m(() => x.query('select length(b) n from v')), m(() => x.exec('insert into t values (1)'))].join('|')",
+          "Error: db.query: unsafe use of readfile()|Error: db.exec: unsafe use of readfile()", 0, 0 },
+    };
+    rows(t, sizeof(t) / sizeof(t[0]), "readfile");
+}
+
 /* The names other libraries use point at the ones here, and options are
  * checked against the API table. */
 static void test_teaching(void) {
@@ -341,6 +379,7 @@ int main(void) {
     RUN(test_authorizer);
     RUN(test_deadline);
     RUN(test_hostile);
+    RUN(test_readfile);
     RUN(test_teaching);
     RUN(test_persistence);
     assert(chdir("/") == 0);

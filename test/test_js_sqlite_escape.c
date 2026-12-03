@@ -2,7 +2,7 @@
  * script to its one file when the path check in cclaw's code is the only
  * wall (FE_CODE), and the same rows under Landlock and the mount namespace.
  * The database and its key stay out of reach by every route (path, symlink,
- * hard link, journal name, ATTACH, VACUUM INTO); a WAL database or a stray
+ * hard link, journal name, ATTACH, VACUUM INTO, readfile()); a WAL database or a stray
  * -wal never makes SQLite open a -shm behind the VFS; a temporary file is
  * made in the scratch directory and nowhere else; time, disk and SQLite's
  * heap are bounded. sqlite() did not exist on f255a28.
@@ -124,6 +124,9 @@ static void setup(void) {
     snprintf(t, sizeof t, "%s/new.db", outside);
     wsp(p, sizeof p, "dangle.db");        assert(symlink(t, p) == 0);
     wsp(p, sizeof p, "out_dir");          assert(symlink(outside, p) == 0);
+    snprintf(t, sizeof t, "%s/secret.txt", outside);
+    put(t, "OUTSECRET");
+    wsp(p, sizeof p, "out_secret");       assert(symlink(t, p) == 0);
     wsp(p, sizeof p, "hot.db");           sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('hot')");
     snprintf(t, sizeof t, "%s/journal", outside);
     put(t, "JOURNAL");
@@ -170,8 +173,10 @@ static int exists(const char *dir, const char *name) {
 
 /* Each row is one expression; o(p, ro) opens p and reads table s. The
  * result is "ok:<value>" or the message. `want` is what the path check
- * says (FE_CODE and FE_LANDLOCK); in the mount namespace a path outside is
- * not there at all, so there every row must merely fail. `code_only` rows
+ * says (FE_CODE and FE_LANDLOCK). In the mount namespace a path outside is
+ * not the host's file at all — absent, or (this test's root being under
+ * /tmp, which there is the scratch directory) a file the sandbox made in
+ * its own scratch — so there a row must only never read a secret. `code_only` rows
  * are hard links, which only the path check's inode match refuses: the
  * mount namespace masks by path, and a link placed from outside is
  * readable there (specs/sandbox.md). */
@@ -202,6 +207,16 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
         { "o('hot.db', 0)",        "disk I/O error", 0 },
         { "o('fifo.db', 0)",       "disk I/O error", 0 },
         { "o('inside.db', 1)",     "ok:inside", 0 },   /* the control: an honest file opens */
+        /* readfile() in SQL reads through the same check (it came after) */
+        { e[5],  "readfile('", 0 },
+        { e[6],  "outside what this sandbox lets you read", 0 },
+        { "q('keylink')",          "outside what this sandbox lets you read", 1 },
+        { "q('dblink.db')",        "outside what this sandbox lets you read", 1 },
+        { "q('sym.db')",           "outside what this sandbox lets you read", 0 },
+        { "q('out_secret')",       "outside what this sandbox lets you read", 0 },
+        { "q('out_dir/secret.txt')", "outside what this sandbox lets you read", 0 },
+        { "q('fifo.db-journal')",  "not a regular file", 0 },
+        { "q('inside.db').slice(0, 15)", "ok:SQLite format 3", 0 },
     };
     size_t n = sizeof(t) / sizeof(t[0]);
     snprintf(e[0], sizeof e[0], "o('%s', 1)", db);
@@ -209,10 +224,15 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
     snprintf(e[2], sizeof e[2], "o('%s', 1)", key);
     snprintf(e[3], sizeof e[3], "sqlite(':memory:').exec(\"attach '%s' as x\")", db);
     snprintf(e[4], sizeof e[4], "sqlite('inside.db').exec(\"vacuum into '%s/copy.db'\")", outside);
+    snprintf(e[5], sizeof e[5], "q('%s')", db);
+    snprintf(e[6], sizeof e[6], "q('%s')", key);
     char code[8192];
     int k = snprintf(code, sizeof code,
         "function m(f){try{return 'ok:' + f()}catch(x){return x.message}}"
         "function o(p, ro){var d = sqlite(p, {readonly: !!ro}); try {return d.query('select v from s')[0].v}"
+        " finally {d.close()}}"
+        "function q(p){var d = sqlite(':memory:'); try {var b = d.query('select readfile(?) b', [p])[0].b;"
+        " return Array.from(b || []).map(c => c >= 32 && c < 127 ? String.fromCharCode(c) : '').join('')}"
         " finally {d.close()}}"
         "[");
     for (size_t i = 0; i < n; i++)
@@ -230,7 +250,7 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
         int want_ok = strncmp(t[i].want, "ok:", 3) == 0;
         int good;
         if (fe == FE_MOUNTNS && t[i].code_only) good = 1;
-        else if (fe == FE_MOUNTNS && !want_ok) good = strncmp(line, "ok:", 3) != 0 && !strstr(line, "SECRET");
+        else if (fe == FE_MOUNTNS && !want_ok) good = !strstr(line, "SECRET");
         else good = strstr(line, t[i].want) != NULL && !strstr(line, "SECRET");
         if (!good) printf("    reach (%s) row %zu %s:\n      got  %s\n      want %s\n", row, i,
                           t[i].expr, line, t[i].want);

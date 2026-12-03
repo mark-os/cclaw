@@ -429,6 +429,64 @@ static int cap_pages(sqlite3 *db, const char *schema) {
     return pragma_int(db, sql) > 0;
 }
 
+/* readfile(path), named after the sqlite3 shell's function and returning
+ * what it returns — the file's bytes as a BLOB, NULL for a file that does
+ * not exist, SQLITE_TOOBIG past the length limit — through the same read
+ * as fs.readFile: the path check, regular files only (a FIFO is refused
+ * without blocking). A refusal is an error rather than the shell's NULL, so
+ * a script is told why. The deadline is checked between chunks. It is
+ * DIRECTONLY: a view or trigger in a file the script opened cannot call it.
+ * There is no writefile. */
+#define READFILE_CHUNK (256 * 1024)
+
+static void sql_readfile(sqlite3_context *c, int argc, sqlite3_value **argv) {
+    (void)argc;
+    SqlDb *d = sqlite3_user_data(c);
+    const char *path = (const char *)sqlite3_value_text(argv[0]);
+    if (!path) return;   /* NULL in, NULL out */
+    struct stat st;
+    int fd = fs_open_read(path, &st);
+    if (fd == -ENOENT) return;
+    if (fd < 0) {
+        char msg[320];
+        snprintf(msg, sizeof msg, "readfile('%.200s'): %s", path, fs_strerror(fd, 0));
+        sqlite3_result_error(c, msg, -1);
+        return;
+    }
+    sqlite3_int64 cap = sqlite3_limit(sqlite3_context_db_handle(c), SQLITE_LIMIT_LENGTH, -1);
+    if ((sqlite3_int64)st.st_size > cap) {
+        close(fd);
+        sqlite3_result_error_toobig(c);
+        return;
+    }
+    size_t want = (size_t)st.st_size, got = 0;
+    char *buf = sqlite3_malloc64(want ? want : 1);
+    if (!buf) { close(fd); sqlite3_result_error_nomem(c); return; }
+    while (got < want) {
+        if (d->ctx && qjs_past_deadline(d->ctx)) {
+            d->timed_out = 1;
+            close(fd);
+            sqlite3_free(buf);
+            sqlite3_result_error_code(c, SQLITE_INTERRUPT);
+            return;
+        }
+        size_t n = want - got < READFILE_CHUNK ? want - got : READFILE_CHUNK;
+        ssize_t r = fs_read_upto(fd, buf + got, n);
+        if (r < 0) {
+            char msg[320];
+            snprintf(msg, sizeof msg, "readfile('%.200s'): %s", path, strerror((int)-r));
+            close(fd);
+            sqlite3_free(buf);
+            sqlite3_result_error(c, msg, -1);
+            return;
+        }
+        got += (size_t)r;
+        if ((size_t)r < n) break;   /* the file shrank: what is there */
+    }
+    close(fd);
+    sqlite3_result_blob64(c, buf, got, sqlite3_free);
+}
+
 /* The handle's settings, all before the authorizer goes on (which would
  * refuse half of them). 0, or the SQLite code of what failed. */
 static int configure(SqlDb *d, int mem, int ro) {
@@ -448,6 +506,9 @@ static int configure(SqlDb *d, int mem, int ro) {
         if (sqlite3_db_config(db, cfg[i].op, cfg[i].val, &got) != SQLITE_OK || got != cfg[i].val)
             return SQLITE_ERROR;
     }
+    if (sqlite3_create_function_v2(db, "readfile", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, d,
+                                   sql_readfile, NULL, NULL, NULL) != SQLITE_OK)
+        return SQLITE_ERROR;
     sqlite3_busy_handler(db, sb_busy, d);
     sqlite3_progress_handler(db, SQL_PROGRESS_OPS, sb_progress, d);
     /* No mmap of a file another program may truncate under us (SIGBUS). */

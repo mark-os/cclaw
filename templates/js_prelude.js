@@ -48,7 +48,7 @@ var API_SPEC = {
         opts: ["readonly"],
         aliases: { readOnly: "readonly", mode: "readonly: true", create: "nothing: a missing file is created unless readonly",
                    memory: "sqlite(':memory:')", timeout: "nothing: a locked database is waited on for up to 5 s" },
-        doc: "Open a SQLite database file (created when missing, unless readonly) in the workspace or a path you may write, or ':memory:' for one that lasts this call. Rows stay in the file, so the data may be far bigger than the heap (a file grows to at most 64 MiB); only what a query returns enters the script. FTS5 and JSON functions are built in. At most 4 open at once; each is closed when the call ends. The sandbox keeps a handle to its one file: no ATTACH, VACUUM, WAL mode, extensions or PRAGMAs that move files (a WAL database or a symbolic link is refused)."
+        doc: "Open a SQLite database file (created when missing, unless readonly) in the workspace or a path you may write, or ':memory:' for one that lasts this call. Rows stay in the file, so the data may be far bigger than the heap (a file grows to at most 64 MiB); only what a query returns enters the script. FTS5 and JSON functions are built in, and readfile(path) in SQL reads a file as a BLOB (NULL if missing; at most 2 MiB): SELECT value FROM json_each(readfile('data.json')). At most 4 open at once; each is closed when the call ends. The sandbox keeps a handle to its one file: no ATTACH, VACUUM, WAL mode, extensions or PRAGMAs that move files (a WAL database or a symbolic link is refused)."
     },
     "db.query": {
         sig: "db.query(sql, params?, {limit}?) -> [{column: value, ...}, ...]",

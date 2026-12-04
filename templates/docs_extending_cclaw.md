@@ -390,8 +390,9 @@ an unknown option throws an error that names the right one.
   Params are an array for `?` or an object for `:name`. FTS5 and the JSON
   functions are there, and `readfile(path)` in SQL reads a file:
   `SELECT value FROM json_each(readfile('data.json'))`. A database is kept to
-  its one file: no ATTACH, VACUUM, WAL mode or extensions, and a file grows
-  to at most 64 MiB. Use it for state an extension keeps between calls, or
+  its one file: no ATTACH, VACUUM or extensions, and a file grows to at most
+  64 MiB. Opening a database in WAL mode converts it to rollback mode on disk
+  (its `-wal` is removed, its rows kept). Use it for state an extension keeps between calls, or
   for data too big for the heap.
 
 Keep handlers small and side-effect free where possible — network egress

@@ -290,6 +290,56 @@ static void test_open_deadline(void) {
     free(r);
 }
 
+/* The deadline inside a WAL conversion: SQLite reads the -wal (recovery,
+ * then the checkpoint) inside one VM step, where the progress handler never
+ * runs; the VFS's reads check the time instead. The unix VFS under the
+ * sandbox VFS is wrapped here so a -wal read takes 5 ms: the -wal's ~400
+ * frames take seconds, and the 1 s deadline lands inside the conversion
+ * (test_busy's held lock uses up the call's time first).
+ * It stops there, as the call's timeout, leaving the -wal and the WAL
+ * header (NO_CKPT_ON_CLOSE: the close does not checkpoint either). Without
+ * the check in sb_read the conversion runs to its end, seconds late, and
+ * deletes the -wal; with the check but without NO_CKPT_ON_CLOSE the close
+ * checkpoints at full length, also late. */
+static sqlite3_vfs g_slow, *g_real;
+static sqlite3_io_methods g_slow_io;
+static const sqlite3_io_methods *g_real_io;
+static int g_slow_on;
+
+static int slow_read(sqlite3_file *f, void *b, int n, sqlite3_int64 off) {
+    struct timespec ts = { 0, 5 * 1000000L };
+    nanosleep(&ts, NULL);
+    return g_real_io->xRead(f, b, n, off);
+}
+
+static int slow_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int flags, int *out) {
+    (void)v;
+    int rc = g_real->xOpen(g_real, name, f, flags, out);
+    if (rc == SQLITE_OK && g_slow_on && (flags & SQLITE_OPEN_WAL) && f->pMethods) {
+        g_real_io = f->pMethods;
+        g_slow_io = *f->pMethods;
+        g_slow_io.xRead = slow_read;
+        f->pMethods = &g_slow_io;
+    }
+    return rc;
+}
+
+/* A database in WAL mode with the rows of `in_wal` only in its -wal: the
+ * writer closes without checkpointing, and its -shm is removed. */
+static void make_wal_db(const char *path, const char *before, const char *in_wal) {
+    char p[300];
+    sqlite3 *db;
+    assert(sqlite3_open(path, &db) == SQLITE_OK);
+    assert(sqlite3_exec(db, "pragma synchronous = off", NULL, NULL, NULL) == SQLITE_OK);   /* fast fixtures */
+    assert(sqlite3_exec(db, before, NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db, "pragma journal_mode = wal; pragma wal_autocheckpoint = 0", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db, in_wal, NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    snprintf(p, sizeof p, "%s-shm", path);
+    unlink(p);
+}
+
 /* The busy handler: a write waits, backing off, while another connection
  * holds the lock, and goes ahead when it lets go; it gives up with the
  * locked message, before the deadline, when the lock stays. Without the
@@ -322,12 +372,31 @@ static void test_busy(void) {
     assert(ok);
     free(r);
 
+    /* the held lock gives up near the deadline; a conversion then starts */
+    make_wal_db("slow.db", "pragma page_size = 4096; create table t(b)",
+                "insert into t select randomblob(3000) from (with recursive c(n) as (select 1"
+                " union all select n+1 from c limit 400) select n from c)");
+    struct stat w0, w1;
+    assert(stat("slow.db-wal", &w0) == 0 && w0.st_size > 400 * 4096);
     assert(sqlite3_exec(g_holder, "begin immediate", NULL, NULL, NULL) == SQLITE_OK);
+    g_slow_on = 1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    r = run("var d = sqlite('busy.db'); d.exec('insert into k values (2)')", 1, &is_error);
+    r = run("try { var d = sqlite('busy.db'); d.exec('insert into k values (2)') }"
+            " catch (e) { fs.writeFileSync('busy.txt', e.message) } sqlite('slow.db')", 1, &is_error);
     took = since(&t0);
-    ok = r && is_error && strstr(r, "database is locked by another call") && took < 1.5;
-    if (!ok) printf("    busy, held: %.2fs err=%d %s\n", took, is_error, r ? r : "(null)");
+    g_slow_on = 0;
+    char busy[200] = "";
+    unsigned char h[20] = { 0 };
+    FILE *f = fopen("busy.txt", "r");
+    if (f) { if (!fgets(busy, sizeof busy, f)) busy[0] = '\0'; fclose(f); }
+    f = fopen("slow.db", "rb");
+    assert(f && fread(h, 1, 20, f) == 20);
+    fclose(f);
+    ok = r && is_error && strstr(busy, "database is locked by another call") && strstr(r, "timed out") &&
+         took < 1.5 && h[19] == 2 && stat("slow.db-wal", &w1) == 0 && w1.st_size == w0.st_size &&
+         stat("slow.db-shm", &w1) != 0;
+    if (!ok) printf("    busy, held, then a conversion: %.2fs err=%d hdr=%d busy=%s %s\n", took, is_error,
+                    h[19], busy, r ? r : "(null)");
     assert(ok);
     free(r);
     sqlite3_close(g_holder);   /* rolls the held transaction back */
@@ -430,10 +499,13 @@ static void test_hostile(void) {
         { M "m(() => sqlite('short.db'))", "Error: sqlite('short.db'): not a usable SQLite database (file is not a database)", 0, 0 },
         { M "m(() => sqlite('magic_only.db'))", "Error: sqlite('magic_only.db'): not a usable SQLite database", 1, 0 },
         { M "m(() => sqlite('header_only.db').query('select * from sqlite_schema'))", "sqlite('header_only.db')", 1, 0 },
+        /* byte 19 is the one SQLite reads as WAL: 18 alone is a rollback file */
         { M "['wal.db', 'wal_w.db', 'wal_r.db'].map(p => m(() => sqlite(p, {readonly: true}))).join('|').replace(/'wal\\w*\\.db'/g, 'X')",
-          "TypeError: sqlite(X): the database is in WAL mode, which the sandbox does not open — convert it outside with PRAGMA journal_mode=DELETE|"
-          "TypeError: sqlite(X): the database is in WAL mode, which the sandbox does not open — convert it outside with PRAGMA journal_mode=DELETE|"
-          "TypeError: sqlite(X): the database is in WAL mode, which the sandbox does not open — convert it outside with PRAGMA journal_mode=DELETE", 0, 0 },
+          "TypeError: sqlite(X): the database is in WAL mode, which a read-only open cannot read — open it without {readonly: true} to convert it, or"
+          " fs.copyFile it (and its -wal, if any) into the workspace and open the copy|"
+          "TypeError: sqlite(X): the database is in WAL mode, which a read-only open cannot read — open it without {readonly: true} to convert it, or"
+          " fs.copyFile it (and its -wal, if any) into the workspace and open the copy|"
+          "Error: sqlite(X): not a usable SQLite database (file is not a database)", 0, 0 },
         { M "m(() => sqlite('wal20.db', {readonly: true}))", "the database is in WAL mode", 1, 0 },
         { M "m(() => sqlite('wal19.db', {readonly: true}))", "not a usable SQLite database", 1, 0 },
         { M "m(() => sqlite('future.db').query('select 1 from sqlite_schema'))", "Error: ", 1, 0 },
@@ -445,8 +517,8 @@ static void test_hostile(void) {
         { M "var x = sqlite('corrupt.db'); m(() => x.query('select count(*) n, sum(length(x)) s from t')[0].s)", "Error: db.query: database disk image is malformed", 1, 0 },
         { M "m(() => (sqlite('deep.db', {readonly: true}), 'opened'))", "Expression tree is too large (maximum depth 100)", 1, 0 },
         { M "[m(() => sqlite('empty0.db', {readonly: true})), m(() => sqlite('empty0.db')), fs.existsSync('empty0.db-wal')].join('|')",
-          "TypeError: sqlite('empty0.db'): a -wal file is beside it: WAL mode is not opened in the sandbox|"
-          "TypeError: sqlite('empty0.db'): a -wal file is beside it: WAL mode is not opened in the sandbox|true", 0, 0 },
+          "TypeError: sqlite('empty0.db'): a -wal file is beside it, and the database's header is not in WAL mode: the sandbox does not open that pair|"
+          "TypeError: sqlite('empty0.db'): a -wal file is beside it, and the database's header is not in WAL mode: the sandbox does not open that pair|true", 0, 0 },
     };
     rows(t, sizeof(t) / sizeof(t[0]), "hostile");
 }
@@ -557,6 +629,12 @@ int main(void) {
     assert(system(cmd) == 0);
     assert(chdir(work) == 0);
     setenv("TMPDIR", "/dev/null/no", 1);   /* a temp file here must not be needed */
+    /* before the first sqlite(): the sandbox VFS wraps whatever "unix" is then */
+    g_real = sqlite3_vfs_find("unix");
+    assert(g_real);
+    g_slow = *g_real;
+    g_slow.xOpen = slow_open;
+    assert(sqlite3_vfs_register(&g_slow, 1) == SQLITE_OK);
     RUN(test_values);
     RUN(test_statements);
     RUN(test_reentry);

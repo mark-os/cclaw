@@ -24,8 +24,13 @@
  *    FIFO): the VFS below, the only VFS a handle here can use;
  *  - a temporary file is named here, inside the scratch directory (TMPDIR),
  *    never by SQLite's own search, which falls back to /var/tmp, /tmp and .;
- *  - no WAL (its -shm is opened behind the VFS's back), no super-journal,
- *    no URI file names, no extension loading (the build has none, D10);
+ *  - no -shm, ever: SQLite opens it with open(2), behind the VFS, and the
+ *    io methods below (version 1, no xShm*) make SQLite treat WAL as
+ *    unsupported except in exclusive locking mode, where its wal-index is
+ *    heap memory. A WAL database is converted to rollback mode at the open
+ *    (wal_convert), the one time a -wal is opened, read or removed;
+ *  - no super-journal, no URI file names, no extension loading (the build
+ *    has none, D10);
  *  - SQL cannot reach a second file (ATTACH, VACUUM), a PRAGMA that moves
  *    files or weakens checks, or a virtual table other than FTS5;
  *  - memory, file size, statement size and time are bounded.
@@ -53,6 +58,10 @@ static sqlite3_vfs g_vfs;
 static int g_child;           /* the --run-tool child: process-wide settings are ours */
 static int g_ready;           /* 1 set up, -1 failed */
 static sqlite3_int64 g_temp_bytes;   /* what the live temporary files hold */
+/* While wal_convert runs: the one -wal the VFS deletes, and the
+ * deadline its reads check (SQLite's WAL recovery and checkpoint run inside
+ * one VM step, out of the progress handler's reach). Empty otherwise. */
+static struct { const char *wal; JSContext *ctx; int *timed_out; } g_conv;
 
 /* Every file the VFS opens is this header with the unix VFS's file object
  * after it (and, for a temporary file, its name after that). The header's
@@ -94,6 +103,10 @@ static int sb_close(sqlite3_file *f) {
     return REAL(f)->pMethods->xClose(REAL(f));
 }
 static int sb_read(sqlite3_file *f, void *b, int n, sqlite3_int64 off) {
+    if (g_conv.ctx && qjs_past_deadline(g_conv.ctx)) {
+        *g_conv.timed_out = 1;
+        return SQLITE_INTERRUPT;
+    }
     return REAL(f)->pMethods->xRead(REAL(f), b, n, off);
 }
 static int sb_write(sqlite3_file *f, const void *b, int n, sqlite3_int64 off) {
@@ -128,7 +141,10 @@ static int sb_file_control(sqlite3_file *f, int op, void *arg) {
 static int sb_sector_size(sqlite3_file *f) { return REAL(f)->pMethods->xSectorSize(REAL(f)); }
 static int sb_device(sqlite3_file *f) { return REAL(f)->pMethods->xDeviceCharacteristics(REAL(f)); }
 
-/* Version 1: no shared memory (no WAL) and no memory-mapped pages. */
+/* Version 1: no shared memory and no memory-mapped pages. This is the wall
+ * that keeps the -shm unopened: sqlite3PagerWalSupported is false for it
+ * unless the pager is in exclusive locking mode, which only wal_convert
+ * sets, and there the wal-index lives in the heap. */
 static const sqlite3_io_methods g_io = {
     .iVersion = 1,
     .xClose = sb_close, .xRead = sb_read, .xWrite = sb_write, .xTruncate = sb_truncate,
@@ -194,11 +210,11 @@ static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int f
     (void)v;
     f->pMethods = NULL;   /* SQLite skips xClose on a failed open only then */
     int type = flags & 0x0FFF00;
-    /* WAL: unixOpenSharedMemory opens <db>-shm with open(2) directly, past
-     * every check here; refusing the -wal itself means it is never reached.
-     * A super-journal is named by a hot journal (no ATTACH needed): opening
-     * it would read the file and, in the workspace, delete it. */
-    if (type == SQLITE_OPEN_WAL || type == SQLITE_OPEN_SUPER_JOURNAL) return SQLITE_CANTOPEN;
+    /* A super-journal is named by a hot journal (no ATTACH needed): opening
+     * it would read the file and, in the workspace, delete it. (A -wal
+     * needs no rule here: SQLite opens one only in exclusive locking mode,
+     * which only wal_convert sets.) */
+    if (type == SQLITE_OPEN_SUPER_JOURNAL) return SQLITE_CANTOPEN;
     if (!name) {
         if (!(flags & SQLITE_OPEN_DELETEONCLOSE) || !(flags & SQLITE_OPEN_CREATE)) return SQLITE_CANTOPEN;
         char *tmp = NULL;
@@ -210,21 +226,32 @@ static int sb_open(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int f
     if (sandbox_path_check(name, (flags & SQLITE_OPEN_READWRITE) != 0) != 0 ||
         !regular_or_missing(name))
         return SQLITE_CANTOPEN;
-    return sb_open_real(name, f, flags, out, 0,
-                        type == SQLITE_OPEN_MAIN_DB ? SQL_DB_BYTES : SQL_JOURNAL_BYTES);
+    int rc = sb_open_real(name, f, flags, out, 0,
+                          type == SQLITE_OPEN_MAIN_DB ? SQL_DB_BYTES : SQL_JOURNAL_BYTES);
+    /* SQLite's recovery reads a -wal whole: one no bigger than a journal */
+    sqlite3_int64 size = 0;
+    if (rc == SQLITE_OK && type == SQLITE_OPEN_WAL &&
+        (sb_file_size(f, &size) != SQLITE_OK || size > SQL_JOURNAL_BYTES)) {
+        sb_close(f);
+        f->pMethods = NULL;
+        return SQLITE_FULL;
+    }
+    return rc;
 }
 
-/* "-wal" at the end of a name: a WAL file, which is never opened here. */
+/* "-wal" at the end of a name. */
 static int is_wal(const char *name) {
     size_t n = strlen(name);
     return n >= 4 && !strcmp(name + n - 4, "-wal");
 }
 
-/* Never a -wal: SQLite deletes one beside an empty database even on a
- * read-only open, and that file is not this handle's to remove. */
+/* A -wal only at the end of its conversion: SQLite deletes one beside an
+ * empty database even on a read-only open, and that file is not this
+ * handle's to remove. */
 static int sb_delete(sqlite3_vfs *v, const char *name, int sync_dir) {
     (void)v;
-    if (!name || is_wal(name) || sandbox_path_check(name, 1) != 0 || !regular_or_missing(name))
+    if (!name || (is_wal(name) && (!g_conv.wal || strcmp(name, g_conv.wal))) ||
+        sandbox_path_check(name, 1) != 0 || !regular_or_missing(name))
         return SQLITE_IOERR_DELETE;
     return g_unix->xDelete(g_unix, name, sync_dir);
 }
@@ -499,10 +526,11 @@ static JSValue sql_error(JSContext *ctx, SqlDb *d, const char *who, int rc) {
 /* ── Opening ───────────────────────────────────────────────────────────── */
 
 /* Before SQLite sees the file: the path check with the fs wording, then
- * what the file is. A database in WAL mode (header bytes 18/19 = 2) is
- * refused by name; the VFS refusing its -wal is the wall, this the
- * message. 0, or -1 with the error thrown. */
-static int pre_open(JSContext *ctx, const char *path, int ro) {
+ * what the file is. *wal is set for a database in WAL mode (header byte 19
+ * = 2, what SQLite reads), which is opened only by converting it: a
+ * read-only open, or a file this open cannot write, is refused here, before
+ * SQLite reads or makes anything. 0, or -1 with the error thrown. */
+static int pre_open(JSContext *ctx, const char *path, int ro, int *wal) {
     if (sandbox_path_check(path, !ro) != 0) {
         int readable = !ro && sandbox_path_check(path, 0) == 0;
         JS_ThrowTypeError(ctx, "sqlite('%.200s'): %s%s", path, fs_strerror(FS_EDENIED, !ro),
@@ -529,10 +557,14 @@ static int pre_open(JSContext *ctx, const char *path, int ro) {
     unsigned char h[100];
     ssize_t n = fs_read_upto(fd, (char *)h, sizeof h);
     close(fd);
-    if (n >= 20 && memcmp(h, "SQLite format 3", 16) == 0 && (h[18] == 2 || h[19] == 2)) {
-        JS_ThrowTypeError(ctx, "sqlite('%.200s'): the database is in WAL mode, which the sandbox"
-                          " does not open — convert it outside with PRAGMA journal_mode=DELETE",
-                          path);
+    *wal = n >= 20 && memcmp(h, "SQLite format 3", 16) == 0 && h[19] == 2;
+    int writable = sandbox_path_check(path, 1) == 0 && access(path, W_OK) == 0;
+    if (*wal && (ro || !writable)) {
+        JS_ThrowTypeError(ctx, "sqlite('%.200s'): the database is in WAL mode, %s — %sfs.copyFile"
+                          " it (and its -wal, if any) into the workspace and open the copy", path,
+                          ro ? "which a read-only open cannot read"
+                             : "and this file is read-only, so it cannot be converted",
+                          ro && writable ? "open it without {readonly: true} to convert it, or " : "");
         return -1;
     }
     return 0;
@@ -646,9 +678,40 @@ static void sql_readfile(sqlite3_context *c, int argc, sqlite3_value **argv) {
     sqlite3_result_blob64(c, buf, got, sqlite3_free);
 }
 
+/* A database in WAL mode becomes a rollback-mode one before the script
+ * sees it. In exclusive locking mode SQLite opens the -wal (at the open's
+ * first read, which takes the exclusive lock first: another program holding
+ * the file makes it BUSY) with the wal-index in heap memory; journal_mode =
+ * DELETE checkpoints every frame through the capped VFS, deletes the -wal
+ * only once all are in, and rewrites the header. Any failure leaves the
+ * -wal in place (NO_CKPT_ON_CLOSE: the close does not try again). Normal
+ * locking comes back before the script runs; configure's next read (the
+ * schema) lets the lock go. 0, or the SQLite code of what failed. */
+static int wal_convert(SqlDb *d) {
+    sqlite3 *db = d->db;
+    char wal[PATH_MAX + 8];
+    const char *name = sqlite3_db_filename(db, "main");
+    if (!name || snprintf(wal, sizeof wal, "%s-wal", name) >= (int)sizeof wal) return SQLITE_CANTOPEN;
+    g_conv.wal = wal;
+    g_conv.ctx = d->ctx;
+    g_conv.timed_out = &d->timed_out;
+    sqlite3_stmt *st = NULL;
+    const unsigned char *mode = NULL;
+    int ok = exec_ok(db, "PRAGMA locking_mode = EXCLUSIVE; SELECT count(*) FROM sqlite_schema") &&
+             sqlite3_prepare_v2(db, "PRAGMA journal_mode = DELETE", -1, &st, NULL) == SQLITE_OK &&
+             sqlite3_step(st) == SQLITE_ROW && (mode = sqlite3_column_text(st, 0)) != NULL &&
+             !strcasecmp((const char *)mode, "delete");
+    sqlite3_finalize(st);
+    g_conv.wal = NULL;
+    g_conv.ctx = NULL;
+    g_conv.timed_out = NULL;
+    if (ok && exec_ok(db, "PRAGMA locking_mode = NORMAL")) return 0;
+    return sqlite3_extended_errcode(db) ? sqlite3_extended_errcode(db) : SQLITE_ERROR;
+}
+
 /* The handle's settings, all before the authorizer goes on (which would
  * refuse half of them). 0, or the SQLite code of what failed. */
-static int configure(SqlDb *d, int mem, int ro) {
+static int configure(SqlDb *d, int wal) {
     sqlite3 *db = d->db;
     static const struct { int op, val; } cfg[] = {
         { SQLITE_DBCONFIG_DEFENSIVE, 1 },          /* no writes to the schema or shadow tables */
@@ -658,6 +721,7 @@ static int configure(SqlDb *d, int mem, int ro) {
         { SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, 0 },
         { SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, 0 },
         { SQLITE_DBCONFIG_ENABLE_FKEY, 1 },
+        { SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1 },  /* a failed wal_convert stays failed */
     };
     /* Before the schema is read: a hostile file's CREATE statements are
      * parsed under the same limits as the script's own SQL. */
@@ -680,6 +744,12 @@ static int configure(SqlDb *d, int mem, int ro) {
         return SQLITE_ERROR;
     sqlite3_busy_handler(db, sb_busy, d);
     sqlite3_progress_handler(db, SQL_PROGRESS_OPS, sb_progress, d);
+    /* First: cache_size reads the schema, which in normal locking mode a
+     * WAL header refuses. */
+    if (wal) {
+        int rc = wal_convert(d);
+        if (rc) return rc;
+    }
     /* No mmap of a file another program may truncate under us (SIGBUS). */
     if (!exec_ok(db, "PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;"
                      " PRAGMA temp.cache_size = -2000"))
@@ -687,23 +757,14 @@ static int configure(SqlDb *d, int mem, int ro) {
     /* Reading the schema now surfaces a file that is not a database, or a
      * hot journal that cannot be rolled back, at the open. */
     if (!exec_ok(db, "SELECT count(*) FROM sqlite_schema")) return sqlite3_extended_errcode(db);
-    if (!mem && !ro) {
-        sqlite3_stmt *st;
-        const unsigned char *mode = NULL;
-        int okj = sqlite3_prepare_v2(db, "PRAGMA journal_mode = DELETE", -1, &st, NULL) == SQLITE_OK &&
-                  sqlite3_step(st) == SQLITE_ROW &&
-                  (mode = sqlite3_column_text(st, 0)) != NULL &&
-                  !strcasecmp((const char *)mode, "delete");
-        sqlite3_finalize(st);
-        if (!okj) return sqlite3_extended_errcode(db) ? sqlite3_extended_errcode(db) : SQLITE_ERROR;
-    }
     if (!cap_pages(db, "main") || !cap_pages(db, "temp")) return SQLITE_ERROR;
     sqlite3_set_authorizer(db, sb_auth, d);
     return 0;
 }
 
-/* A -wal beside the database: SQLite fails to open it (CANTOPEN) or, beside
- * an empty file, to delete it (IOERR_DELETE). The sibling is probed only
+/* A -wal beside a database not in WAL mode, which SQLite would read as
+ * one: it fails to open it (CANTOPEN) or, beside an empty file, to delete
+ * it (IOERR_DELETE). The sibling is probed only
  * where the path check allows: a single-file grant does not cover it. */
 static int wal_beside(const char *path, int mem, int rc) {
     char wal[PATH_MAX + 8];
@@ -721,8 +782,9 @@ static JSValue open_error(JSContext *ctx, SqlDb *d, const char *path, int mem, i
         return JS_ThrowTypeError(ctx, "sqlite('%.200s'): there is a symbolic link in the path —"
                                  " open the database by its real path", path);
     if (wal_beside(path, mem, rc))
-        return JS_ThrowTypeError(ctx, "sqlite('%.200s'): a -wal file is beside it: WAL mode is"
-                                 " not opened in the sandbox", path);
+        return JS_ThrowTypeError(ctx, "sqlite('%.200s'): a -wal file is beside it, and the"
+                                 " database's header is not in WAL mode: the sandbox does not"
+                                 " open that pair", path);
     if ((rc & 0xff) == SQLITE_NOTADB || (rc & 0xff) == SQLITE_CORRUPT)
         return throw_error(ctx, "sqlite('%.200s'): not a usable SQLite database (%s)", path,
                            db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
@@ -757,14 +819,14 @@ static JSValue js_sqlite(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_EXCEPTION;
     JSValue ret = JS_UNDEFINED;
-    int mem = !strcmp(path, ":memory:");
+    int mem = !strcmp(path, ":memory:"), wal = 0;
     if (!path[0]) {
         ret = JS_ThrowTypeError(ctx, "sqlite(path): the path is empty — name a file, or"
                                 " ':memory:' for a database that lasts this call");
     } else if (!strncmp(path, "file:", 5)) {
         ret = JS_ThrowTypeError(ctx, "sqlite('%.200s'): URI file names are not supported —"
                                 " pass a plain path (and {readonly: true} for mode=ro)", path);
-    } else if (!mem && pre_open(ctx, path, ro) != 0) {
+    } else if (!mem && pre_open(ctx, path, ro, &wal) != 0) {
         ret = JS_EXCEPTION;
     }
     SqlDb *d = JS_IsUndefined(ret) ? calloc(1, sizeof(*d)) : NULL;
@@ -776,9 +838,9 @@ static JSValue js_sqlite(JSContext *ctx, JSValueConst this_val, int argc, JSValu
         int flags = (ro ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) |
                     SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_EXRESCODE;
         int rc = sqlite3_open_v2(path, &d->db, flags, "cclaw_sandbox");
-        if (rc == SQLITE_OK) rc = configure(d, mem, ro);
+        if (rc == SQLITE_OK) rc = configure(d, wal);
         if (rc != SQLITE_OK) {
-            ret = open_error(ctx, d, path, mem, rc);
+            ret = open_error(ctx, d, path, mem || wal, rc);   /* no stray -wal to name */
             sqlite3_close_v2(d->db);
             free(d);
             d = NULL;

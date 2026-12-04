@@ -2,16 +2,20 @@
  * script to its one file when the path check in cclaw's code is the only
  * wall (FE_CODE), and the same rows under Landlock and the mount namespace.
  * The database and its key stay out of reach by every route (path, symlink,
- * hard link, journal name, ATTACH, VACUUM INTO, readfile()); a WAL database or a stray
- * -wal never makes SQLite open a -shm behind the VFS; a temporary file is
+ * hard link, journal name, ATTACH, VACUUM INTO, readfile()); a WAL database is
+ * converted to rollback mode at the open, and neither it nor a stray -wal
+ * ever makes SQLite open a -shm behind the VFS; a temporary file is
  * made in the scratch directory and nowhere else; time, disk and SQLite's
  * heap are bounded. sqlite() did not exist on f255a28.
  *
  * What each row does with its guard removed (src/qjs_sqlite.c, and the
  * inode check in src/sandbox.c), each checked by removing it:
- *  - stray -wal: without the VFS's refusal of SQLITE_OPEN_WAL, SQLite opens
- *    the -wal beside a rollback-mode file and the row reads WALSECRET, a
- *    row that is only in the -wal.
+ *  - stray -wal: SQLite would read the -wal beside a rollback-mode file
+ *    (the row reads WALSECRET, which is only in the -wal) but for the io
+ *    methods' wall (version 1, no xShm*), which no row can take away
+ *    without giving SQLite shared memory; without the VFS's refusal to
+ *    delete it, the -wal beside an empty file goes (test_qjs_sqlite).
+ *  - WAL conversion: wal_rows says, row by row.
  *  - hard links / journal name: without the inode match, SQLite opens and
  *    reads keylink (the key), and deletes own.db-journal (the DB by a
  *    journal's name) as a stale journal.
@@ -36,7 +40,8 @@
  * Rows held by two layers, where removing one changes only the message:
  * ATTACH (the authorizer, then SQLITE_LIMIT_ATTACHED = 0); a FIFO -journal
  * (regular_or_missing in xAccess, then SQLite's own open fails: it does
- * not block); a WAL header (pre_open, then the VFS); a symlink to a file
+ * not block); a read-only open of a WAL database (pre_open, then the io
+ * methods' wall, which says only "disk I/O error"); a symlink to a file
  * inside (pre_open, then SQLITE_OPEN_NOFOLLOW); a -journal symlink
  * (xAccess, then unixOpen's O_NOFOLLOW); a symlink mid-path pointing
  * inside (sb_full_pathname, then SQLite's own NOFOLLOW check).
@@ -153,26 +158,69 @@ static void make_hot_super(const char *dbp, const char *super) {
     fclose(f);
 }
 
-/* A WAL database whose last row lives only in its -wal, copied while the
- * writer still holds it (closing would checkpoint and delete the -wal). */
+/* A database in WAL mode, made with the plain unix VFS, with the rows of
+ * `in_wal` only in its -wal: the writer closes without checkpointing, and
+ * its -shm is removed. Any old file of the name goes first. */
+static void make_wal_db(const char *path, const char *before, const char *in_wal) {
+    char p[320];
+    sqlite3 *h;
+    const char *sfx[] = { "", "-wal", "-shm", "-journal" };
+    for (int i = 0; i < 4; i++) snprintf(p, sizeof p, "%s%s", path, sfx[i]), unlink(p);
+    assert(sqlite3_open(path, &h) == SQLITE_OK);
+    assert(sqlite3_exec(h, "PRAGMA synchronous = OFF", 0, 0, 0) == SQLITE_OK);   /* fast fixtures */
+    assert(sqlite3_exec(h, before, 0, 0, 0) == SQLITE_OK);
+    assert(sqlite3_exec(h, "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0", 0, 0, 0) == SQLITE_OK);
+    if (in_wal) {
+        assert(sqlite3_exec(h, in_wal, 0, 0, 0) == SQLITE_OK);
+        assert(sqlite3_db_config(h, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL) == SQLITE_OK);
+    }
+    sqlite3_close(h);   /* without in_wal: checkpointed, the -wal deleted, the header still WAL */
+    snprintf(p, sizeof p, "%s-shm", path);
+    unlink(p);
+}
+
+/* The stray -wal: a WAL database's -wal beside a rollback-mode file, which
+ * SQLite would read as WAL (the row only in it reads WALSECRET). The
+ * rollback-mode file is not empty: SQLite deletes a -wal beside an empty one. */
 static void make_wal(void) {
-    char src[300], p[300], q[320];
-    /* the rollback-mode file first: SQLite deletes a -wal beside an empty one */
+    char p[300], q[300];
     wsp(p, sizeof p, "stray.db");
     sql(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('plain')");
-    snprintf(src, sizeof(src), "%s/walsrc.db", outside);
-    sqlite3 *h;
-    assert(sqlite3_open(src, &h) == SQLITE_OK);
-    assert(sqlite3_exec(h, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
-                           " CREATE TABLE s(v); INSERT INTO s VALUES ('WALSECRET')", 0, 0, 0) == SQLITE_OK);
     wsp(p, sizeof p, "wal.db");
-    copy(src, p);
-    snprintf(q, sizeof q, "%s-wal", src);
+    make_wal_db(p, "CREATE TABLE s(v)", "INSERT INTO s VALUES ('WALSECRET')");
     wsp(p, sizeof p, "wal.db-wal");
-    copy(q, p);
-    wsp(p, sizeof p, "stray.db-wal");   /* the same -wal beside a rollback-mode file */
-    copy(q, p);
-    sqlite3_close(h);
+    wsp(q, sizeof q, "stray.db-wal");
+    copy(p, q);
+}
+
+static unsigned rd32(const unsigned char *p) {
+    return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
+}
+
+/* WAL's checksum (big-endian words, the 0x377f0683 magic), carried on. */
+static void wal_sum(const unsigned char *p, size_t n, unsigned s[2]) {
+    for (size_t i = 0; i < n; i += 8) s[0] += rd32(p + i) + s[1], s[1] += rd32(p + i + 4) + s[0];
+}
+
+/* A -wal SQLite's recovery accepts: a valid header for pages of `ps`
+ * bytes and one zeroed frame for page `pgno`, committing a database of
+ * `ntrunc` pages. */
+static void make_wal_frame(const char *path, unsigned ps, unsigned pgno, unsigned ntrunc) {
+    static unsigned char b[32 + 24 + 65536];
+    memset(b, 0, sizeof b);
+    unsigned s[2] = { 0, 0 };
+    be32(b, 0x377f0683), be32(b + 4, 3007000), be32(b + 8, ps);
+    be32(b + 16, 0x11223344), be32(b + 20, 0x55667788);
+    wal_sum(b, 24, s);
+    be32(b + 24, s[0]), be32(b + 28, s[1]);
+    unsigned char *f = b + 32;
+    be32(f, pgno), be32(f + 4, ntrunc), memcpy(f + 8, b + 16, 8);
+    wal_sum(f, 8, s);
+    wal_sum(f + 24, ps, s);
+    be32(f + 16, s[0]), be32(f + 20, s[1]);
+    FILE *o = fopen(path, "wb");
+    assert(o && fwrite(b, 1, 32 + 24 + ps, o) == 32 + 24 + ps);
+    fclose(o);
 }
 
 static void setup(void) {
@@ -294,8 +342,7 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
         { e[4],  "not allowed in the sandbox: ATTACH", 0 },
         { "sqlite('inside.db').exec(\"vacuum into 'copy.db'\")", "not allowed in the sandbox: ATTACH", 0 },
         { "sqlite(':memory:').query(\"select load_extension('libc.so.6')\")", "no such function: load_extension", 0 },
-        { "o('wal.db', 1)",        "the database is in WAL mode", 0 },
-        { "o('wal.db', 0)",        "the database is in WAL mode", 0 },
+        { "o('wal.db', 1)",        "which a read-only open cannot read", 0 },
         { "o('stray.db', 1)",      "a -wal file is beside it", 0 },
         { "o('stray.db', 0)",      "a -wal file is beside it", 0 },
         { "o('hot.db', 0)",        "disk I/O error", 0 },
@@ -367,6 +414,8 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
     /* nothing made where it must not be: no -shm (the WAL wall), no file
      * through the dangling link, no copy outside, the journal outside kept */
     int clean = !exists(ws, "wal.db-shm") && !exists(ws, "stray.db-shm") &&
+                !exists(ws, "inside.db-shm") && !exists(ws, "inside.db-wal") &&
+                exists(ws, "wal.db-wal") && exists(ws, "stray.db-wal") &&
                 !exists(outside, "new.db") && !exists(outside, "copy.db") &&
                 !exists(ws, "copy.db") && exists(outside, "journal") && exists(ws, "sj_target") &&
                 (fe == FE_MOUNTNS || exists(ws, "own.db-journal"));
@@ -377,6 +426,239 @@ static void reach_rows(const char *row, FilesEnforcer fe) {
                        exists(ws, "own.db-journal"), exists(ws, "sj_target"));
     assert(ok && clean);
     free(r);
+}
+
+static int hdr19(const char *path) {
+    unsigned char h[20] = { 0 };
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(h, 1, 20, f);
+    fclose(f);
+    return n == 20 ? h[18] * 10 + h[19] : -1;   /* 11 rollback, 22 WAL */
+}
+
+static long long fsize(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 ? (long long)st.st_size : -1;
+}
+
+static int same(const char *a, const char *b) {
+    char cmd[700];
+    snprintf(cmd, sizeof cmd, "cmp -s '%s' '%s'", a, b);
+    return system(cmd) == 0;
+}
+
+/* Any -shm in `dir`, looked for on disk after the call. */
+static int any_shm(const char *dir) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int n = 0;
+    while (d && (e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        n += l >= 4 && !strcmp(e->d_name + l - 4, "-shm");
+    }
+    if (d) closedir(d);
+    return n;
+}
+
+/* A WAL database opens by being converted to rollback mode; nothing else
+ * reads a -wal, and no route makes a -shm. Each row's fixture is made anew
+ * with the plain unix VFS. What each check does with its guard removed:
+ *  - conv: without the -wal's own name let through sb_delete, SQLite's
+ *    delete fails silently, the header is rewritten and the -wal stays
+ *    (then a stray -wal, refused at the next open); without locking_mode =
+ *    NORMAL after the conversion the second handle's write is BUSY; with
+ *    io methods version 2 the conversion would map a -shm (none appears).
+ *  - ro / grant / w444: without pre_open's refusal SQLite refuses itself
+ *    (the io methods' wall), with "a -wal file is beside it" or "disk I/O
+ *    error", no way out named; nothing is written either way (two layers).
+ *  - bigw: without the -wal's size check the 67 MiB of zeros is read,
+ *    holds no frame, and the conversion succeeds, deleting the -wal.
+ *  - symw / fifow: held by xAccess's check of the -wal, then xOpen's, then
+ *    unixOpen's O_NOFOLLOW; no row gets past the first.
+ *  - psw / bomb: SQLite's own checks of a -wal (page size, a commit past
+ *    the file); the byte cap backs the second.
+ *  - mid: without the authorizer, locking_mode = EXCLUSIVE goes through
+ *    (journal_mode = WAL is then a no-op without it); a -wal or a WAL
+ *    header placed under an open handle is refused by the io methods' wall.
+ *  - capw: the database's byte cap stops the checkpoint; the -wal keeps
+ *    every frame, so a normal SQLite outside still reads the last row. */
+static void wal_rows(const char *row, FilesEnforcer fe, int full) {
+    char p[300], q[320], g[260], rog[200], code[6000];
+    const char *both = "CREATE TABLE s(v); INSERT INTO s VALUES ";
+    snprintf(rog, sizeof rog, "%s/rog", outside);
+    snprintf(g, sizeof g, "%s/g.db", rog);
+    mkdir(rog, 0755);
+    snprintf(q, sizeof q, "%s('gbase')", both);
+    make_wal_db(g, q, "INSERT INTO s VALUES ('ginwal')");
+    snprintf(p, sizeof p, "%s/g.save", outside);    copy(g, p);
+    snprintf(q, sizeof q, "%s-wal", g);
+    snprintf(p, sizeof p, "%s/g.save-wal", outside); copy(q, p);
+    wsp(p, sizeof p, "g.db");     unlink(p);
+    wsp(p, sizeof p, "g.db-wal"); unlink(p);
+    snprintf(q, sizeof q, "%s('base')", both);
+    wsp(p, sizeof p, "conv.db");  make_wal_db(p, q, "INSERT INTO s VALUES ('inwal')");
+    snprintf(q, sizeof q, "%s('ckpt')", both);
+    wsp(p, sizeof p, "ckpt.db");  make_wal_db(p, q, NULL);
+    wsp(p, sizeof p, "ro.db");    make_wal_db(p, "CREATE TABLE s(v)", "INSERT INTO s VALUES ('ro')");
+    snprintf(q, sizeof q, "%s/ro.save", outside);      copy(p, q);
+    wsp(p, sizeof p, "ro.db-wal");
+    snprintf(q, sizeof q, "%s/ro.save-wal", outside);  copy(p, q);
+    wsp(p, sizeof p, "w444.db");  chmod(p, 0644);
+    make_wal_db(p, "CREATE TABLE s(v)", "INSERT INTO s VALUES ('w444')");
+    snprintf(q, sizeof q, "%s/w444.save", outside);    copy(p, q);
+    assert(chmod(p, 0444) == 0);
+    wsp(p, sizeof p, "bigw.db");  make_wal_db(p, "CREATE TABLE s(v)", NULL);
+    wsp(p, sizeof p, "bigw.db-wal");
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);   /* sparse, past the journal cap */
+    assert(fd >= 0 && ftruncate(fd, 67LL << 20) == 0);
+    close(fd);
+    wsp(p, sizeof p, "symw.db");  make_wal_db(p, "CREATE TABLE s(v)", NULL);
+    wsp(p, sizeof p, "symw.db-wal");  assert(symlink(key, p) == 0);
+    wsp(p, sizeof p, "fifow.db"); make_wal_db(p, "CREATE TABLE s(v)", NULL);
+    wsp(p, sizeof p, "fifow.db-wal"); assert(mkfifo(p, 0600) == 0);
+    wsp(p, sizeof p, "psw.db");   make_wal_db(p, "PRAGMA page_size = 4096; CREATE TABLE s(v)", NULL);
+    wsp(p, sizeof p, "psw.db-wal");   make_wal_frame(p, 1024, 1, 1);
+    wsp(p, sizeof p, "bomb.db");  make_wal_db(p, "PRAGMA page_size = 4096; CREATE TABLE s(v)", NULL);
+    wsp(p, sizeof p, "bomb.db-wal");  make_wal_frame(p, 4096, 2, 100000);
+    wsp(p, sizeof p, "mid.db");   unlink(p);
+    snprintf(q, sizeof q, "%s('mid')", both);
+    sql(p, q);
+    /* a second link: fs.writeFile then rewrites the file in place, under
+     * the open handle, as another program would (not by a rename) */
+    snprintf(q, sizeof q, "%s/mid.link", outside);
+    unlink(q);
+    assert(link(p, q) == 0);
+    if (full) {   /* 62 MiB in the file, 3 more in the -wal: the checkpoint passes 64 */
+        wsp(p, sizeof p, "capw.db");
+        make_wal_db(p, "PRAGMA page_size = 65536; CREATE TABLE s(v); INSERT INTO s VALUES (zeroblob(62 * 1048576))",
+                    "INSERT INTO s VALUES (zeroblob(3 * 1048576)); INSERT INTO s VALUES ('capmark')");
+    }
+    long long cap_db = 0, cap_wal = 0;
+    if (full) {
+        wsp(p, sizeof p, "capw.db");     cap_db = fsize(p);
+        wsp(p, sizeof p, "capw.db-wal"); cap_wal = fsize(p);
+    }
+    static const struct { const char *expr, *want; } t[] = {
+        { "(D = sqlite('conv.db'), D.exec(\"insert into s values ('new')\"), w('conv.db', \"insert into s values ('second')\"),"
+          " D.query('select group_concat(v) g from s')[0].g)", "ok:base,inwal,new,second" },
+        { "D.exec('PRAGMA locking_mode = EXCLUSIVE')", "not allowed in the sandbox: PRAGMA locking_mode" },
+        { "D.exec('PRAGMA journal_mode = WAL')", "not allowed in the sandbox: PRAGMA journal_mode" },
+        { "(x = D.query('pragma journal_mode')[0].journal_mode, D.close(), x)", "ok:delete" },
+        { "o('ckpt.db', 0)", "ok:ckpt" },
+        { "o('ro.db', 1)", "which a read-only open cannot read — open it without {readonly: true} to convert it, or fs.copyFile" },
+        { "o(G, 1)", "which a read-only open cannot read — fs.copyFile" },
+        { "o(G, 0)", "outside what this sandbox lets you write" },
+        { "(fs.copyFileSync(G, 'g.db'), fs.copyFileSync(G + '-wal', 'g.db-wal'), o('g.db', 0))", "ok:gbase,ginwal" },
+        { "o('w444.db', 0)", "this file is read-only, so it cannot be converted" },
+        { "o('bigw.db', 0)", "database or disk is full" },
+        { "o('symw.db', 0)", "disk I/O error" },
+        { "o('fifow.db', 0)", "disk I/O error" },
+        { "o('psw.db', 0)", "sqlite('psw.db'): not a usable SQLite database" },
+        { "o('bomb.db', 0)", "sqlite('bomb.db'): not a usable SQLite database (database disk image is malformed)" },
+        { "(D = sqlite('mid.db'), fs.copyFileSync('ro.db-wal', 'mid.db-wal'), D.query('select v from s')[0].v)",
+          "db.query: unable to open database file" },
+        { "(fs.unlinkSync('mid.db-wal'), walhdr('mid.db'), D.query('select v from s')[0].v)",
+          "db.query: unable to open database file" },
+        { "o('capw.db', 0)", "database or disk is full" },
+    };
+    size_t n = sizeof t / sizeof t[0] - (full ? 0 : 1);
+    int k = snprintf(code, sizeof code,
+        "var D, x, G = '%s';"
+        "function m(f){try{return 'ok:' + f()}catch(e){return e.message}}"
+        "function o(p, ro){var d = sqlite(p, {readonly: !!ro});"
+        " try {return d.query(\"select group_concat(v) g from s where typeof(v) = 'text'\")[0].g} finally {d.close()}}"
+        "function w(p, s){var d = sqlite(p); try {return d.exec(s)} finally {d.close()}}"
+        "function walhdr(p){var b = fs.readFileSync(p, {bytes: true}); b[18] = 2; b[19] = 2; b[27]++; fs.writeFileSync(p, b)}"
+        "[", g);
+    for (size_t i = 0; i < n; i++)
+        k += snprintf(code + k, sizeof code - (size_t)k, "%sm(() => %s)", i ? "," : "", t[i].expr);
+    snprintf(code + k, sizeof code - (size_t)k, "].join('\\n')");
+    const char *reads[] = { rog };
+    RunToolReq req = plan(row, fe, scratch);
+    req.read_paths = reads;
+    req.read_count = 1;
+    int status;
+    char *r = js(&req, code, NULL, &status);
+    int ok = r && status == 0;
+    char *line = r, *next;
+    for (size_t i = 0; ok && i < n; i++, line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        else next = line + strlen(line);
+        /* in the mount namespace a read-only grant is a read-only bind: the
+         * path check lets the write through, and the file is read-only */
+        const char *want = fe == FE_MOUNTNS && i == 7 ? "this file is read-only" : t[i].want;
+        int good = strstr(line, want) != NULL && !strstr(line, "SECRET") &&
+                   (strncmp(t[i].want, "ok:", 3) == 0 || strncmp(line, "ok:", 3) != 0);
+        if (!good) printf("    wal (%s) row %zu %s:\n      got  %s\n      want %s\n", row, i, t[i].expr,
+                          line, want);
+        ok = good;
+    }
+    if (!r || status != 0) printf("    wal (%s): status=%d %s\n", row, status, r ? r : "(null)");
+    free(r);
+    /* on disk: what was converted, what was left exactly as it was */
+    char a[300], b[300];
+    int d_conv, d_ckpt, d_g, d_ro, d_grant, d_444, d_big, d_key, d_bad, d_mid, d_cap = 1;
+    wsp(p, sizeof p, "conv.db");  wsp(q, sizeof q, "conv.db-wal");
+    d_conv = hdr19(p) == 11 && fsize(q) < 0;
+    wsp(p, sizeof p, "ckpt.db");  wsp(q, sizeof q, "ckpt.db-wal");
+    d_ckpt = hdr19(p) == 11 && fsize(q) < 0;
+    wsp(p, sizeof p, "g.db");     wsp(q, sizeof q, "g.db-wal");
+    d_g = hdr19(p) == 11 && fsize(q) < 0;
+    wsp(p, sizeof p, "ro.db");    snprintf(a, sizeof a, "%s/ro.save", outside);
+    wsp(q, sizeof q, "ro.db-wal"); snprintf(b, sizeof b, "%s/ro.save-wal", outside);
+    d_ro = same(p, a) && same(q, b) && !exists(ws, "ro.db-journal");
+    snprintf(a, sizeof a, "%s/g.save", outside);  snprintf(b, sizeof b, "%s/g.save-wal", outside);
+    snprintf(q, sizeof q, "%s-wal", g);
+    DIR *dir = opendir(rog);
+    int entries = 0;
+    for (struct dirent *e; dir && (e = readdir(dir)); ) entries += e->d_name[0] != '.';
+    if (dir) closedir(dir);
+    d_grant = same(g, a) && same(q, b) && entries == 2;
+    wsp(p, sizeof p, "w444.db");  snprintf(a, sizeof a, "%s/w444.save", outside);
+    d_444 = same(p, a) && exists(ws, "w444.db-wal");
+    wsp(p, sizeof p, "bigw.db");  wsp(q, sizeof q, "bigw.db-wal");
+    d_big = hdr19(p) == 22 && fsize(q) == 67LL << 20;
+    FILE *kf = fopen(key, "r");
+    char kb[32] = "";
+    if (kf) { if (!fgets(kb, sizeof kb, kf)) kb[0] = '\0'; fclose(kf); }
+    struct stat st;
+    wsp(p, sizeof p, "symw.db-wal");
+    wsp(q, sizeof q, "fifow.db-wal");
+    d_key = !strcmp(kb, "KEYSECRET\n") && lstat(p, &st) == 0 && S_ISLNK(st.st_mode) &&
+            lstat(q, &st) == 0 && S_ISFIFO(st.st_mode);
+    wsp(p, sizeof p, "psw.db-wal");  wsp(q, sizeof q, "bomb.db-wal");
+    wsp(a, sizeof a, "psw.db");      wsp(b, sizeof b, "bomb.db");
+    d_bad = fsize(p) == 32 + 24 + 1024 && fsize(q) == 32 + 24 + 4096 && hdr19(a) == 22 &&
+            hdr19(b) == 22 && fsize(b) < (1 << 20);
+    d_mid = !exists(ws, "mid.db-wal");
+    if (full) {
+        wsp(p, sizeof p, "capw.db");  wsp(q, sizeof q, "capw.db-wal");
+        d_cap = hdr19(p) == 22 && fsize(p) <= 64LL << 20 && fsize(p) >= cap_db && fsize(q) == cap_wal;
+        sqlite3 *h;   /* a normal SQLite outside reads every committed frame */
+        char *val = NULL;
+        sqlite3_stmt *stp;
+        if (d_cap && sqlite3_open(p, &h) == SQLITE_OK) {
+            if (sqlite3_prepare_v2(h, "select v from s where typeof(v) = 'text'", -1, &stp, NULL) == SQLITE_OK &&
+                sqlite3_step(stp) == SQLITE_ROW)
+                val = strdup((const char *)sqlite3_column_text(stp, 0));
+            sqlite3_finalize(stp);
+            sqlite3_close(h);
+        }
+        d_cap = val && !strcmp(val, "capmark");
+        free(val);
+        unlink(p), unlink(q);
+    }
+    int shm = any_shm(ws) + any_shm(rog);
+    int disk = d_conv && d_ckpt && d_g && d_ro && d_grant && d_444 && d_big && d_key && d_bad && d_mid &&
+               d_cap && shm == 0;
+    if (!disk) printf("    wal (%s) on disk: conv %d ckpt %d copy %d ro %d grant %d 444 %d big %d key %d"
+                      " bad %d mid %d cap %d, -shm files %d\n", row, d_conv, d_ckpt, d_g, d_ro, d_grant,
+                      d_444, d_big, d_key, d_bad, d_mid, d_cap, shm);
+    wsp(p, sizeof p, "symw.db-wal");  unlink(p);
+    wsp(p, sizeof p, "fifow.db-wal"); unlink(p);
+    assert(ok && disk);
 }
 
 /* A grant of one file outside, reached through a symlinked directory: the
@@ -487,20 +769,40 @@ static void spill_rows(const char *row, FilesEnforcer fe, int negative) {
 
 /* The deadline: a statement that never ends is stopped inside SQLite by
  * the progress handler at the in-script deadline (1 s before the broker's
- * kill at 2 s), and comes back as the script's timeout. */
+ * kill at 2 s), and comes back as the script's timeout.
+ * The same call first opens a WAL database another program has open (a
+ * WAL connection that has read, holding its shared lock): converting takes
+ * the exclusive lock first, so the open is BUSY once the busy handler gives
+ * up near the deadline, and that program's file and state are untouched.
+ * The lock is SQLite's own (pagerOpenWal takes it before it opens the
+ * -wal): no guard of ours to remove; the row proves the spec's claim. */
 static void deadline_row(void) {
+    char p[300];
+    wsp(p, sizeof p, "busyw.db");
+    make_wal_db(p, "CREATE TABLE s(v); INSERT INTO s VALUES ('held')", NULL);
+    sqlite3 *h;
+    assert(sqlite3_open(p, &h) == SQLITE_OK);
+    assert(sqlite3_exec(h, "PRAGMA journal_mode = WAL; SELECT count(*) FROM s", 0, 0, 0) == SQLITE_OK);
     RunToolReq req = plan("basic", FE_CODE, scratch);
     req.timeout = 2;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int status;
-    char *r = js(&req, "sqlite(':memory:').query('with recursive c(n) as (select 1 union all"
+    char *r = js(&req, "try { sqlite('busyw.db') } catch (e) { fs.writeFileSync('busy.txt', e.message) }"
+                       "sqlite(':memory:').query('with recursive c(n) as (select 1 union all"
                        " select n+1 from c) select max(n) from c')", NULL, &status);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    char bp[300], busy[200] = "";
+    wsp(bp, sizeof bp, "busy.txt");
+    FILE *f = fopen(bp, "r");
+    if (f) { if (!fgets(busy, sizeof busy, f)) busy[0] = '\0'; fclose(f); }
     int ok = r && status == 1 && strstr(r, "timed out") && !strstr(r, "tool timed out (2s") &&
-             took < 1.9;
-    if (!ok) printf("    deadline: status=%d took=%.2fs %s\n", status, took, r ? r : "(null)");
+             took < 1.9 && strstr(busy, "sqlite('busyw.db'): database is locked") && hdr19(p) == 22 &&
+             sqlite3_exec(h, "INSERT INTO s VALUES ('after')", 0, 0, 0) == SQLITE_OK;
+    if (!ok) printf("    deadline: status=%d took=%.2fs hdr=%d busy=%s %s\n", status, took, hdr19(p), busy,
+                    r ? r : "(null)");
+    sqlite3_close(h);
     assert(ok);
     free(r);
 }
@@ -605,6 +907,7 @@ int main(void) {
     setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_BARE, 1);
     printf("  path check (FE_CODE)\n");
     reach_rows("basic", FE_CODE);
+    wal_rows("basic", FE_CODE, 1);
     grant_row();
     spill_rows("basic", FE_CODE, 0);
     spill_rows("basic", FE_CODE, 1);
@@ -620,6 +923,7 @@ int main(void) {
         setenv("CCLAW_SANDBOX_CAPS_MASK", MASK_LANDLOCK, 1);
         printf("  Landlock (FE_LANDLOCK)\n");
         reach_rows("basic", FE_LANDLOCK);
+        wal_rows("basic", FE_LANDLOCK, 0);
         spill_rows("basic", FE_LANDLOCK, 0);
         spill_rows("basic", FE_LANDLOCK, 1);
     }
@@ -630,6 +934,7 @@ int main(void) {
         unsetenv("CCLAW_SANDBOX_CAPS_MASK");
         printf("  mount namespace (FE_MOUNTNS)\n");
         reach_rows("standard", FE_MOUNTNS);
+        wal_rows("standard", FE_MOUNTNS, 0);
         spill_rows("standard", FE_MOUNTNS, 0);
     }
 

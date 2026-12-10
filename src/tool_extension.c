@@ -22,22 +22,23 @@ static int valid_name(const char *n) {
     return 1;
 }
 
-static char *sql_text(sqlite3 *db, const char *sql, const char *a1,
-                      const char *a2, const char *a3);
+static const char *sql_text(Arena *a, sqlite3 *db, const char *sql,
+                            const char *a1, const char *a2, const char *a3);
 
 /* ── extension_promote ──────────────────────────────────────────────── */
 
 /* Enumerate a validated bundle's declared contents for the approval prompt:
- * "adds N tools, M hooks, ..." plus agent names/sandboxes. Heap; caller frees. */
-static char *extension_manifest_enumerate(sqlite3 *db, const char *bundle_dir) {
+ * "adds N tools, M hooks, ..." plus agent names/sandboxes. */
+static const char *extension_manifest_enumerate(Arena *a, sqlite3 *db,
+                                                const char *bundle_dir) {
     char mpath[2*PATH_MAX];
     snprintf(mpath, sizeof(mpath), "%s/extension.json", bundle_dir);
     char *manifest = util_read_file(mpath, NULL);
-    if (!manifest) return strdup("(unreadable manifest)");
+    if (!manifest) return "(unreadable manifest)";
     /* Aggregate cap: per-value clipping alone let a many-key manifest produce
      * a ~45KB approval doc nobody reads. The whole summary is clipped once at
      * the end — a summary an approver cannot finish is not surfacing. */
-    char *out = sql_text(db,
+    const char *out = sql_text(a, db,
         "WITH s(t) AS (SELECT 'adds '"
         " || json_array_length(COALESCE(json_extract(?1,'$.tools'),'[]')) || ' tools, '"
         " || json_array_length(COALESCE(json_extract(?1,'$.hooks'),'[]')) || ' hooks, '"
@@ -132,142 +133,140 @@ static char *extension_manifest_enumerate(sqlite3 *db, const char *bundle_dir) {
         "            ELSE t END FROM s",
         manifest, NULL, NULL);
     free(manifest);
-    return out ? out : strdup("(enumeration failed)");
+    return out ? out : "(enumeration failed)";
 }
 
-static char *tool_extension_promote_handler(const char *arguments, void *user_data, int *is_error) {
+/* The call's work, on the call's arena (tool_arena_call owns it and copies
+ * the result out). TOOL_NO_RESULT is "parked". */
+static const char *promote_work(Arena *a, const char *arguments,
+                                void *user_data, int *is_error) {
     ToolExtensionCtx *ctx = (ToolExtensionCtx *)user_data;
-    if (!ctx || !ctx->db) return tool_fail(is_error, "error: extension_promote unavailable");
+    if (!ctx || !ctx->db) return tool_fail_a(a, is_error, "error: extension_promote unavailable");
 
-    char *name = tool_args_str(ctx->db, arguments, "name");
-    if (!valid_name(name)) {
-        free(name);
-        return tool_fail(is_error, "error: 'name' is required (no path separators)");
-    }
+    const char *name = tool_args_str_a(a, ctx->db, arguments, "name");
+    if (!valid_name(name))
+        return tool_fail_a(a, is_error, "error: 'name' is required (no path separators)");
 
     const char *ws = (ctx->workspace && ctx->workspace[0]) ? ctx->workspace : ".";
     char bundle[PATH_MAX], namebuf[256];
     snprintf(bundle, sizeof(bundle), "%s/extensions/%s", ws, name);
     snprintf(namebuf, sizeof(namebuf), "%s", name);
-    free(name);
 
     /* Eager validation: a bundle that can't install never parks. */
     char *err = NULL;
-    if (extension_manifest_validate(bundle, &err) != 0) {
-        char *m = tool_fail(is_error, "error: promote failed: %s", err ? err : "unknown");
-        free(err);
-        return m;
-    }
+    int invalid = extension_manifest_validate(bundle, &err) != 0;
+    const char *why = arena_strdup(a, err);
     free(err);
+    if (invalid)
+        return tool_fail_a(a, is_error, "error: promote failed: %s", why ? why : "unknown");
 
     /* Park an apply-approval carrying the bundle path + enumerated contents
      * so the approver sees what registers before any code does. */
-    char *summary = extension_manifest_enumerate(ctx->db, bundle);
-    char *args = sql_text(ctx->db,
+    const char *summary = extension_manifest_enumerate(a, ctx->db, bundle);
+    const char *args = sql_text(a, ctx->db,
         "SELECT json_object('name',?1,'bundle',?2,'summary',?3)",
         namebuf, bundle, summary);
-    free(summary);
-    if (!args) return tool_fail(is_error, "error: failed to build approval args");
+    if (!args) return tool_fail_a(a, is_error, "error: failed to build approval args");
 
+    /* A failed allocation reads as an absent summary; park nothing built on
+     * one. The arena is spent, so the refusal is a literal. */
+    if (a->oom) {
+        *is_error = 1;
+        return "error: out of memory";
+    }
     int64_t aid = approval_create(ctx->db, ctx->session_id,
         ctx->current_tool_call_id, "extension_promote", APPROVAL_PARK_REQUIRED,
         args, "apply");
-    free(args);
-    if (aid < 0) return tool_fail(is_error, "error: failed to create approval");
+    if (aid < 0) return tool_fail_a(a, is_error, "error: failed to create approval");
     session_set_state(ctx->db, ctx->session_id, "awaiting_approval");
-    return NULL; /* park */
+    return TOOL_NO_RESULT;
+}
+
+static char *tool_extension_promote_handler(const char *arguments, void *user_data, int *is_error) {
+    return tool_arena_call(promote_work, arguments, user_data, is_error);
 }
 
 /* ── extension_publish ──────────────────────────────────────────────── */
 
-static char *tool_extension_publish_handler(const char *arguments, void *user_data, int *is_error) {
+static const char *publish_work(Arena *a, const char *arguments,
+                                void *user_data, int *is_error) {
     ToolExtensionCtx *ctx = (ToolExtensionCtx *)user_data;
-    if (!ctx || !ctx->db) return tool_fail(is_error, "error: extension_publish unavailable");
+    if (!ctx || !ctx->db) return tool_fail_a(a, is_error, "error: extension_publish unavailable");
 
-    char *name = tool_args_str(ctx->db, arguments, "name");
-    if (!valid_name(name)) {
-        free(name);
-        return tool_fail(is_error, "error: 'name' is required");
-    }
+    const char *name = tool_args_str_a(a, ctx->db, arguments, "name");
+    if (!valid_name(name))
+        return tool_fail_a(a, is_error, "error: 'name' is required");
 
     sqlite3_stmt *st;
     if (sqlite3_prepare_v2(ctx->db,
             "UPDATE extensions SET published=1 WHERE name=?1 AND owner_agent=?2",
-            -1, &st, NULL) != SQLITE_OK) {
-        free(name);
-        return tool_fail(is_error, "error: publish failed (db)");
-    }
+            -1, &st, NULL) != SQLITE_OK)
+        return tool_fail_a(a, is_error, "error: publish failed (db)");
     sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 2, ctx->agent_name, -1, SQLITE_STATIC);
     int step = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) { free(name); return tool_fail(is_error, "error: publish failed (db)"); }
-    if (sqlite3_changes(ctx->db) == 0) {
-        char *m = tool_fail(is_error, "error: extension '%s' not found or not owned by you", name);
-        free(name);
-        return m;
-    }
-    char *m = tool_errf("published extension '%s'; other agents can now attach it.", name);
-    free(name);
-    return m;
+    if (step != SQLITE_DONE) return tool_fail_a(a, is_error, "error: publish failed (db)");
+    if (sqlite3_changes(ctx->db) == 0)
+        return tool_fail_a(a, is_error, "error: extension '%s' not found or not owned by you", name);
+    return tool_errf_a(a, "published extension '%s'; other agents can now attach it.", name);
+}
+
+static char *tool_extension_publish_handler(const char *arguments, void *user_data, int *is_error) {
+    return tool_arena_call(publish_work, arguments, user_data, is_error);
 }
 
 /* ── extension_attach ───────────────────────────────────────────────── */
 
-static char *tool_extension_attach_handler(const char *arguments, void *user_data, int *is_error) {
+static const char *attach_work(Arena *a, const char *arguments,
+                               void *user_data, int *is_error) {
     ToolExtensionCtx *ctx = (ToolExtensionCtx *)user_data;
-    if (!ctx || !ctx->db) return tool_fail(is_error, "error: extension_attach unavailable");
+    if (!ctx || !ctx->db) return tool_fail_a(a, is_error, "error: extension_attach unavailable");
 
-    char *name = tool_args_str(ctx->db, arguments, "name");
-    if (!valid_name(name)) {
-        free(name);
-        return tool_fail(is_error, "error: 'name' is required");
-    }
+    const char *name = tool_args_str_a(a, ctx->db, arguments, "name");
+    if (!valid_name(name))
+        return tool_fail_a(a, is_error, "error: 'name' is required");
 
     /* Trust boundary: attach only a published extension, or one you own. */
     sqlite3_stmt *st;
     if (sqlite3_prepare_v2(ctx->db,
             "SELECT 1 FROM extensions WHERE name=?1 AND (published=1 OR owner_agent=?2)",
-            -1, &st, NULL) != SQLITE_OK) {
-        free(name);
-        return tool_fail(is_error, "error: attach failed (db)");
-    }
+            -1, &st, NULL) != SQLITE_OK)
+        return tool_fail_a(a, is_error, "error: attach failed (db)");
     sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 2, ctx->agent_name, -1, SQLITE_STATIC);
     int visible = (sqlite3_step(st) == SQLITE_ROW);
     sqlite3_finalize(st);
-    if (!visible) {
-        char *m = tool_fail(is_error, "error: extension '%s' is not published and not owned by you", name);
-        free(name);
-        return m;
-    }
+    if (!visible)
+        return tool_fail_a(a, is_error, "error: extension '%s' is not published and not owned by you", name);
 
     if (sqlite3_prepare_v2(ctx->db,
             "INSERT INTO agent_extensions(agent_name, extension_name, enabled) "
             "VALUES(?1, ?2, 1) "
             "ON CONFLICT(agent_name, extension_name) DO UPDATE SET enabled=1",
-            -1, &st, NULL) != SQLITE_OK) {
-        free(name);
-        return tool_fail(is_error, "error: attach failed (db)");
-    }
+            -1, &st, NULL) != SQLITE_OK)
+        return tool_fail_a(a, is_error, "error: attach failed (db)");
     sqlite3_bind_text(st, 1, ctx->agent_name, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC);
     int step = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) { free(name); return tool_fail(is_error, "error: attach failed (db)"); }
-    char *m = tool_errf("attached extension '%s' to agent '%s'; its tools are callable "
-                "once granted (attach does not grant — use request_config).",
-                name, ctx->agent_name);
-    free(name);
-    return m;
+    if (step != SQLITE_DONE) return tool_fail_a(a, is_error, "error: attach failed (db)");
+    return tool_errf_a(a, "attached extension '%s' to agent '%s'; its tools are callable "
+                       "once granted (attach does not grant — use request_config).",
+                       name, ctx->agent_name);
+}
+
+static char *tool_extension_attach_handler(const char *arguments, void *user_data, int *is_error) {
+    return tool_arena_call(attach_work, arguments, user_data, is_error);
 }
 
 /* ── extension_list ─────────────────────────────────────────────────── */
 
-static char *tool_extension_list_handler(const char *arguments, void *user_data, int *is_error) {
+static const char *list_work(Arena *a, const char *arguments,
+                             void *user_data, int *is_error) {
     (void)arguments;
     ToolExtensionCtx *ctx = (ToolExtensionCtx *)user_data;
-    if (!ctx || !ctx->db) return tool_fail(is_error, "error: extension_list unavailable");
+    if (!ctx || !ctx->db) return tool_fail_a(a, is_error, "error: extension_list unavailable");
 
     /* Extensions visible to this agent (owned or published), each annotated
      * with whether the agent currently has it attached. Built with JSON1. */
@@ -281,15 +280,17 @@ static char *tool_extension_list_handler(const char *arguments, void *user_data,
             "FROM extensions e "
             "WHERE e.published=1 OR e.owner_agent=?1",
             -1, &st, NULL) != SQLITE_OK)
-        return tool_fail(is_error, "error: list failed (db)");
+        return tool_fail_a(a, is_error, "error: list failed (db)");
     sqlite3_bind_text(st, 1, ctx->agent_name, -1, SQLITE_STATIC);
-    char *out = NULL;
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        const char *v = (const char *)sqlite3_column_text(st, 0);
-        out = strdup(v ? v : "[]");
-    }
+    const char *out = NULL;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        out = arena_strdup(a, (const char *)sqlite3_column_text(st, 0));
     sqlite3_finalize(st);
-    return out ? out : strdup("[]");
+    return out ? out : "[]";
+}
+
+static char *tool_extension_list_handler(const char *arguments, void *user_data, int *is_error) {
+    return tool_arena_call(list_work, arguments, user_data, is_error);
 }
 
 /* ── extension_fork ─────────────────────────────────────────────────── */
@@ -303,18 +304,16 @@ static char *read_manifest(const char *bundle) {
 }
 
 /* One-row/one-text-column SQL helper (JSON1 as the JSON builder). */
-static char *sql_text(sqlite3 *db, const char *sql, const char *a1,
-                      const char *a2, const char *a3) {
+static const char *sql_text(Arena *a, sqlite3 *db, const char *sql,
+                            const char *a1, const char *a2, const char *a3) {
     sqlite3_stmt *s;
     if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK) return NULL;
     if (a1) sqlite3_bind_text(s, 1, a1, -1, SQLITE_STATIC);
     if (a2) sqlite3_bind_text(s, 2, a2, -1, SQLITE_STATIC);
     if (a3) sqlite3_bind_text(s, 3, a3, -1, SQLITE_STATIC);
-    char *out = NULL;
-    if (sqlite3_step(s) == SQLITE_ROW) {
-        const char *v = (const char *)sqlite3_column_text(s, 0);
-        if (v) out = strdup(v);
-    }
+    const char *out = NULL;
+    if (sqlite3_step(s) == SQLITE_ROW)
+        out = arena_strdup(a, (const char *)sqlite3_column_text(s, 0));
     sqlite3_finalize(s);
     return out;
 }
@@ -325,22 +324,20 @@ static char *sql_text(sqlite3 *db, const char *sql, const char *a1,
  * copy. The manifest name is rewritten to the fork's name, so a later
  * extension_promote registers the fork as its own extension instead of
  * colliding with the original. */
-static char *tool_extension_fork_handler(const char *arguments, void *user_data, int *is_error) {
+static const char *fork_work(Arena *a, const char *arguments,
+                             void *user_data, int *is_error) {
     ToolExtensionCtx *ctx = (ToolExtensionCtx *)user_data;
-    if (!ctx || !ctx->db) return tool_fail(is_error, "error: extension_fork unavailable");
+    if (!ctx || !ctx->db) return tool_fail_a(a, is_error, "error: extension_fork unavailable");
 
-    char *name = tool_args_str(ctx->db, arguments, "name");
-    char *as = tool_args_str(ctx->db, arguments, "as");
+    const char *name = tool_args_str_a(a, ctx->db, arguments, "name");
+    const char *as = tool_args_str_a(a, ctx->db, arguments, "as");
     char asbuf[128];
     if (!as || !as[0]) {
-        free(as);
         snprintf(asbuf, sizeof(asbuf), "%s-fork", name ? name : "");
-        as = strdup(asbuf);
+        as = asbuf;
     }
-    if (!valid_name(name) || !valid_name(as)) {
-        free(name); free(as);
-        return tool_fail(is_error, "error: 'name' (and optional 'as') must be plain names, no path separators");
-    }
+    if (!valid_name(name) || !valid_name(as))
+        return tool_fail_a(a, is_error, "error: 'name' (and optional 'as') must be plain names, no path separators");
 
     /* Resolve + visibility: published, or owned by this agent. */
     sqlite3_stmt *s;
@@ -360,40 +357,30 @@ static char *tool_extension_fork_handler(const char *arguments, void *user_data,
         }
         sqlite3_finalize(s);
     }
-    if (!src[0]) {
-        char *m = tool_fail(is_error, "error: extension '%s' is not registered", name);
-        free(name); free(as);
-        return m;
-    }
-    if (!visible) {
-        char *m = tool_fail(is_error, "error: extension '%s' is not visible to you "
-                       "(not published or yours)", name);
-        free(name); free(as);
-        return m;
-    }
+    if (!src[0])
+        return tool_fail_a(a, is_error, "error: extension '%s' is not registered", name);
+    if (!visible)
+        return tool_fail_a(a, is_error, "error: extension '%s' is not visible to you "
+                           "(not published or yours)", name);
 
     const char *ws = (ctx->workspace && ctx->workspace[0]) ? ctx->workspace : ".";
     char dest[PATH_MAX];
     snprintf(dest, sizeof(dest), "%s/extensions/%s", ws, as);
     struct stat st;
-    if (stat(dest, &st) == 0) {
-        char *m = tool_fail(is_error, "error: draft '%s' already exists at extensions/%s", as, as);
-        free(name); free(as);
-        return m;
+    if (stat(dest, &st) == 0)
+        return tool_fail_a(a, is_error, "error: draft '%s' already exists at extensions/%s", as, as);
+    /* A failed allocation reads as an absent argument; write no draft built
+     * on one. The arena is spent, so the refusal is a literal. */
+    if (a->oom) {
+        *is_error = 1;
+        return "error: out of memory";
     }
-    if (util_mkdir_p(dest) != 0) {
-        char *m = tool_fail(is_error, "error: cannot create %s", dest);
-        free(name); free(as);
-        return m;
-    }
+    if (util_mkdir_p(dest) != 0)
+        return tool_fail_a(a, is_error, "error: cannot create %s", dest);
 
     /* Flat copy of regular files (bundles are flat: handler .qjs + json). */
     DIR *d = opendir(src);
-    if (!d) {
-        char *m = tool_fail(is_error, "error: cannot read source bundle %s", src);
-        free(name); free(as);
-        return m;
-    }
+    if (!d) return tool_fail_a(a, is_error, "error: cannot read source bundle %s", src);
     int copied = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -405,40 +392,34 @@ static char *tool_extension_fork_handler(const char *arguments, void *user_data,
         if (util_copy_file(sp, dp, 0644) == 0) copied++;
     }
     closedir(d);
-    if (copied == 0) {
-        char *m = tool_fail(is_error, "error: source bundle %s had no files", src);
-        free(name); free(as);
-        return m;
-    }
+    if (copied == 0)
+        return tool_fail_a(a, is_error, "error: source bundle %s had no files", src);
 
     /* Manifest: rewrite the name so a later promote registers the fork as
      * its own extension. Every registered extension has a real manifest
      * (extension_install requires one), so a missing one is an error. */
     char *manifest = read_manifest(dest);
-    if (!manifest) {
-        char *m = tool_fail(is_error, "error: source bundle %s has no extension.json", src);
-        free(name); free(as);
-        return m;
-    }
-    char *rewritten = sql_text(ctx->db, "SELECT json_set(?1,'$.name',?2);",
-                               manifest, as, NULL);
+    if (!manifest)
+        return tool_fail_a(a, is_error, "error: source bundle %s has no extension.json", src);
+    const char *rewritten = sql_text(a, ctx->db, "SELECT json_set(?1,'$.name',?2);",
+                                     manifest, as, NULL);
     free(manifest);
     if (rewritten) {
         char mpath[2*PATH_MAX];
         snprintf(mpath, sizeof(mpath), "%s/extension.json", dest);
         FILE *f = fopen(mpath, "w");
         if (f) { fputs(rewritten, f); fclose(f); }
-        free(rewritten);
     }
 
-    char *m = tool_errf("forked extension '%s' into workspace draft extensions/%s "
-                "(%d files). Edit it there; test a channel fork offline with "
-                "`cclaw --channel <name> --harness <scenario.json>`; then "
-                "extension_promote name='%s' registers it under your ownership.",
-                name, as, copied, as);
-    free(name);
-    free(as);
-    return m;
+    return tool_errf_a(a, "forked extension '%s' into workspace draft extensions/%s "
+                       "(%d files). Edit it there; test a channel fork offline with "
+                       "`cclaw --channel <name> --harness <scenario.json>`; then "
+                       "extension_promote name='%s' registers it under your ownership.",
+                       name, as, copied, as);
+}
+
+static char *tool_extension_fork_handler(const char *arguments, void *user_data, int *is_error) {
+    return tool_arena_call(fork_work, arguments, user_data, is_error);
 }
 
 /* ── registration ───────────────────────────────────────────────────── */

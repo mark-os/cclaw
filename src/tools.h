@@ -180,6 +180,14 @@ char *tool_errf(const char *fmt, ...);
 char *tool_fail(int *is_error, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 
+/* tool_errf and tool_fail with the message in the arena. They truncate at
+ * 512 bytes like the heap forms, so a handler converted to an arena answers
+ * exactly what it did before. is_error is never NULL (a ToolArenaFn's). */
+const char *tool_errf_a(Arena *a, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+const char *tool_fail_a(Arena *a, int *is_error, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
 /* A handler that does its work on an arena: every string it builds lives
  * until the call returns, so it has no per-string free and may return from
  * anywhere. Returns the result text — arena memory or a literal, never the

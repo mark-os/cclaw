@@ -61,6 +61,32 @@ char *tool_fail(int *is_error, const char *fmt, ...) {
     return strdup(buf);
 }
 
+/* The 512-byte buffer is deliberate: it is the heap forms', so a handler
+ * moved onto an arena keeps every message byte for byte, truncation
+ * included. */
+static const char *vfmt_a(Arena *a, const char *fmt, va_list ap) {
+    char buf[512];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    return arena_strdup(a, buf);
+}
+
+const char *tool_errf_a(Arena *a, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const char *m = vfmt_a(a, fmt, ap);
+    va_end(ap);
+    return m;
+}
+
+const char *tool_fail_a(Arena *a, int *is_error, const char *fmt, ...) {
+    *is_error = 1;
+    va_list ap;
+    va_start(ap, fmt);
+    const char *m = vfmt_a(a, fmt, ap);
+    va_end(ap);
+    return m;
+}
+
 int tools_register(ToolRegistry *reg, const char *name, const char *description,
                    const char *parameters_json, ToolHandlerFn handler, void *user_data) {
     if (!reg || !name || reg->count >= TOOLS_MAX) return -1;

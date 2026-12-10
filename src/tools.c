@@ -23,6 +23,23 @@ char *tool_errf(const char *fmt, ...) {
     return strdup(buf);
 }
 
+const char TOOL_NO_RESULT[1] = "";
+
+char *tool_arena_call(ToolArenaFn fn, const char *arguments, void *user_data,
+                      int *is_error) {
+    int unused = 0;
+    if (!is_error) is_error = &unused;
+    Arena a = {0};
+    const char *result = fn(&a, arguments, user_data, is_error);
+    char *out = NULL;
+    if (result != TOOL_NO_RESULT) {
+        if (result && !a.oom) out = strdup(result);
+        if (!out) out = tool_fail(is_error, "error: out of memory");
+    }
+    arena_free(&a);
+    return out;
+}
+
 int tool_timeout_clamp(int requested, int def) {
     int t = requested > 0 ? requested : def;
     return t > TOOL_TIMEOUT_MAX_SEC ? TOOL_TIMEOUT_MAX_SEC : t;

@@ -6,6 +6,7 @@
  * The spine every tool module registers into.
  */
 
+#include "arena.h"
 #include "llm.h"
 #include "sqlite3.h"
 #include <stddef.h>
@@ -178,5 +179,32 @@ char *tool_errf(const char *fmt, ...);
  * has to guess from the prose. */
 char *tool_fail(int *is_error, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+
+/* A handler that does its work on an arena: every string it builds lives
+ * until the call returns, so it has no per-string free and may return from
+ * anywhere. Returns the result text — arena memory or a literal, never the
+ * caller's to free. NULL is never a result here: the arena hands out NULL
+ * when it is out of memory, so a tool whose NULL-result protocol applies
+ * (parked, launched async) says so with TOOL_NO_RESULT. is_error is never
+ * NULL. */
+typedef const char *(*ToolArenaFn)(Arena *a, const char *arguments,
+                                   void *user_data, int *is_error);
+
+/* "The work is under way and the answer comes later" — what a ToolArenaFn
+ * returns where a ToolHandlerFn would return NULL. Compared by address. */
+extern const char TOOL_NO_RESULT[];
+
+/* Run fn on a fresh arena and return its result the way a ToolHandlerFn
+ * must: as a heap copy, or NULL for TOOL_NO_RESULT. This is the one way out
+ * of the arena — a registered handler is a call to this and nothing else.
+ *
+ * An arena that ran out of memory answers "out of memory" whatever text fn
+ * returned: what was computed on a failed allocation is not to be trusted.
+ * TOOL_NO_RESULT is the exception, because by then the approval is parked or
+ * the child is running, and a second answer for that call would be wrong. So
+ * fn tests a->oom itself before any write: NULL from the arena reads the
+ * same as "no such row", and nothing here can undo a write made on it. */
+char *tool_arena_call(ToolArenaFn fn, const char *arguments, void *user_data,
+                      int *is_error);
 
 #endif

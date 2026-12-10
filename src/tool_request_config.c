@@ -123,8 +123,9 @@ static const char *errf(Arena *a, const char *fmt, const char *arg) {
 
 /* ── request_changes validation ─────────────────────────────────────────
  * All-or-nothing and typo-hostile: an unknown section or grant kind is an
- * error, never silently dropped. Returns a heap error string, or NULL with
- * *canon_out set to the canonical document (provider defaults filled). */
+ * error, never silently dropped. Returns an error string (arena memory or
+ * a literal), or NULL with *canon_out set to the canonical document
+ * (provider defaults filled). */
 
 static const struct { const char *key; const char *path; const char *kind; }
 GRANT_KINDS[] = {
@@ -1260,7 +1261,7 @@ static const char *filter_satisfied(Arena *a, sqlite3 *db, const char *agent,
 /* ── park paths ───────────────────────────────────────────────────────── */
 
 /* Park a request_changes approval carrying the canonical document. Returns
- * an error string on failure, or NULL to signal "parked". */
+ * an error string on failure, or TOOL_NO_RESULT once it is parked. */
 static const char *park_changes(Arena *a, RequestConfigCtx *ctx,
                                 const char *canon, const char *reason) {
     /* A denial stands: the same document denied earlier in this session is
@@ -1335,14 +1336,19 @@ static const char *park_changes(Arena *a, RequestConfigCtx *ctx,
         return "error: failed to create approval";
 
     session_set_state(ctx->db, ctx->session_id, "awaiting_approval");
-    return NULL; /* park */
+    return TOOL_NO_RESULT;
 }
 
-/* The call's work, on the call's arena. Returns the result text — arena
- * memory or a literal, never the caller's to free; handler() copies it out —
- * or NULL for "parked". */
-static const char *handle(Arena *a, RequestConfigCtx *ctx,
-                          const char *arguments, int *is_error) {
+/* The call's work, on the call's arena (tool_arena_call owns it and copies
+ * the result out). TOOL_NO_RESULT is "parked". */
+static const char *handle(Arena *a, const char *arguments, void *user_data,
+                          int *is_error) {
+    RequestConfigCtx *ctx = (RequestConfigCtx *)user_data;
+    if (!ctx || !ctx->db || !ctx->agent_name) {
+        *is_error = 1;
+        return "error: request_config unavailable";
+    }
+
     /* Optional reason — treat empty string as absent. */
     const char *reason = tool_args_str_a(a, ctx->db, arguments, "reason");
     if (reason && !reason[0]) reason = NULL;
@@ -1397,7 +1403,8 @@ static const char *handle(Arena *a, RequestConfigCtx *ctx,
                 rsn = arena_printf(a, "%s%s%s", reason ? reason : "",
                                    reason ? "\n" : "", removed);
             result = park_changes(a, ctx, kept, rsn);
-            if (result) *is_error = 1;
+            if (result == TOOL_NO_RESULT) return result;
+            *is_error = 1;
         }
     }
 
@@ -1409,22 +1416,7 @@ static const char *handle(Arena *a, RequestConfigCtx *ctx,
 }
 
 static char *handler(const char *arguments, void *user_data, int *is_error) {
-    RequestConfigCtx *ctx = (RequestConfigCtx *)user_data;
-    if (!ctx || !ctx->db || !ctx->agent_name)
-        return tool_fail(is_error, "error: request_config unavailable");
-
-    Arena a = {0};
-    const char *result = handle(&a, ctx, arguments, is_error);
-    /* The one way out of the arena. The dispatcher frees what it is handed,
-     * so the result leaves as a heap copy; NULL (parked) stays NULL. An arena
-     * that ran out of memory answers with that and nothing else: whatever
-     * was computed on a failed allocation is not to be trusted, and nothing
-     * was parked on it (park_changes). */
-    char *out = result && !a.oom ? strdup(result) : NULL;
-    if (a.oom || (result && !out))
-        out = tool_fail(is_error, "error: out of memory");
-    arena_free(&a);
-    return out;
+    return tool_arena_call(handle, arguments, user_data, is_error);
 }
 
 /* ── apply (shared by main.c apply_grant and admin grant-from-history) ── */

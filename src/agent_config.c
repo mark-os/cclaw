@@ -103,7 +103,8 @@ char *agent_build_system_prompt(sqlite3 *db, const char *agent_name,
     char *tool_section = NULL;
     size_t tool_len = 0;
     {
-        char *filter = session_effective_tool_filter(db, session_id);
+        char *filter = NULL;
+        session_effective_tool_filter(db, session_id, &filter);
         const char *tsql =
             "WITH visible AS ("
             "  SELECT t.name, COALESCE(t.description,'') AS description,"

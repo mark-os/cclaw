@@ -38,7 +38,8 @@ int agent_max_depth(sqlite3 *db) {
 static int spawn_filter_narrow(sqlite3 *db, int64_t launcher_sid,
                                const char *filter, char **out) {
     *out = NULL;
-    char *scope = session_effective_tool_filter(db, launcher_sid);
+    char *scope = NULL;
+    if (session_effective_tool_filter(db, launcher_sid, &scope) != 0) return -1;
     if (!scope) {
         *out = filter ? strdup(filter) : NULL;
         return (filter && !*out) ? -1 : 0;

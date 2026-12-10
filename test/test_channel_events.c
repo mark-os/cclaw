@@ -966,6 +966,11 @@ static int filter_is(char *got, const char *want) {
     return ok;
 }
 
+static int scope_is(sqlite3 *db, int64_t sid, const char *want) {
+    char *got = NULL;
+    return session_effective_tool_filter(db, sid, &got) == 0 && filter_is(got, want);
+}
+
 /* Unrouted chats. No channels row at all: the gate drops the message
  * (membership is not authority) and records no chat, but consumes the event.
  * Open door (channels.default_agent): a session for the actual chat_id, pinned
@@ -994,7 +999,7 @@ static void test_channel_events_unrouted(void) {
     assert(test_inbox_count(db, sid_stranger) == 1);
     assert(test_qi(db, "SELECT session_id FROM channel_chats"
                        " WHERE channel_name='adm' AND chat_id='999';") == sid_stranger);
-    assert(filter_is(session_effective_tool_filter(db, sid_stranger), NULL));
+    assert(scope_is(db, sid_stranger, NULL));
 
     test_event_insert(db, "adm", "message",
         "{\"chat_id\":\"888\",\"text\":\"hi\",\"sender_id\":\"888\","
@@ -1002,7 +1007,7 @@ static void test_channel_events_unrouted(void) {
     channel_consume_events(db);
     int64_t sid_admin = test_session_find(db, "adm", "888", "Assistant");
     assert(sid_admin > 0);
-    assert(filter_is(session_effective_tool_filter(db, sid_admin), NULL));
+    assert(scope_is(db, sid_admin, NULL));
 
     fixture_done(db);
 }
@@ -1028,7 +1033,7 @@ static void test_tool_filter_gate_default(void) {
     int64_t sid = test_session_find(db, "adm", "999", "Assistant");
     assert(sid > 0);
     assert(filter_is(test_session_tool_filter(db, sid), NULL));  /* nothing copied */
-    assert(filter_is(session_effective_tool_filter(db, sid), "[\"file_read\"]"));
+    assert(scope_is(db, sid, "[\"file_read\"]"));
     assert(chat_tool_allowed(db, sid, "file_read") == 1);
     assert(chat_tool_allowed(db, sid, "shell_exec") == 0);
 
@@ -1038,7 +1043,7 @@ static void test_tool_filter_gate_default(void) {
     channel_consume_events(db);
     int64_t sid_a = test_session_find(db, "adm", "888", "Assistant");
     assert(sid_a > 0);
-    assert(filter_is(session_effective_tool_filter(db, sid_a), "[\"file_read\"]"));
+    assert(scope_is(db, sid_a, "[\"file_read\"]"));
 
     /* Copied once: a new default reaches new chats, not recorded ones. */
     assert(sqlite3_exec(db, "UPDATE channels SET default_tool_filter='[\"web_fetch\"]'"
@@ -1047,8 +1052,8 @@ static void test_tool_filter_gate_default(void) {
         "{\"chat_id\":\"1001\",\"text\":\"new here\",\"sender_id\":\"1001\"}");
     channel_consume_events(db);
     int64_t sid_n = test_session_find(db, "adm", "1001", "Assistant");
-    assert(filter_is(session_effective_tool_filter(db, sid_n), "[\"web_fetch\"]"));
-    assert(filter_is(session_effective_tool_filter(db, sid), "[\"file_read\"]"));
+    assert(scope_is(db, sid_n, "[\"web_fetch\"]"));
+    assert(scope_is(db, sid, "[\"file_read\"]"));
 
     /* Positive control: an explicit route on the same channel wins. */
     assert(test_binding_set_filtered(db, "adm", "777", "testagent",
@@ -1058,7 +1063,7 @@ static void test_tool_filter_gate_default(void) {
     channel_consume_events(db);
     int64_t sid_r = test_session_find(db, "adm", "777", "testagent");
     assert(sid_r > 0);
-    assert(filter_is(session_effective_tool_filter(db, sid_r), "[\"js_eval\"]"));
+    assert(scope_is(db, sid_r, "[\"js_eval\"]"));
 
     fixture_done(db);
 }
@@ -1077,13 +1082,13 @@ static void test_tool_filter_live(void) {
     channel_consume_events(db);
     int64_t sid = test_session_find(db, "fch", "u5", "testagent");
     assert(sid > 0);
-    assert(filter_is(session_effective_tool_filter(db, sid), NULL));
+    assert(scope_is(db, sid, NULL));
 
     assert(sqlite3_exec(db,
         "UPDATE channel_chats SET tool_filter='[\"file_read\"]'"
         " WHERE channel_name='fch' AND chat_id='u5';",
         NULL, NULL, NULL) == SQLITE_OK);
-    assert(filter_is(session_effective_tool_filter(db, sid), "[\"file_read\"]"));
+    assert(scope_is(db, sid, "[\"file_read\"]"));
     assert(chat_tool_allowed(db, sid, "shell_exec") == 0);
 
     /* /new (u5 is an admin): the fresh session is narrowed by the chat too. */
@@ -1093,7 +1098,7 @@ static void test_tool_filter_live(void) {
     int64_t fresh = test_session_find(db, "fch", "u5", "testagent");
     assert(fresh > sid);
     assert(filter_is(test_session_tool_filter(db, fresh), NULL));
-    assert(filter_is(session_effective_tool_filter(db, fresh), "[\"file_read\"]"));
+    assert(scope_is(db, fresh, "[\"file_read\"]"));
     /* The left-behind session is no longer the chat's: not narrowed by it. */
     assert(chat_tool_allowed(db, sid, "shell_exec") == 1);
 

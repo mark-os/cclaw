@@ -94,9 +94,12 @@ int session_tool_allowed(sqlite3 *db, int64_t session_id, const char *tool_name)
  * chat's filter applies to the next call. */
 int chat_tool_allowed(sqlite3 *db, int64_t session_id, const char *tool_name);
 
-/* sessions.tool_filter ∩ the pinned chat's tool_filter, as a JSON array; NULL
- * when neither has one. Heap. */
-char *session_effective_tool_filter(sqlite3 *db, int64_t session_id);
+/* sessions.tool_filter ∩ the pinned chat's tool_filter into *out, as a JSON
+ * array (heap); NULL when neither has one, which means unrestricted. -1 with
+ * *out NULL when the session's row could not be read: a caller that grants
+ * on the answer (a sub-agent's scope) must not take that NULL for "no
+ * filter". The callers that only describe the tools to the model may. */
+int session_effective_tool_filter(sqlite3 *db, int64_t session_id, char **out);
 
 /* Get branch from leaf→root for session. Returns entries in root→leaf order.
  * Caller must free returned array and entry string fields. Sets *count.

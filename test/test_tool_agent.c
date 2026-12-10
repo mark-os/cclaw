@@ -370,6 +370,33 @@ static void test_filter_empty_intersection_refused(void) {
     db_close(db);
 }
 
+/* A launcher whose scope cannot be read launches nothing. The lookup used to
+ * hand back NULL for "no filter" and for "the query failed" alike, and NULL
+ * is unrestricted: a filtered session whose row could not be read got a
+ * named sub-agent with every tool that agent has. Here the one read of the
+ * chat's filter is refused, as a locked or damaged table would refuse it. */
+static int deny_chat_filter(void *u, int op, const char *tbl, const char *col,
+                            const char *dbn, const char *trig) {
+    (void)u; (void)dbn; (void)trig;
+    return op == SQLITE_READ && tbl && col && !strcmp(tbl, "channel_chats") &&
+           !strcmp(col, "tool_filter") ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void test_unreadable_scope_refused(void) {
+    sqlite3 *db = setup_db();
+    int64_t p = filtered_parent(db, "[\"file_read\",\"launch_agent\"]");
+    AgentLaunchCtx ctx = {.db = db, .session_id = p};
+    int err = 0;
+    sqlite3_set_authorizer(db, deny_chat_filter, NULL);
+    char *r = tool_launch_agent_handler(
+        "{\"task\":\"w\",\"background\":true,\"name\":\"default\"}", &ctx, &err);
+    sqlite3_set_authorizer(db, NULL, NULL);
+    assert(r != NULL && err && strstr(r, "not launched"));
+    free(r);
+    assert(child_count(db, p) == 0);
+    db_close(db);
+}
+
 /* Depth 2: the grandchild inherits the child's already-narrowed scope. */
 static void test_filter_grandchild_inherits(void) {
     sqlite3 *db = setup_db();
@@ -409,6 +436,7 @@ int main(void) {
     RUN(test_default_worker_may_nest);
     RUN(test_tools_with_name_rejected);
     RUN(test_filter_empty_intersection_refused);
+    RUN(test_unreadable_scope_refused);
     RUN(test_filter_grandchild_inherits);
     return 0;
 }

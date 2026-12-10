@@ -762,15 +762,31 @@ int chat_tool_allowed(sqlite3 *db, int64_t session_id, const char *tool_name) {
     return allowed;
 }
 
-char *session_effective_tool_filter(sqlite3 *db, int64_t session_id) {
-    return db_scalar_text(db,
-        "SELECT CASE WHEN s.tool_filter IS NULL THEN c.tool_filter"
-        "            WHEN c.tool_filter IS NULL THEN s.tool_filter"
-        "            ELSE (SELECT json_group_array(f.value) FROM json_each(s.tool_filter) f"
-        "                   WHERE f.value IN (SELECT value FROM json_each(c.tool_filter)))"
-        "       END"
-        " FROM sessions s LEFT JOIN channel_chats c ON c.session_id = s.id"
-        " WHERE s.id=?1;", session_id);
+int session_effective_tool_filter(sqlite3 *db, int64_t session_id, char **out) {
+    *out = NULL;
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(db,
+            "SELECT CASE WHEN s.tool_filter IS NULL THEN c.tool_filter"
+            "            WHEN c.tool_filter IS NULL THEN s.tool_filter"
+            "            ELSE (SELECT json_group_array(f.value) FROM json_each(s.tool_filter) f"
+            "                   WHERE f.value IN (SELECT value FROM json_each(c.tool_filter)))"
+            "       END"
+            " FROM sessions s LEFT JOIN channel_chats c ON c.session_id = s.id"
+            " WHERE s.id=?1;", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, session_id);
+    /* The session's row is the answer; no row, or a value that could not
+     * be copied, is not "unrestricted". */
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        rc = 0;
+        if (sqlite3_column_type(st, 0) != SQLITE_NULL) {
+            const char *v = (const char *)sqlite3_column_text(st, 0);
+            if (!v || !(*out = strdup(v))) rc = -1;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc;
 }
 
 static int role_to_int(Role r) {

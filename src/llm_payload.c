@@ -820,7 +820,8 @@ static char *worker_tools_list(sqlite3 *db) {
  * advisory for the model. Caller frees. */
 static char *tool_scope(sqlite3 *db, int64_t session_id, const char *agent_name) {
     char *allowed = agent_name ? grants_json(db, agent_name, "tool") : NULL;
-    char *filter = session_effective_tool_filter(db, session_id);
+    char *filter = NULL;
+    session_effective_tool_filter(db, session_id, &filter);
     if (!filter) return allowed;
     if (!allowed) return filter;
     char *isect = json_intersect(db, allowed, filter);

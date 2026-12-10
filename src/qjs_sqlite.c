@@ -971,10 +971,8 @@ static int bind_one(JSContext *ctx, sqlite3_stmt *st, int i, JSValueConst v, con
         rc = sqlite3_bind_text64(st, i, s, n, SQLITE_TRANSIENT, SQLITE_UTF8);
         JS_FreeCString(ctx, s);
     } else {
-        const uint8_t *p = NULL;
-        size_t n = 0;
-        JSValue hold = JS_UNDEFINED;
-        int k = JS_IsObject(v) ? qjs_get_bytes(ctx, v, &p, &n, &hold) : 0;
+        QjsBytes b = { .buf = JS_UNDEFINED };
+        int k = JS_IsObject(v) ? qjs_get_bytes(ctx, v, &b) : 0;
         if (k <= 0) {
             JSValue g = JS_GetGlobalObject(ctx), date = JS_GetPropertyStr(ctx, g, "Date");
             int is_date = JS_IsObject(v) && JS_IsFunction(ctx, date) && JS_IsInstanceOf(ctx, v, date) > 0;
@@ -988,8 +986,12 @@ static int bind_one(JSContext *ctx, sqlite3_stmt *st, int i, JSValueConst v, con
                 : "cannot be stored (a number, string, boolean, null, BigInt or Uint8Array can)");
             return -1;
         }
-        rc = sqlite3_bind_blob64(st, i, p ? (const void *)p : "", n, SQLITE_TRANSIENT);
-        JS_FreeValue(ctx, hold);
+        /* SQLite copies them here and now, so the pointer is done with
+         * before the next parameter is read. */
+        const uint8_t *p = qjs_bytes_ptr(ctx, &b);
+        rc = p ? sqlite3_bind_blob64(st, i, p, b.len, SQLITE_TRANSIENT) : SQLITE_OK;
+        qjs_bytes_free(ctx, &b);
+        if (!p) return -1;
     }
     if (rc == SQLITE_OK) return 0;
     if (rc == SQLITE_TOOBIG)

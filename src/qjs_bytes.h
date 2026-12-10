@@ -21,12 +21,30 @@ JSValue qjs_new_uint8array_adopt(JSContext *ctx, uint8_t *buf, size_t len);
 /* A copy of n bytes as a new Uint8Array (js_malloc + adopt). */
 JSValue qjs_new_uint8array_copy(JSContext *ctx, const void *p, size_t n);
 
-/* The bytes in an ArrayBuffer itself, or in the window a typed array or a
- * DataView has on one. 1 with *p, *n set and *hold keeping the buffer alive
- * (free it with JS_FreeValue); 0 when v is none of these (nothing thrown);
- * -1 when its byteOffset/byteLength (getters a script can redefine) lie
- * outside the real buffer. *p may be NULL when *n is 0. */
-int qjs_get_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n, JSValue *hold);
+/* Bytes a script passed, by reference: the ArrayBuffer and a window on it.
+ * There is no pointer in it on purpose. Between an argument being read and
+ * its bytes being used, more of the script can run — the getter of a later
+ * option, a toString, the byteOffset of the next argument — and that code
+ * can free or move the buffer's memory (ab.transfer(), ab.resize()). A
+ * pointer taken before it would be read after free. */
+typedef struct {
+    JSValue buf;         /* the ArrayBuffer, kept alive */
+    size_t off, len;
+} QjsBytes;
+
+/* v as bytes: an ArrayBuffer itself, or the window a typed array or a
+ * DataView has on one. 1 with *b set (release with qjs_bytes_free); 0 when v
+ * is none of these (nothing thrown); -1 when its byteOffset/byteLength
+ * (getters a script can redefine) lie outside the real buffer. */
+int qjs_get_bytes(JSContext *ctx, JSValueConst v, QjsBytes *b);
+
+/* Where b's len bytes are now: never NULL for bytes that are there (also
+ * when len is 0), or NULL with a TypeError thrown when the buffer was
+ * detached or shrunk since qjs_get_bytes. Runs no script code. Call it after
+ * the last thing that can, and be done with the pointer before the next. */
+const uint8_t *qjs_bytes_ptr(JSContext *ctx, const QjsBytes *b);
+
+void qjs_bytes_free(JSContext *ctx, QjsBytes *b);
 
 /* v converted to a string, as UTF-8: JS_ToCStringLen, with each lone
  * surrogate (which QuickJS keeps, as an invalid three-byte sequence) made

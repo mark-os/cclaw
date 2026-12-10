@@ -463,8 +463,8 @@ done:
 }
 
 int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path, QjsFsData *d) {
-    *d = (QjsFsData){ .hold = JS_UNDEFINED };
-    int kind = qjs_get_bytes(ctx, v, &d->p, &d->n, &d->hold);
+    *d = (QjsFsData){ .bytes = { .buf = JS_UNDEFINED } };
+    int kind = qjs_get_bytes(ctx, v, &d->bytes);
     const char *refuse = kind < 0 ? "its byteOffset/byteLength lie outside its buffer"
         : kind == 0 && JS_IsObject(v) ? "content is an object — pass a string "
               "(JSON.stringify(obj) for data) or a Uint8Array/ArrayBuffer for bytes"
@@ -481,15 +481,19 @@ int qjs_fs_data(JSContext *ctx, JSValueConst v, const char *fn, const char *path
             return -1;
         }
         d->p = (const uint8_t *)d->str;
+        return 0;
     }
-    return 0;
+    d->n = d->bytes.len;
+    d->p = qjs_bytes_ptr(ctx, &d->bytes);
+    if (d->p) return 0;
+    qjs_bytes_free(ctx, &d->bytes);
+    return -1;
 }
 
 void qjs_fs_data_free(JSContext *ctx, QjsFsData *d) {
     if (d->str) JS_FreeCString(ctx, d->str);
-    JS_FreeValue(ctx, d->hold);
+    qjs_bytes_free(ctx, &d->bytes);
     d->str = NULL;
-    d->hold = JS_UNDEFINED;
 }
 
 /* ── Rearranging files: rename, copyFile, unlink, mkdir, rmdir, appendFile,

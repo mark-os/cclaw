@@ -164,6 +164,41 @@ static void test_js_crypto(void) {
     table("crypto", t, sizeof(t) / sizeof(t[0]));
 }
 
+/* A buffer freed or shrunk while a call is still reading its arguments is
+ * refused, not read. Before this commit qjs_get_bytes took the data pointer
+ * and then read byteOffset/byteLength — getters a script can define — and a
+ * call with two byte arguments held the first one's pointer while the
+ * second's getters ran; ab.transfer() in such a getter frees the memory, and
+ * the call then hashed, compared or decoded freed heap (each row returned a
+ * value where it now throws). DETACH frees `ab` from inside a getter of a
+ * second, innocent-looking argument. */
+#define DETACH "{buffer: new ArrayBuffer(8), byteLength: 8, get byteOffset() { ab.transfer(0); return 0 }}"
+
+static void test_buffer_freed_mid_call(void) {
+    static const Row t[] = {
+        { "var ab = new ArrayBuffer(4096);"
+          "crypto.hash('sha256', {buffer: ab, byteLength: 4096,"
+          " get byteOffset() { ab.transfer(0); return 0 }})", "outside its buffer", 1 },
+        { "var ab = new ArrayBuffer(4096);"
+          "new TextDecoder().decode({buffer: ab, byteOffset: 0,"
+          " get byteLength() { ab.transfer(0); return 4096 }})", "outside its buffer", 1 },
+        { "var ab = new ArrayBuffer(4096); crypto.hmac('sha256', new Uint8Array(ab), " DETACH ")",
+          "detached", 1 },
+        { "var ab = new ArrayBuffer(4096); crypto.hmac('sha256', ab, " DETACH ")", "detached", 1 },
+        { "var ab = new ArrayBuffer(4096); crypto.timingSafeEqual(new Uint8Array(ab), " DETACH ")",
+          "detached", 1 },
+        { "var ab = new ArrayBuffer(4096, {maxByteLength: 4096});"
+          "crypto.hmac('sha256', ab, {buffer: new ArrayBuffer(8), byteLength: 8,"
+          " get byteOffset() { ab.resize(16); return 0 }})", "resized", 1 },
+        /* Untouched buffers still read as before, DataView included. */
+        { "var u = new Uint8Array([9, 97, 98, 99, 9]);"
+          "[crypto.hash('sha256', u.subarray(1, 4)), crypto.hash('sha256', new DataView(u.buffer, 1, 3))].join()",
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad,"
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 0 },
+    };
+    table("freed mid-call", t, sizeof(t) / sizeof(t[0]));
+}
+
 /* hashFile streams in 16 KiB reads: a 100000-byte file hashes as its bytes
  * do. A placeholder is hashed as its text even with the secret loaded. */
 static void test_hash_file_and_secrets(void) {
@@ -194,6 +229,7 @@ int main(void) {
     RUN(test_sha256_vectors);
     RUN(test_hmac_vectors);
     RUN(test_js_crypto);
+    RUN(test_buffer_freed_mid_call);
     RUN(test_hash_file_and_secrets);
     assert(system("rm -rf " DIR) == 0);
     return 0;

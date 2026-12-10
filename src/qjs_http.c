@@ -200,14 +200,18 @@ static JSValue http_headers_object(JSContext *ctx, const char *raw, size_t len) 
  * or a file is scanned for placeholders: a file is not a way to inject a
  * secret, and a binary payload must go out unchanged. */
 
+/* A byte value of the request and where it goes: a part, or the body. */
+struct ReqBytes { QjsBytes b; int part; };
+#define REQ_BYTES_BODY (-1)
+
 typedef struct {
     JsHttpBody b;
     HttpUpload file;
     HttpMimePart *parts;
     char **own;               /* malloc'd strings the request points into */
     size_t n_own, cap_own;
-    JSValue *holds;           /* byte buffers the request points into */
-    size_t n_holds, cap_holds;
+    struct ReqBytes *bytes;   /* byte buffers the request sends from */
+    size_t n_bytes, cap_bytes;
     int *fds;
     size_t n_fds, cap_fds;
     int64_t file_bytes;       /* what the files of the request come to */
@@ -230,12 +234,6 @@ static char *keep_str(ReqBody *rb, char *s) {
     return rb->own[rb->n_own++] = s;
 }
 
-static int keep_val(ReqBody *rb, JSValue v) {
-    if (grow((void **)&rb->holds, &rb->cap_holds, rb->n_holds, sizeof(JSValue))) return -1;
-    rb->holds[rb->n_holds++] = v;
-    return 0;
-}
-
 static int keep_fd(ReqBody *rb, int fd) {
     if (grow((void **)&rb->fds, &rb->cap_fds, rb->n_fds, sizeof(int))) return -1;
     rb->fds[rb->n_fds++] = fd;
@@ -244,10 +242,10 @@ static int keep_fd(ReqBody *rb, int fd) {
 
 static void req_body_free(JSContext *ctx, ReqBody *rb) {
     for (size_t i = 0; i < rb->n_own; i++) free(rb->own[i]);
-    for (size_t i = 0; i < rb->n_holds; i++) JS_FreeValue(ctx, rb->holds[i]);
+    for (size_t i = 0; i < rb->n_bytes; i++) qjs_bytes_free(ctx, &rb->bytes[i].b);
     for (size_t i = 0; i < rb->n_fds; i++) close(rb->fds[i]);
     free(rb->own);
-    free(rb->holds);
+    free(rb->bytes);
     free(rb->fds);
     free(rb->parts);
     memset(rb, 0, sizeof(*rb));
@@ -304,18 +302,44 @@ static int open_upload(JSContext *ctx, ReqBody *rb, const char *what, const char
     return fd;
 }
 
-static int body_bytes(JSContext *ctx, ReqBody *rb, JSValueConst v, const char **p, size_t *n) {
-    JSValue hold;
-    int k = qjs_get_bytes(ctx, v, (const uint8_t **)p, n, &hold);
+/* v as the bytes of the body or of parts[part]: noted here, pointed at by
+ * req_body_settle. 1, 0 when v is not bytes, -1 as qjs_get_bytes. */
+static int body_bytes(JSContext *ctx, ReqBody *rb, JSValueConst v, int part) {
+    QjsBytes b;
+    int k = qjs_get_bytes(ctx, v, &b);
     if (k <= 0) return k;
-    if (keep_val(rb, hold)) { JS_FreeValue(ctx, hold); JS_ThrowOutOfMemory(ctx); return -1; }
-    if (!*p) *p = "";
+    if (grow((void **)&rb->bytes, &rb->cap_bytes, rb->n_bytes, sizeof(struct ReqBytes))) {
+        qjs_bytes_free(ctx, &b);
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    rb->bytes[rb->n_bytes++] = (struct ReqBytes){ b, part };
     return 1;
+}
+
+/* Point the request at its byte values. Last in the parse, because the rest
+ * of it reads the script's options — getters, any of which may have freed
+ * or moved a buffer read before it — and nothing of the script runs between
+ * here and the bytes being sent. -1 with the error thrown. */
+static int req_body_settle(JSContext *ctx, ReqBody *rb) {
+    for (size_t i = 0; i < rb->n_bytes; i++) {
+        const struct ReqBytes *q = &rb->bytes[i];
+        const char *p = (const char *)qjs_bytes_ptr(ctx, &q->b);
+        if (!p) return -1;
+        if (q->part == REQ_BYTES_BODY) {
+            rb->b.data = p;
+            rb->b.data_len = q->b.len;
+        } else {
+            rb->parts[q->part].data = p;
+            rb->parts[q->part].data_len = q->b.len;
+        }
+    }
+    return 0;
 }
 
 static int set_body(JSContext *ctx, ReqBody *rb, JSValueConst v, unsigned char *used,
                     char *errbuf, size_t errcap) {
-    int k = body_bytes(ctx, rb, v, &rb->b.data, &rb->b.data_len);
+    int k = body_bytes(ctx, rb, v, REQ_BYTES_BODY);
     if (k < 0 || (k == 0 && JS_IsObject(v))) {
         JS_ThrowTypeError(ctx, k < 0 ? "http_request: body: its byteOffset/byteLength lie outside"
                                        " its buffer"
@@ -395,11 +419,12 @@ static int set_form(JSContext *ctx, ReqBody *rb, JSValueConst form, size_t *cap,
         char what[96];
         snprintf(what, sizeof(what), "form.%.60s", key ? key : "?");
         if (key) JS_FreeCString(ctx, key);
-        int k = rc ? 0 : body_bytes(ctx, rb, v, &p->data, &p->data_len);
+        int part = p ? (int)(p - rb->parts) : 0;
+        int k = rc ? 0 : body_bytes(ctx, rb, v, part);
         if (!rc && k == 0 && JS_IsObject(v)) {
             JSValue b = JS_GetPropertyStr(ctx, v, "bytes");
             int bad = 0;
-            k = body_bytes(ctx, rb, b, &p->data, &p->data_len);
+            k = body_bytes(ctx, rb, b, part);
             JS_FreeValue(ctx, b);
             if (k > 0) {
                 p->filename = opt_prop(ctx, rb, v, "name", what, &bad);
@@ -498,6 +523,7 @@ static int req_body_parse(JSContext *ctx, JSValueConst opts, ReqBody *rb, unsign
             rc = -1;
         }
     }
+    if (!rc) rc = req_body_settle(ctx, rb);
     JS_FreeValue(ctx, body);
     JS_FreeValue(ctx, body_file);
     JS_FreeValue(ctx, form);

@@ -27,19 +27,18 @@ JSValue qjs_new_uint8array_copy(JSContext *ctx, const void *p, size_t n) {
     return qjs_new_uint8array_adopt(ctx, b, n);
 }
 
-int qjs_get_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n, JSValue *hold) {
+int qjs_get_bytes(JSContext *ctx, JSValueConst v, QjsBytes *b) {
     size_t size = 0;
-    *hold = JS_UNDEFINED;
+    *b = (QjsBytes){ .buf = JS_UNDEFINED };
     if (!JS_IsObject(v)) return 0;
-    uint8_t *d = JS_GetArrayBuffer(ctx, &size, v);
-    if (d || !JS_HasException(ctx)) {
-        *p = d; *n = size; *hold = JS_DupValue(ctx, v);
+    if (JS_GetArrayBuffer(ctx, &size, v) || !JS_HasException(ctx)) {
+        b->buf = JS_DupValue(ctx, v);
+        b->len = size;
         return 1;
     }
     JS_FreeValue(ctx, JS_GetException(ctx));
     JSValue buf = JS_GetPropertyStr(ctx, v, "buffer");
-    d = JS_GetArrayBuffer(ctx, &size, buf);
-    if (!d && JS_HasException(ctx)) {
+    if (!JS_GetArrayBuffer(ctx, &size, buf) && JS_HasException(ctx)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, buf);
         return 0;
@@ -51,12 +50,38 @@ int qjs_get_bytes(JSContext *ctx, JSValueConst v, const uint8_t **p, size_t *n, 
         JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, o);
     JS_FreeValue(ctx, l);
+    /* The buffer is measured after those two reads, not before: they are
+     * getters a script can redefine, and one that detaches or shrinks the
+     * buffer must find the window checked against what is left of it. */
+    if (!JS_GetArrayBuffer(ctx, &size, buf) && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        size = 0;
+        len = -1;
+    }
     if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > size) {
         JS_FreeValue(ctx, buf);
         return -1;
     }
-    *p = d ? d + off : d; *n = (size_t)len; *hold = buf;
+    b->buf = buf;
+    b->off = (size_t)off;
+    b->len = (size_t)len;
     return 1;
+}
+
+const uint8_t *qjs_bytes_ptr(JSContext *ctx, const QjsBytes *b) {
+    size_t size = 0;
+    const uint8_t *d = JS_GetArrayBuffer(ctx, &size, b->buf);
+    if (!d && JS_HasException(ctx)) return NULL;    /* detached: its TypeError */
+    if (b->off + b->len > size) {
+        JS_ThrowTypeError(ctx, "the buffer was resized while its bytes were being read");
+        return NULL;
+    }
+    return d ? d + b->off : (const uint8_t *)"";
+}
+
+void qjs_bytes_free(JSContext *ctx, QjsBytes *b) {
+    JS_FreeValue(ctx, b->buf);
+    b->buf = JS_UNDEFINED;
 }
 
 const char *qjs_to_utf8(JSContext *ctx, JSValueConst v, size_t *len) {
@@ -111,10 +136,8 @@ static size_t utf8_check(const uint8_t *s, size_t n) {
 static JSValue utf8_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     if (argc < 1 || JS_IsUndefined(argv[0])) return JS_NewString(ctx, "");
-    const uint8_t *p = NULL;
-    size_t n = 0;
-    JSValue hold;
-    int kind = qjs_get_bytes(ctx, argv[0], &p, &n, &hold);
+    QjsBytes b;
+    int kind = qjs_get_bytes(ctx, argv[0], &b);
     if (kind <= 0)
         return JS_ThrowTypeError(ctx, kind < 0
             ? "TextDecoder.decode: its byteOffset/byteLength lie outside its buffer"
@@ -122,11 +145,14 @@ static JSValue utf8_decode(JSContext *ctx, JSValueConst this_val, int argc, JSVa
               " (a string is already text)");
     int fatal = argc > 1 && JS_ToBool(ctx, argv[1]);
     int keep_bom = argc > 2 && JS_ToBool(ctx, argv[2]);
+    const uint8_t *p = qjs_bytes_ptr(ctx, &b);
+    size_t n = b.len;
+    if (!p) { qjs_bytes_free(ctx, &b); return JS_EXCEPTION; }
     if (!keep_bom && n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { p += 3; n -= 3; }
     size_t at = fatal ? utf8_check(p, n) : n;
     JSValue ret = at < n ? JS_ThrowTypeError(ctx, "TextDecoder: invalid UTF-8 at byte %zu", at)
                          : qjs_new_string_utf8(ctx, p, n);
-    JS_FreeValue(ctx, hold);
+    qjs_bytes_free(ctx, &b);
     return ret;
 }
 

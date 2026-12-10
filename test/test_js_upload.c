@@ -207,6 +207,12 @@ static void test_refusals(void) {
     sparse("huge.bin", (off_t)65 << 20);
     sparse("half.bin", (off_t)33 << 20);
     static const Row t[] = {
+        /* A form field's bytes freed by a later field's getter: refused
+         * before anything is sent. It used to go out as freed heap. */
+        { "var ab = new ArrayBuffer(4096);"
+          "http_request(U, {form: {a: new Uint8Array(ab),"
+          " b: {bytes: new Uint8Array(1), get name() { ab.transfer(0); return 'x' }}}})",
+          "detached", 1 },
         { "http_request(U, {body: 'a', body_file: D + '/x.png'})", "pass one", 1 },
         { "http_request(U, {body: 'a', form: {a: 'b'}})", "pass one", 1 },
         { "http_request(U, {form: {a: 'b'}, headers: {'Content-Type': 'multipart/form-data'}})",

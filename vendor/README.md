@@ -64,6 +64,14 @@ against a different version than it links to is not a supported combination.
   it the same way on 2026-10-26 (commit cd97c2b, issue #529), not yet in a
   release as of 2026-11-12 — drop this patch on the first refresh past that
   commit.
+- **Local patch (backport): `JS_ToCStringLen2` leaks its string on OOM.** The
+  function takes a reference to the string, and when the UTF-8 copy cannot be
+  allocated (a non-ASCII string under a heap limit — `JSON.parse` of a large
+  file is how it showed up) the `fail:` label returned without dropping it, so
+  the string outlived the runtime. One line, `JS_FreeValue(ctx, val)` at
+  `fail:`, exactly as upstream master has it (checked 2026-12-10; the function
+  is otherwise identical). Found by `test_qjs_host_eval` under ASan. Drop on
+  the first refresh that includes it.
 - **Local edit: `CONFIG_ATOMICS` is not defined.** Upstream defines it
   unconditionally near the top of `quickjs.c`; here that block is a comment.
   No JS runtime in cclaw has a second thread and `quickjs-libc.c` (workers)

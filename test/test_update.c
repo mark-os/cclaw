@@ -191,6 +191,68 @@ static void test_verify_events(void) {
     sqlite3_close(db);
 }
 
+/* Dead starts with no update armed: the third start in a row tells the
+ * operator once and undoes nothing. A clean exit takes its own start back
+ * until then; after the notice only a finished turn ends the run, so neither
+ * the starts that follow nor a clean restart say it again. */
+static void test_dead_starts_notice(void) {
+    sqlite3 *db = test_db_open(":memory:");
+    char *def = config_get(db, "default_agent");
+    const char *agent = def && def[0] ? def : "bot";
+    db_agent_upsert(db, agent, NULL, NULL);
+    int64_t sid = session_create(db, "chat", agent, -1, 0);
+    free(def);
+#define DEAD()  ((int)test_qi(db, "SELECT CAST(value AS INTEGER) FROM config WHERE key='dead_starts'"))
+#define NOTES() ((int)test_qi(db, "SELECT COUNT(*) FROM inbox WHERE source='daemon'"))
+    /* Deliberate restarts never add up. */
+    for (int i = 0; i < 5; i++) {
+        assert(update_verify_startup(db) == 0);
+        update_verify_clean_exit(db);
+    }
+    assert(DEAD() == 0 && NOTES() == 0);
+
+    assert(update_verify_startup(db) == 0);            /* dies */
+    assert(update_verify_startup(db) == 0);            /* dies */
+    assert(DEAD() == 2 && NOTES() == 0);
+    assert(update_verify_startup(db) == 0);            /* third in a row */
+    assert(DEAD() == 3 && NOTES() == 1);
+    assert(test_qi(db, "SELECT COUNT(*) FROM config WHERE key='update.last'"
+                       " AND COALESCE(value,'')<>''") == 0);   /* nothing undone */
+
+    update_verify_clean_exit(db);                      /* operator restarts it */
+    assert(update_verify_startup(db) == 0);
+    assert(update_verify_startup(db) == 0);            /* and it dies again */
+    assert(DEAD() == 5 && NOTES() == 1);               /* told once per run */
+
+    /* A turn that failed is not health; one the model finished ends the run. */
+    Message bad = { .role = ROLE_ASSISTANT, .content = "provider error",
+                    .stop_reason = STOP_REASON_ERROR };
+    entry_append_with_iteration(db, sid, &bad, 0);
+    update_verify_turn_done(db, sid);
+    assert(DEAD() == 5);
+    Message good = { .role = ROLE_ASSISTANT, .content = "told them",
+                     .stop_reason = STOP_REASON_STOP };
+    entry_append_with_iteration(db, sid, &good, 0);
+    update_verify_turn_done(db, sid);
+    assert(DEAD() == 0);
+    update_verify_clean_exit(db);
+    assert(DEAD() == 0);                               /* never below zero */
+
+    /* A new run is news again. */
+    for (int i = 0; i < 3; i++) assert(update_verify_startup(db) == 0);
+    assert(NOTES() == 2);
+
+    /* With an update armed the guard owns the count; this one stands still. */
+    update_verify_turn_done(db, sid);
+    update_verify_arm(db, "v9");
+    update_verify_startup(db);
+    update_verify_startup(db);
+    assert(DEAD() == 0 && NOTES() == 2);
+#undef DEAD
+#undef NOTES
+    sqlite3_close(db);
+}
+
 /* The guard's own rollback (a build that migrated, then crash-looped): the
  * outcome has to be written to whichever database is at the path afterwards —
  * the one it was decided in has just been moved aside. */
@@ -315,6 +377,7 @@ int main(void) {
     RUN(test_checksum);
     RUN(test_verify_marker_escapes_tag);
     RUN(test_verify_events);
+    RUN(test_dead_starts_notice);
     RUN(test_verify_rollback_records_outcome);
     RUN(test_write_file_reports_flush_failure);
     printf("test_update: all tests passed\n");

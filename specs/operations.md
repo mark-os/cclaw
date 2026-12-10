@@ -129,6 +129,22 @@ through the same rails:
    reaches `verified` because the "tell the operator" note causes a turn, and a
    box whose model is unreachable simply stays at `ok` with the guard armed.
 
+**Dead starts with no update to blame.** The guard is gone after the first
+good turn, and a daemon that starts dying weeks later would be respawned by
+its supervisor for ever with nobody told. So the same count is kept always
+(config `dead_starts`), by the same events: a start adds one, a clean exit
+takes its own start back, and a turn the model finished sets it to zero. The
+third start in a row tells the operator, once — a note in the default agent's
+inbox and a direct channel notice — and **undoes nothing**: there is no update
+to put back. After the notice only a good turn ends the run, so the starts
+that follow and a clean restart do not say it again; the note itself asks for
+a turn, so a daemon that lives long enough to deliver it clears its own count.
+One that dies too fast to deliver anything leaves the line in the daemon log
+and a failing `dead starts` line in `--doctor`. "Died" is anything that is not
+an orderly shutdown: a crash, a kill, a power cut, a start that exits on a
+database it cannot open. While an update's marker is armed the guard owns the
+count and this one stands still.
+
 Every exit writes `update.last` (`{tag, at, outcome}`), which `--doctor`
 shows: `ok`, `installed_no_daemon`, `installed_restart_pending`, `verified`,
 `crash_loop_reverted`, `crash_loop_rolled_back`, `crash_loop_no_revert`,

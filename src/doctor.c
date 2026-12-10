@@ -973,6 +973,16 @@ static void check_update(sqlite3 *db, const char *db_path) {
     }
     free(verify);
 
+    /* The same count with no update armed. A running daemon that has not
+     * finished a turn yet shows its own start here, so only a run is news. */
+    int dead = db ? config_get_int(db, "dead_starts") : 0;
+    if (dead >= UPDATE_VERIFY_MAX_STARTS) {
+        char d[160];
+        snprintf(d, sizeof(d), "%d starts in a row without a finished turn or "
+                 "a clean shutdown between them — see the daemon log", dead);
+        print_fail("dead starts", d);
+    }
+
     char path[4200], facts[256];
     struct stat st;
 

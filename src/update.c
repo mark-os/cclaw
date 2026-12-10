@@ -748,10 +748,56 @@ void update_verify_arm(sqlite3 *db, const char *tag) {
     verify_marker_set(db, tag, 0, 0);
 }
 
+/* ── dead starts, with no update to blame ───────────────────────────
+ * The guard answers one question — was this update bad — and is gone after
+ * the first good turn. A daemon that starts dying weeks later (a row it
+ * trips on at every start, the OOM killer) is respawned by its supervisor
+ * for ever, and nobody is told. So the same count is kept always (config
+ * `dead_starts`), by the guard's own events:
+ *   start       +1, counted where the guard counts, before the schema patches
+ *   clean exit  takes its own start back (below the threshold)
+ *   good turn   0 — the daemon demonstrably works
+ * The third start in a row tells the operator, once. A notice, never an
+ * undo: there is no update to put back and nothing here knows what else
+ * would help. Once told, only a good turn ends the run — a clean restart
+ * leaves the count where it is, so restarting while you look into it does
+ * not say it again. The notice asks for a turn, so a daemon that lives long
+ * enough to deliver it clears its own count; one that dies too fast to
+ * deliver anything leaves the line in the log and the count in
+ * `cclaw --doctor`. While a marker is armed the guard owns the count and
+ * this one stands still. */
+static void dead_start_count(sqlite3 *db) {
+    int n = config_get_int(db, "dead_starts") + 1;
+    char num[16];
+    snprintf(num, sizeof(num), "%d", n);
+    config_set(db, "dead_starts", num);
+    if (n != UPDATE_VERIFY_MAX_STARTS) return;   /* once, not at every start after */
+    char note[512];
+    snprintf(note, sizeof(note),
+             "cclaw has started %d times in a row without finishing a turn or "
+             "shutting down cleanly in between: the %d starts before this one "
+             "died. Nothing was rolled back or changed — this is only a "
+             "notice. The daemon log has the last lines before each exit, and "
+             "`cclaw --doctor` shows the count. Tell the operator.",
+             n, n - 1);
+    char *agent = db_default_agent_name(db);
+    int64_t sid = agent ? db_recent_session(db, agent) : 0;
+    if (sid > 0) {
+        inbox_insert(db, sid, "daemon", "dead_starts", note);
+        /* Directly too: this start may not live long enough for a turn. */
+        channel_notify_operator(db, sqlite3_db_filename(db, "main"), sid, note);
+    }
+    free(agent);
+    LOG_ERROR_("%s", note);
+}
+
 int update_verify_startup(sqlite3 *db) {
     char tag[64] = "";
     int starts = 0, served = 0;
-    if (!verify_marker_get(db, tag, sizeof(tag), &starts, &served)) return 0;
+    if (!verify_marker_get(db, tag, sizeof(tag), &starts, &served)) {
+        dead_start_count(db);
+        return 0;
+    }
 
     starts++;
     if (starts < UPDATE_VERIFY_MAX_STARTS) {
@@ -903,12 +949,18 @@ void update_verify_rollback(const char *db_path) {
 
 void update_verify_clean_exit(sqlite3 *db) {
     /* max(0, …): the daemon the updater replaces was started before the
-     * marker was armed and has no start of its own to take back. */
-    sqlite3_exec(db,
+     * marker was armed and has no start of its own to take back. The plain
+     * count gives its start back only below the threshold: past it the
+     * operator has been told, and that run ends at a good turn. */
+    char sql[512];
+    snprintf(sql, sizeof(sql),
         "UPDATE config SET value = json_set(value, '$.starts',"
         "  max(0, COALESCE(json_extract(value,'$.starts'),0) - 1))"
-        " WHERE key='update.verify' AND value<>'' AND json_valid(value)",
-        NULL, NULL, NULL);
+        " WHERE key='update.verify' AND value<>'' AND json_valid(value);"
+        "UPDATE config SET value = CAST(value AS INTEGER) - 1"
+        " WHERE key='dead_starts' AND CAST(value AS INTEGER) BETWEEN 1 AND %d",
+        UPDATE_VERIFY_MAX_STARTS - 1);
+    sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
 
 void update_verify_serving(sqlite3 *db) {
@@ -935,7 +987,10 @@ void update_verify_serving(sqlite3 *db) {
 void update_verify_turn_done(sqlite3 *db, int64_t session_id) {
     char tag[64] = "";
     int starts = 0, served = 0;
-    if (!verify_marker_get(db, tag, sizeof(tag), &starts, &served)) return;
+    int armed = verify_marker_get(db, tag, sizeof(tag), &starts, &served);
+    /* A daemon's own start stays on the plain count until its first good
+     * turn, so this is two config reads a turn only until then. */
+    if (!armed && config_get_int(db, "dead_starts") == 0) return;
     /* Only a turn the model actually finished is evidence of health — not one
      * that ended on the error boundary or was aborted. The newest response,
      * not a session edit's rewrite of an older one (newer by id). */
@@ -952,6 +1007,8 @@ void update_verify_turn_done(sqlite3 *db, int64_t session_id) {
     }
     sqlite3_finalize(st);
     if (!good) return;
+    config_set(db, "dead_starts", "0");
+    if (!armed) return;
     config_set(db, "update.verify", "");
     update_last_set(db, tag, "verified");
     LOG_INFO_("update verify: %s finished a turn — verified", tag);

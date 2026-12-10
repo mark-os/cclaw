@@ -196,6 +196,10 @@ static const ConfigDef s_defs[] = {
     { "update.verify", "",
       "Internal: post-update crash-loop guard state (armed by `cclaw update`,"
       " counted/cleared by the daemon — not for hand-editing)" },
+    { "dead_starts", "0",
+      "Internal: daemon starts that died in a row with no finished turn between "
+      "them. At 3 the operator is told, once (a notice, never an undo) — "
+      "counted and cleared by the daemon, not for hand-editing" },
     { "update.notified_tag", "",
       "Last release tag an agent was told about; suppresses repeat notices" },
     { "update.last", "",

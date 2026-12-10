@@ -100,7 +100,9 @@ void update_verify_arm(sqlite3 *db, const char *tag);
  * byte was written AND flushed; on failure errno says why. */
 int update_write_file(const char *path, const void *data, size_t len);
 
-/* Count this daemon start against an armed marker. 0 = carry on. 1 = three
+/* Count this daemon start: against an armed marker, or with none on the plain
+ * `dead_starts` count, whose third start in a row tells the operator and
+ * undoes nothing. 0 = carry on. 1 = three
  * dead starts in a row and the previous binary was restored: close the DB and
  * re-exec. 2 = the same after the new build migrated the database but before
  * it ever served, so the whole update goes back with nothing lost: close the
@@ -114,8 +116,8 @@ int update_verify_startup(sqlite3 *db);
 void update_verify_rollback(const char *db_path);
 
 /* An orderly daemon shutdown takes this daemon's start back off an armed
- * marker: a deliberate restart is not a crash. Called on the graceful
- * shutdown path only, while the DB is still open. */
+ * marker and off the plain count: a deliberate restart is not a crash. Called
+ * on the graceful shutdown path only, while the DB is still open. */
 void update_verify_clean_exit(sqlite3 *db);
 
 /* The daemon is about to take work (channels, cron, turns). Records that on an
@@ -125,7 +127,8 @@ void update_verify_clean_exit(sqlite3 *db);
 void update_verify_serving(sqlite3 *db);
 
 /* A turn finished in session_id. The first one that did not end in an error
- * clears the marker: the build works. One config read when not armed. */
+ * clears the marker and the plain dead-start count: the build works. Two
+ * config reads a turn once both are clear. */
 void update_verify_turn_done(sqlite3 *db, int64_t session_id);
 
 #endif

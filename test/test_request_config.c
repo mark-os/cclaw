@@ -192,6 +192,11 @@ static void test_refusals(void) {
         {AGM("{\"id\":\"anthx/c\",\"reasoning_display\":true}"), "reasoning_display", NULL},
         /* routes: shape, unknown channel, wildcard, foreign owner */
         {"{\"changes\":{\"routes\":[\"tg\"]}}", "'channel:chat_id'", NULL},
+        /* Not a string at all: these have no atom, which the check used to
+         * read as "no bad route" and park (routes:[null]). */
+        {"{\"changes\":{\"routes\":[{}]}}", "'channel:chat_id'", NULL},
+        {"{\"changes\":{\"routes\":[null]}}", "'channel:chat_id'", NULL},
+        {"{\"changes\":{\"routes\":[[\"tg:1\"]]}}", "'channel:chat_id'", NULL},
         {"{\"changes\":{\"routes\":[\"nochan:1\"]}}", "unknown channel", NULL},
         {"{\"changes\":{\"routes\":[\"tg:*\"]}}", "wildcard", NULL},
         {"{\"changes\":{\"routes\":[\"tg:-500\"]}}", "already owned", NULL},
@@ -462,6 +467,18 @@ static void test_agent_routes_apply(void) {
         "\"agent\":{\"max_iterations\":99},\"routes\":[\"tg:888\"]}}") == NULL);
     assert(channel_pin_new_session(f.db, "tg", "888", "Other", "o2") > 0);
     assert(apply_latest(f.db, f.sid, NULL) == -1);
+    assert(test_qi(f.db, "SELECT max_iterations FROM agents WHERE name='test'") == 40);
+
+    /* A parked document whose route is not a string (one parked before the
+     * request-time check refused them) fails the apply and rolls back. Before
+     * this was fixed the apply crashed the daemon on strdup(NULL). */
+    char *detail = NULL;
+    assert(request_config_changes_apply(f.db, "test",
+        "{\"action\":\"request_changes\",\"changes\":{"
+        "\"agent\":{\"max_iterations\":98},\"routes\":[null]}}",
+        0, f.sid, 0, &detail) == -1);
+    assert(detail && strstr(detail, "route"));
+    free(detail);
     assert(test_qi(f.db, "SELECT max_iterations FROM agents WHERE name='test'") == 40);
     fx_close(&f);
 }

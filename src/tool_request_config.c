@@ -978,8 +978,10 @@ static char *validate_routes(sqlite3 *db, const char *changes,
     if (!q1_true(db, "SELECT 1 WHERE json_type(?1,'$.routes')='array'", changes))
         return strdup("error: changes.routes must be an array of "
                       "'channel:chat_id' strings");
+    /* COALESCE: an object, array or null has no atom, and a NULL result here
+     * would read as "no bad route" and park it. */
     char *bad = q1_text(db,
-        "SELECT atom FROM json_each(?1,'$.routes')"
+        "SELECT COALESCE(atom, value, 'null') FROM json_each(?1,'$.routes')"
         " WHERE type!='text' OR instr(atom,':') < 2"
         "    OR substr(atom, instr(atom,':')+1) = '' LIMIT 1", changes);
     if (bad) {
@@ -1933,11 +1935,21 @@ int request_config_changes_apply(sqlite3 *db, const char *agent,
                     -1, &ra, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(ra, 1, args_json, -1, SQLITE_STATIC);
                 while (sqlite3_step(ra) == SQLITE_ROW) {
+                    const char *ch = (const char *)sqlite3_column_text(ra, 0);
+                    const char *chat = (const char *)sqlite3_column_text(ra, 1);
+                    /* A route that is not a string has no halves. Refused at
+                     * request time; a document parked before that still is. */
+                    if (!ch || !chat) {
+                        apply_detail(detail_out, "a requested route is not a "
+                                                 "'channel:chat_id' string");
+                        rc = -1;
+                        break;
+                    }
                     Atom *t = realloc(atoms, (na + 1) * sizeof(*atoms));
                     if (!t) { rc = -1; break; }
                     atoms = t;
-                    atoms[na].ch = strdup((const char *)sqlite3_column_text(ra, 0));
-                    atoms[na].chat = strdup((const char *)sqlite3_column_text(ra, 1));
+                    atoms[na].ch = strdup(ch);
+                    atoms[na].chat = strdup(chat);
                     na++;
                 }
                 sqlite3_finalize(ra);

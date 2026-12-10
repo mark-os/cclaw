@@ -113,6 +113,29 @@ static void test_sandbox_escalation_refused(void) {
 /* "Not looser than the creator" is per column — files, network, nproc,
  * cpu_sec — with a limit of 0 the loosest. One column looser refuses, even
  * when every other is tighter; the refusal names the column. */
+/* A creator whose sandbox cannot be read caps nothing by guesswork. The
+ * lookup used to answer 'standard' for a failed read, so an offline creator
+ * (no network) whose row could not be read was capped as a standard one and
+ * could define a child with network. Here the read of agents.sandbox is
+ * refused, as a locked or damaged table would refuse it. */
+static int deny_agent_sandbox(void *u, int op, const char *tbl, const char *col,
+                              const char *dbn, const char *trig) {
+    (void)u; (void)dbn; (void)trig;
+    return op == SQLITE_READ && tbl && col && !strcmp(tbl, "agents") &&
+           !strcmp(col, "sandbox") ? SQLITE_DENY : SQLITE_OK;
+}
+
+static void test_unreadable_creator_sandbox_refused(void) {
+    seed_creator("Dark", "offline");
+    char *err = NULL;
+    sqlite3_set_authorizer(g_db, deny_agent_sandbox, NULL);
+    int rc = agent_definition_validate(g_db,
+        "{\"name\":\"Lit\",\"sandbox\":\"standard\"}", "Dark", &err);
+    sqlite3_set_authorizer(g_db, NULL, NULL);
+    assert(rc != 0 && err && strstr(err, "could not read"));
+    free(err);
+}
+
 static void test_sandbox_capped_per_column(void) {
     sqlite3_exec(g_db,
         "INSERT OR REPLACE INTO sandboxes VALUES"
@@ -560,6 +583,7 @@ int main(void) {
     RUN(test_operator_apply);
     RUN(test_sandbox_escalation_refused);
     RUN(test_sandbox_capped_per_column);
+    RUN(test_unreadable_creator_sandbox_refused);
     RUN(test_grants_superset_refused);
     RUN(test_extension_gate);
     RUN(test_clone_from);

@@ -45,20 +45,27 @@ static char *jext(sqlite3 *db, const char *json, const char *path) {
     return res;
 }
 
+/* The sandbox an agent runs in ('standard' when it names none, or has no
+ * row), or NULL when that could not be read. NULL is not 'standard': the
+ * caps below compare against this value, and a tighter agent whose row
+ * failed to read would be capped as if it were a looser one. */
 static char *agent_sandbox(sqlite3 *db, const char *name) {
     sqlite3_stmt *st;
-    char *res = NULL;
     if (sqlite3_prepare_v2(db,
             "SELECT COALESCE(sandbox,'standard') FROM agents WHERE name=?1",
-            -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
-        if (sqlite3_step(st) == SQLITE_ROW) {
-            const char *v = (const char *)sqlite3_column_text(st, 0);
-            if (v) res = strdup(v);
-        }
-        sqlite3_finalize(st);
+            -1, &st, NULL) != SQLITE_OK)
+        return NULL;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    char *res = NULL;
+    int step = sqlite3_step(st);
+    if (step == SQLITE_ROW) {
+        const char *v = (const char *)sqlite3_column_text(st, 0);
+        if (v) res = strdup(v);
+    } else if (step == SQLITE_DONE) {
+        res = strdup("standard");
     }
-    return res ? res : strdup("standard");
+    sqlite3_finalize(st);
+    return res;
 }
 
 static int agent_exists(sqlite3 *db, const char *name) {
@@ -184,6 +191,7 @@ static int sandbox_capped(sqlite3 *db, const char *sandbox,
                      " sandboxes table%s", sandbox, "");
     if (!creator) return 0;
     char *cp = agent_sandbox(db, creator);
+    if (!cp) return failf(err, "could not read the sandbox of '%s'%s", creator, "");
     int known = sandbox_load(db, cp, &p);
     const char *col = !known ? "its own row is missing"
         : c.lv.files < p.lv.files ? "files"
@@ -307,7 +315,8 @@ static int validate_inner(sqlite3 *db, const char *json, const char *creator,
                 /* Cloning must not launder capabilities: source sandbox
                  * and live grants are capped like declared ones. */
                 char *sp = agent_sandbox(db, clone);
-                rc = sandbox_capped(db, sp, creator, err);
+                rc = sp ? sandbox_capped(db, sp, creator, err)
+                        : failf(err, "could not read the sandbox of '%s'%s", clone, "");
                 free(sp);
                 if (rc == 0) {
                     sqlite3_stmt *gs;

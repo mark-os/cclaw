@@ -207,7 +207,7 @@ static char *tool_extension_publish_handler(const char *arguments, void *user_da
         free(name);
         return m;
     }
-    char *m = tool_fail(is_error, "published extension '%s'; other agents can now attach it.", name);
+    char *m = tool_errf("published extension '%s'; other agents can now attach it.", name);
     free(name);
     return m;
 }
@@ -255,7 +255,7 @@ static char *tool_extension_attach_handler(const char *arguments, void *user_dat
     int step = sqlite3_step(st);
     sqlite3_finalize(st);
     if (step != SQLITE_DONE) { free(name); return tool_fail(is_error, "error: attach failed (db)"); }
-    char *m = tool_fail(is_error, "attached extension '%s' to agent '%s'; its tools are callable "
+    char *m = tool_errf("attached extension '%s' to agent '%s'; its tools are callable "
                 "once granted (attach does not grant — use request_config).",
                 name, ctx->agent_name);
     free(name);
@@ -431,7 +431,7 @@ static char *tool_extension_fork_handler(const char *arguments, void *user_data,
         free(rewritten);
     }
 
-    char *m = tool_fail(is_error, "forked extension '%s' into workspace draft extensions/%s "
+    char *m = tool_errf("forked extension '%s' into workspace draft extensions/%s "
                 "(%d files). Edit it there; test a channel fork offline with "
                 "`cclaw --channel <name> --harness <scenario.json>`; then "
                 "extension_promote name='%s' registers it under your ownership.",

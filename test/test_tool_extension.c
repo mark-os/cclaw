@@ -27,10 +27,15 @@ static sqlite3 *g_db;
 static ToolRegistry g_reg;
 static ToolExtensionCtx g_ctx;
 
+/* The status the last call() left: what the dispatcher writes to
+ * entries.is_error and the Anthropic wire sends as the result's is_error. */
+static int g_failed;
+
 static char *call(const char *tool, const char *args) {
     ToolEntry *e = tools_lookup(&g_reg, tool);
     assert(e && e->handler);
-    return e->handler(args, e->user_data, &(int){0});
+    g_failed = 0;
+    return e->handler(args, e->user_data, &g_failed);
 }
 
 static void write_file(const char *path, const char *content) {
@@ -183,14 +188,17 @@ static void test_publish_owner_only(void) {
     seed_extension("mine", "default", 0);
     seed_extension("theirs", "other-agent", 0);
 
+    /* A success is not a failed call: 7874cd8 built the three success
+     * messages with tool_fail, and the model was told its publish, attach
+     * and fork had failed. */
     char *r = call("extension_publish", "{\"name\":\"mine\"}");
-    assert(r && strstr(r, "published extension 'mine'"));
+    assert(r && strstr(r, "published extension 'mine'") && !g_failed);
     free(r);
     assert(scalar("SELECT published FROM extensions WHERE name='mine'") == 1);
 
     /* Not the owner: refused, flag untouched. */
     r = call("extension_publish", "{\"name\":\"theirs\"}");
-    assert(r && strstr(r, "error:"));
+    assert(r && strstr(r, "error:") && g_failed);
     free(r);
     assert(scalar("SELECT published FROM extensions WHERE name='theirs'") == 0);
 }
@@ -199,7 +207,7 @@ static void test_attach_visibility_boundary(void) {
     /* Published (someone else's): attachable. */
     seed_extension("pub", "other-agent", 1);
     char *r = call("extension_attach", "{\"name\":\"pub\"}");
-    assert(r && strstr(r, "attached extension 'pub'"));
+    assert(r && strstr(r, "attached extension 'pub'") && !g_failed);
     free(r);
     assert(scalar("SELECT enabled FROM agent_extensions"
                   " WHERE agent_name='default' AND extension_name='pub'") == 1);
@@ -207,7 +215,7 @@ static void test_attach_visibility_boundary(void) {
     /* Unpublished and not owned: invisible — no row minted. */
     seed_extension("hidden", "other-agent", 0);
     r = call("extension_attach", "{\"name\":\"hidden\"}");
-    assert(r && strstr(r, "error:"));
+    assert(r && strstr(r, "error:") && g_failed);
     free(r);
     assert(scalar("SELECT COUNT(*) FROM agent_extensions"
                   " WHERE extension_name='hidden'") == 0);

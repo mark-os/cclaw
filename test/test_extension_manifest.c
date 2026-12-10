@@ -476,8 +476,9 @@ static void test_extension_fork_roundtrip(void) {
     ToolEntry *t = tools_lookup(&reg, "extension_fork");
     assert(t);
 
-    char *r = t->handler("{\"name\":\"tg\",\"as\":\"tg-ng\"}", t->user_data, &(int){0});
-    assert(r && strstr(r, "forked extension 'tg'"));
+    int failed = 0;
+    char *r = t->handler("{\"name\":\"tg\",\"as\":\"tg-ng\"}", t->user_data, &failed);
+    assert(r && strstr(r, "forked extension 'tg'") && !failed);
     free(r);
 
     /* Draft materialized: handler copied, manifest renamed */

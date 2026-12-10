@@ -48,7 +48,7 @@ static JSValue fs_return(JSContext *ctx, JSValueConst cb, JSValue result, int er
         args[1] = err ? JS_NULL : result;
         JSValue ret = JS_Call(ctx, cb, JS_UNDEFINED, 2, args);
         JS_FreeValue(ctx, args[0]);
-        if (err) JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, result);   /* JS_Call borrows args: ours to free either way */
         if (JS_IsException(ret)) {
             JSValue ex = JS_GetException(ctx);
             JS_FreeValue(ctx, ex);

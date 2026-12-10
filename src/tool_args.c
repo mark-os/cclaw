@@ -1,13 +1,15 @@
 #define _GNU_SOURCE  /* explicit_bzero */
 #include "tool_args.h"
+#include "arena.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* Run one single-row extraction query with (args, '$.'||key) bound.
- * Returns the malloc'd text of column 0, or NULL (absent / wrong type /
- * malformed JSON — json_* raise on invalid input, which fails the step). */
-static char *extract_text(sqlite3 *db, const char *sql,
+ * Returns the text of column 0 — in arena a, or malloc'd when a is NULL — or
+ * NULL (absent / wrong type / malformed JSON — json_* raise on invalid
+ * input, which fails the step). */
+static char *extract_text(Arena *a, sqlite3 *db, const char *sql,
                           const char *args, const char *key) {
     if (!db || !args || !key) return NULL;
     sqlite3_stmt *st;
@@ -19,7 +21,7 @@ static char *extract_text(sqlite3 *db, const char *sql,
     char *out = NULL;
     if (sqlite3_step(st) == SQLITE_ROW) {
         const char *v = (const char *)sqlite3_column_text(st, 0);
-        if (v) out = strdup(v);
+        if (v) out = a ? arena_strdup(a, v) : strdup(v);
     }
     sqlite3_finalize(st);
     return out;
@@ -38,14 +40,22 @@ int tool_args_valid_object(sqlite3 *db, const char *args) {
     return ok;
 }
 
+static const char *STR_SQL =
+    "SELECT CASE WHEN json_type(?1,?2)='text' THEN json_extract(?1,?2) END";
+static const char *JSON_SQL =
+    "SELECT CASE WHEN json_type(?1,?2) IN ('object','array')"
+    " THEN json_extract(?1,?2) END";
+
 char *tool_args_str(sqlite3 *db, const char *args, const char *key) {
-    return extract_text(db,
-        "SELECT CASE WHEN json_type(?1,?2)='text' THEN json_extract(?1,?2) END",
-        args, key);
+    return extract_text(NULL, db, STR_SQL, args, key);
+}
+
+char *tool_args_str_a(Arena *a, sqlite3 *db, const char *args, const char *key) {
+    return extract_text(a, db, STR_SQL, args, key);
 }
 
 int tool_args_int(sqlite3 *db, const char *args, const char *key, int def) {
-    char *v = extract_text(db,
+    char *v = extract_text(NULL, db,
         "SELECT CASE WHEN json_type(?1,?2) IN ('integer','real')"
         " THEN CAST(json_extract(?1,?2) AS INTEGER) END",
         args, key);
@@ -56,7 +66,7 @@ int tool_args_int(sqlite3 *db, const char *args, const char *key, int def) {
 }
 
 int tool_args_bool(sqlite3 *db, const char *args, const char *key, int def) {
-    char *v = extract_text(db,
+    char *v = extract_text(NULL, db,
         "SELECT CASE WHEN json_type(?1,?2) IN ('true','false')"
         " THEN json_extract(?1,?2) END",
         args, key);
@@ -67,10 +77,11 @@ int tool_args_bool(sqlite3 *db, const char *args, const char *key, int def) {
 }
 
 char *tool_args_json(sqlite3 *db, const char *args, const char *key) {
-    return extract_text(db,
-        "SELECT CASE WHEN json_type(?1,?2) IN ('object','array')"
-        " THEN json_extract(?1,?2) END",
-        args, key);
+    return extract_text(NULL, db, JSON_SQL, args, key);
+}
+
+char *tool_args_json_a(Arena *a, sqlite3 *db, const char *args, const char *key) {
+    return extract_text(a, db, JSON_SQL, args, key);
 }
 
 /* ── Wire extraction ─────────────────────────────────────────────────── */

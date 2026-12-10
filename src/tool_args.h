@@ -11,11 +11,13 @@
  * Sandboxed --run-tool children have no db handle — they receive
  * pre-extracted values over the flat wire and never parse JSON.
  *
- * Ownership: string results are malloc'd; the caller frees.
+ * Ownership: string results are malloc'd; the caller frees. The _a forms
+ * allocate in the caller's Arena instead and are not freed one by one.
  */
 
 #include <stddef.h>
 
+#include "arena.h"
 #include "sqlite3.h"
 
 /* 1 iff args is a valid JSON object ("{...}"). The dispatch gate calls this
@@ -26,6 +28,7 @@ int tool_args_valid_object(sqlite3 *db, const char *args);
 /* Top-level string field, or NULL if absent / wrong type / malformed JSON.
  * key is a C identifier-ish literal (no quotes or brackets). */
 char *tool_args_str(sqlite3 *db, const char *args, const char *key);
+char *tool_args_str_a(Arena *a, sqlite3 *db, const char *args, const char *key);
 
 /* Integer field with default (also accepts integral reals). */
 int tool_args_int(sqlite3 *db, const char *args, const char *key, int def);
@@ -36,6 +39,7 @@ int tool_args_bool(sqlite3 *db, const char *args, const char *key, int def);
 /* Object/array field re-serialized as minified JSON text, or NULL.
  * For variable-shape sub-blobs (e.g. file_edit's edits array). */
 char *tool_args_json(sqlite3 *db, const char *args, const char *key);
+char *tool_args_json_a(Arena *a, sqlite3 *db, const char *args, const char *key);
 
 /* Host of a call's "url" argument: scheme-strip + authority slice, mirroring
  * what the proxy/http layer accepts — deliberately not a full URL parser.

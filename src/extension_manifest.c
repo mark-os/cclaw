@@ -866,15 +866,28 @@ int extension_install(sqlite3 *db, const char *bundle_dir,
     {
         sqlite3_stmt *st;
         char *cur_owner = NULL;
+        /* "Nobody has this name" is an answer the query has to give: a
+         * lookup that failed is not it, or the failure hands the name to
+         * whoever asked. */
+        int looked = 0;
         if (sqlite3_prepare_v2(db,
                 "SELECT COALESCE(owner_agent,'') FROM extensions WHERE name=?1",
                 -1, &st, NULL) == SQLITE_OK) {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
-            if (sqlite3_step(st) == SQLITE_ROW) {
+            int step = sqlite3_step(st);
+            if (step == SQLITE_ROW) {
                 const char *v = (const char *)sqlite3_column_text(st, 0);
                 cur_owner = strdup(v ? v : "");
+                looked = cur_owner != NULL;
+            } else {
+                looked = step == SQLITE_DONE;
             }
             sqlite3_finalize(st);
+        }
+        if (!looked) {
+            free(cur_owner); free(manifest); free(name);
+            xerr(err_out, "could not check who owns this extension name");
+            return -1;
         }
         if (cur_owner && strcmp(cur_owner, owner_agent ? owner_agent : "") != 0) {
             if (err_out) {

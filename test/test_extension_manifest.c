@@ -522,6 +522,20 @@ static void test_extension_fork_roundtrip(void) {
     rm_rf("/tmp/test_fork_ws");
 }
 
+/* Refuses the first read of extensions.owner_agent and no other, so only
+ * the ownership check fails and every later statement of the install would
+ * succeed. */
+static int owner_reads_denied;
+static int deny_first_owner_read(void *u, int op, const char *tbl, const char *col,
+                                 const char *dbn, const char *trig) {
+    (void)u; (void)dbn; (void)trig;
+    if (op != SQLITE_READ || !tbl || !col || strcmp(tbl, "extensions") ||
+        strcmp(col, "owner_agent") || owner_reads_denied)
+        return SQLITE_OK;
+    owner_reads_denied = 1;
+    return SQLITE_DENY;
+}
+
 /* First-come name ownership: a promote may never change the owner of an
  * existing name; re-installing under the same owner still works. */
 static void test_install_refuses_owner_takeover(void) {
@@ -541,6 +555,18 @@ static void test_install_refuses_owner_takeover(void) {
     assert(err && strstr(err, "owned by 'default'"));
     free(err); err = NULL;
     char *owner = test_qs(db, "SELECT owner_agent FROM extensions WHERE name='nws'");
+    assert(owner && strcmp(owner, "default") == 0); free(owner);
+
+    /* The owner could not be read (here: that one read refused, as a locked
+     * or damaged table would refuse it): refused too. A failed lookup used
+     * to read as "nobody owns it", and the intruder's install went through. */
+    owner_reads_denied = 0;
+    sqlite3_set_authorizer(db, deny_first_owner_read, NULL);
+    assert(extension_install(db, BUNDLE, "intruder", 0, &err) == -1);
+    sqlite3_set_authorizer(db, NULL, NULL);
+    assert(owner_reads_denied == 1 && err && strstr(err, "owns"));
+    free(err); err = NULL;
+    owner = test_qs(db, "SELECT owner_agent FROM extensions WHERE name='nws'");
     assert(owner && strcmp(owner, "default") == 0); free(owner);
 
     db_close(db);
